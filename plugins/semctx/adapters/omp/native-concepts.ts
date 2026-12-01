@@ -1,5 +1,5 @@
-import type { DescribeContext } from "@oh-my-pi/pi-tui";
-import type { NativeStylesheet } from "./native-surface";
+import type { DescribeContext } from "./native-node";
+import type { NativeStylesheet } from "./native-styles";
 import type { ConceptColor } from "./concept-colors";
 import type { GraphColor } from "./graph-colors";
 import type { DocConceptVia } from "./graph-data/doc-concepts.js";

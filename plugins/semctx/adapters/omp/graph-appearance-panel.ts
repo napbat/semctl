@@ -1,17 +1,12 @@
-import type { Component, DescribeContext, NativeNode, NativeUiEvent } from "@oh-my-pi/pi-tui";
+import type { DescribeContext, NativeKey, NativeNode, NativeUiEvent, NativeView } from "./native-node";
 import { GraphAppearanceStore, type GraphAppearance } from "./graph-appearance";
 import { nativeElement, supportsElements } from "./native-elements";
 import { compactTooltip } from "./tooltip-text";
 
-/** Public matchesKey KeyIds, not KeybindingsManager action names. Inject OMP's parser for Kitty/remapped input. */
-export type GraphAppearanceKeyMatcher = (data: string, key: "up" | "down" | "left" | "right" | "enter" | "escape") => boolean;
+/** Panel commands. The host maps them to its key bindings; the default compares stock key ids. */
+export type GraphAppearanceKeyMatcher = (key: NativeKey, name: "up" | "down" | "left" | "right" | "enter" | "escape") => boolean;
 
-// A standalone panel still understands standard ANSI; the production host injects its stock key parser.
-const ansiKeys: Record<Parameters<GraphAppearanceKeyMatcher>[1], readonly string[]> = {
-	up: ["\x1b[A", "\x1bOA"], down: ["\x1b[B", "\x1bOB"], left: ["\x1b[D", "\x1bOD"],
-	right: ["\x1b[C", "\x1bOC"], enter: ["\r", "\n"], escape: ["\x1b"],
-};
-const standardInput: GraphAppearanceKeyMatcher = (data, key) => ansiKeys[key].includes(data);
+const standardInput: GraphAppearanceKeyMatcher = (key, name) => key.id === name;
 
 type AppearanceRow = { [K in keyof GraphAppearance]: {
 	key: K; label: string; hint: string;
@@ -55,8 +50,8 @@ const rows: readonly AppearanceRow[] = [
 	] },
 ];
 
-/** Compact native popup. The host owns its NativeSurface and calls dispose when the popup closes. */
-export class GraphAppearancePanel implements Component {
+/** Compact native popup. The host owns its surface and calls dispose when the popup closes. */
+export class GraphAppearancePanel implements NativeView {
 	readonly nativeOverlay = { role: "omp.overlay.semctl-appearance", size: "sm" as const, head: "Graph appearance" };
 	private selectedRow = 0;
 	private reveal = 0;
@@ -97,28 +92,29 @@ export class GraphAppearancePanel implements Component {
 		if (event.type === "action") this.activate(event.act);
 		else if (event.type === "activate") this.activate(event.item);
 	}
-	handleInput(data: string): void {
-		if (this.disposed) return;
-		if (this.matches(data, "escape")) { this.close(); return; }
+	handleKey(key: NativeKey): boolean {
+		if (this.disposed) return false;
+		if (this.matches(key, "escape")) { this.close(); return true; }
 		const actions = this.actions();
 		this.selectedRow = Math.min(this.selectedRow, rows.length + actions.length - 1);
-		if (this.matches(data, "up") || this.matches(data, "down")) {
+		if (this.matches(key, "up") || this.matches(key, "down")) {
 			this.selectedRow = Math.max(0, Math.min(rows.length + actions.length - 1,
-				this.selectedRow + (this.matches(data, "up") ? -1 : 1)));
+				this.selectedRow + (this.matches(key, "up") ? -1 : 1)));
 			this.reveal++;
 			this.requestRender();
-			return;
+			return true;
 		}
-		const enter = this.matches(data, "enter");
+		const enter = this.matches(key, "enter");
 		if (this.selectedRow >= rows.length) {
 			if (enter) this.activate(actions[this.selectedRow - rows.length]);
-			return;
+			return enter;
 		}
-		if (!enter && !this.matches(data, "left") && !this.matches(data, "right")) return;
+		if (!enter && !this.matches(key, "left") && !this.matches(key, "right")) return false;
 		const row = rows[this.selectedRow];
 		const current = row.options.findIndex(option => option.value === this.store.state.value[row.key]);
-		const delta = this.matches(data, "left") ? -1 : 1;
+		const delta = this.matches(key, "left") ? -1 : 1;
 		this.choose(this.selectedRow, row.options[(current + delta + row.options.length) % row.options.length].value);
+		return true;
 	}
 
 	private help(): string {

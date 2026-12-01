@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import type { DescribeContext, NativeNode } from "@oh-my-pi/pi-tui";
+import type { DescribeContext, NativeNode } from "./native-node";
 import { graphPreview } from "./graph-preview";
 import type { GraphData } from "./graph";
 import { conceptRevision, lookupConcept, resetConcepts, setConceptSnapshot } from "./concept-colors";
@@ -15,7 +15,7 @@ import { bindDrawingWeight } from "./graph-data/layout.js";
 import { bindIndexingCounts, boundIndexingCounts, indexingCounts } from "./graph-indexing";
 
 afterEach(() => { resetConcepts(); setGraphColorMode("concepts"); });
-const cx: DescribeContext = { cols: 80, dark: true, reduceMotion: false, supports: kind => String(kind) === "el", feature: name => name === "styles" };
+const cx: DescribeContext = { dark: true, reduceMotion: false, supports: kind => String(kind) === "el", feature: name => name === "styles" };
 function graph(): GraphData {
 	return { kind: "graph", title: "Graph", query: null, roots: ["a"], caveats: [], truncated: false,
 		nodes: [{ id: "a", label: "A", detail: "Entry module", hit: null, category: "file", path: "src/a.ts" },

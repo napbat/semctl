@@ -1,4 +1,4 @@
-import type { DescribeContext, NativeNode } from "@oh-my-pi/pi-tui";
+import type { DescribeContext, NativeNode } from "./native-node";
 import type { Hit } from "./inspector";
 import { SCORE_WIDTH_CH, scoreTitle, strengthScale, verificationTitle } from "./graph-data/matches.js";
 import { compactTooltip } from "./tooltip-text";

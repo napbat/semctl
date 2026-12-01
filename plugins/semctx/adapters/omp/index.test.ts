@@ -8,6 +8,7 @@ import {
 	type HookInvoker,
 	type SemctlHookInput,
 } from "./extension";
+import type { NativeHost } from "./native-host";
 
 type Handler = (event: Record<string, unknown>, ctx: TestContext) => unknown | Promise<unknown>;
 
@@ -35,6 +36,12 @@ class FakeInvoker implements HookInvoker {
 		this.shutdownCalled = true;
 	}
 }
+
+const host: NativeHost = {
+	surface: () => ({ requestRender() {}, render: view => view as never, overlay: view => view as never, dispose() {} }),
+	native: () => true,
+	wrap: text => text.split("\n"),
+};
 
 function makeHarness(invoker: HookInvoker, tools = ["mcp__semctx_semctx_search_codebase"]) {
 	const handlers = new Map<string, Handler[]>();
@@ -66,7 +73,7 @@ function makeHarness(invoker: HookInvoker, tools = ["mcp__semctx_semctx_search_c
 		clearTimer: () => {},
 	};
 
-	createSemctxExtension(invoker)(pi);
+	createSemctxExtension(host, invoker)(pi);
 
 	const emit = async (event: string, payload: Record<string, unknown> = {}) => {
 		let result: unknown;

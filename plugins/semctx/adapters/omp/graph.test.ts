@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
-import type { Component, DescribeContext, NativeNode } from "@oh-my-pi/pi-tui";
+import type { DescribeContext, NativeNode, NativeView } from "./native-node";
 import { readDisplay, SemctlInspector, type Hit } from "./inspector";
 import { GraphInspector, graphRelations, readGraph, type GraphData } from "./graph";
 import { asNativeElement } from "./native-elements";
@@ -14,7 +14,7 @@ import { setAffinityRunner } from "./graph-affinity";
 
 afterEach(() => { resetConcepts(); setGraphColorMode("concepts"); setAffinityRunner(undefined); });
 
-const native: DescribeContext = { cols: 80, dark: true, reduceMotion: false, supports: () => true, feature: () => false };
+const native: DescribeContext = { dark: true, reduceMotion: false, supports: () => true, feature: () => false };
 function graph(): GraphData {
 	return { kind: "graph", title: "Relationships", query: "A", nodes: ["A", "B", "C", "D", "isolated"].map(id => ({ id, label: id, detail: `Details ${id}`, hit: null })),
 		edges: [{ from: "A", to: "B", label: "calls" }, { from: "A", to: "C", label: "calls" },
@@ -94,7 +94,7 @@ describe("bounded graph carrier", () => {
 		const data = graph();
 		for (const loading of [true, false]) expect(readGraph({ ...data, loading }, () => false)).toBe(true);
 		for (const loading of [null, "true", 1, {}]) expect(readGraph({ ...data, loading }, () => false)).toBe(false);
-		const view = new GraphInspector({ ...data, loading: true }, () => {}, () => ({} as Component));
+		const view = new GraphInspector({ ...data, loading: true }, () => {}, () => ({} as NativeView));
 		expect(content(view.describe(native))).toContain("Relationship layers loading");
 		expect(nodes(view.describe(native)).some(node => node.key === "quick-0")).toBe(true);
 	});
@@ -112,7 +112,7 @@ describe("native graph navigation", () => {
 	test("wraps inline and overview diagrams in the shared well only on styled hosts and puts page navigation beside the drawing", () => {
 		const styled: DescribeContext = { ...native, feature: name => name === "styles" };
 		for (const presentation of ["inline", "overview"] as const) {
-			const view = new GraphInspector(graph(), () => {}, () => ({} as Component), null, undefined, "body", presentation);
+			const view = new GraphInspector(graph(), () => {}, () => ({} as NativeView), null, undefined, "body", presentation);
 			const root = view.describe(styled), workspace = root.c?.find(child => "k" in child && child.key === "graph-workspace");
 			// The page splits the drawing from its navigation so the list keeps its own room; inline results keep one column.
 			expect(workspace && "k" in workspace ? workspace.c?.map(child => "k" in child ? child.key : undefined) : undefined)
@@ -132,7 +132,7 @@ describe("native graph navigation", () => {
 		}
 	});
 	test("keeps a supplied diagram directly in the column when the host has no styles", () => {
-		const view = new GraphInspector(graph(), () => {}, () => ({} as Component));
+		const view = new GraphInspector(graph(), () => {}, () => ({} as NativeView));
 		const diagram: NativeNode = { k: "text", key: "graph-preview", p: { text: "Diagram" } };
 		const preview = spyOn(view as unknown as { diagram(cx: DescribeContext): NativeNode | undefined }, "diagram").mockReturnValue(diagram);
 		try {
@@ -142,13 +142,13 @@ describe("native graph navigation", () => {
 		} finally { preview.mockRestore(); }
 	});
 	test("uses one native state badge with the original title and retains plain text fallbacks", () => {
-		const view = new GraphInspector({ ...graph(), loading: true }, () => {}, () => ({} as Component));
+		const view = new GraphInspector({ ...graph(), loading: true }, () => {}, () => ({} as NativeView));
 		const root = view.describe(native), badges = nodes(root).filter(node => node.k === "badge");
 		// Loading layers already explain the missing relationships, so the truncation badge waits until they settle.
 		expect(badges.map(node => node.p)).toEqual([
 			{ text: "Relationship layers loading", tone: "muted", title: "Available nodes remain usable." },
 		]);
-		expect(nodes(new GraphInspector(graph(), () => {}, () => ({} as Component)).describe(native)).filter(node => node.k === "badge").map(node => node.p?.text))
+		expect(nodes(new GraphInspector(graph(), () => {}, () => ({} as NativeView)).describe(native)).filter(node => node.k === "badge").map(node => node.p?.text))
 			.toEqual(graph().truncated ? ["Partial graph"] : []);
 		const counts = nodes(root).find(node => node.k === "text" && node.p?.text === "5 nodes · 7 relationships");
 		expect(counts?.p?.tone).toBe("muted");
@@ -166,7 +166,7 @@ describe("native graph navigation", () => {
 		data.nodes = Array.from({ length: 96 }, (_, index) => ({ id: String(index), label: `File ${index}`, category: "file",
 			path: `module-${index % 4}/${index}.ts`, detail: null, hit: null }));
 		data.roots = ["0"]; data.edges = [];
-		const view = new GraphInspector(data, () => {}, () => ({} as Component), null, undefined, "body", "overview");
+		const view = new GraphInspector(data, () => {}, () => ({} as NativeView), null, undefined, "body", "overview");
 		const row = nodes(view.describe({ ...native, feature: name => name === "styles" })).find(node => node.key === "graph-drawing-summary");
 		if (!row) throw new Error("Missing drawing summary");
 		expect(row.k).toBe("row");
@@ -182,7 +182,7 @@ describe("native graph navigation", () => {
 		expect(content(view.describe(native))).not.toContain("Select a dot for details");
 	});
 	test("hosts without native graph elements retain names, hover details and relationship selection", () => {
-		const view = new GraphInspector(graph(), () => {}, () => ({} as Component));
+		const view = new GraphInspector(graph(), () => {}, () => ({} as NativeView));
 		const fallback: DescribeContext = { ...native, supports: kind => String(kind) !== "el" && kind !== "tree" && kind !== "section" };
 		const root = view.describe(fallback);
 		expect(nodes(root).some(node => node.k === "image" || asNativeElement(node) !== undefined)).toBe(false);
@@ -195,7 +195,7 @@ describe("native graph navigation", () => {
 		let previews = 0;
 		const data = graph();
 		data.nodes[0].hit = hit({ symbol: "A" });
-		const view = new GraphInspector(data, () => {}, () => { previews++; return { render: () => ["preview"], invalidate() {} }; });
+		const view = new GraphInspector(data, () => {}, () => { previews++; return { render: () => ["preview"] }; });
 		expect(nodes(view.describe(native)).find(node => node.key === "graph-notes")?.p?.title).toContain(data.caveats[0]);
 		expect(nodes(view.describe(native)).some(node => node.p?.tone === "warning")).toBe(true);
 		expect(nodes(view.describe(native)).some(n => n.key === "node-4")).toBe(false);
@@ -222,25 +222,25 @@ describe("native graph navigation", () => {
 		expect(content(view.describe(native))).toContain("D → A · calls");
 	});
 	test("keeps independent expansion and handles no-tree/narrow/reduced-motion native hosts", () => {
-		const a = new GraphInspector(graph(), () => {}, () => ({} as Component));
-		const b = new GraphInspector(graph(), () => {}, () => ({} as Component));
+		const a = new GraphInspector(graph(), () => {}, () => ({} as NativeView));
+		const b = new GraphInspector(graph(), () => {}, () => ({} as NativeView));
 		a.handleNativeEvent({ type: "toggle", key: "card/graph-nodes", collapsed: false });
 		expect(nodes(a.describe(native)).some(n => n.key === "node-4")).toBe(true);
 		expect(nodes(b.describe(native)).some(n => n.key === "node-4")).toBe(false);
 		a.move(1);
-		const narrow = { ...native, cols: 24, dark: false, reduceMotion: true, supports: (kind: string) => kind !== "tree" && kind !== "section" } as DescribeContext;
-		const fallback = a.describe(narrow);
+		const reduced = { ...native, dark: false, reduceMotion: true, supports: (kind: string) => kind !== "tree" && kind !== "section" } as DescribeContext;
+		const fallback = a.describe(reduced);
 		expect(content(fallback)).toContain("Details A");
 		expect(content(fallback)).toContain("→ calls");
 		expect(nodes(fallback).some(n => n.k === "spinner")).toBe(false);
 		expect(a.render(24).every(line => line.length <= 24)).toBe(true);
 		action(a, "edge:999");
-		expect(content(a.describe(narrow))).toContain("Details A");
+		expect(content(a.describe(reduced))).toContain("Details A");
 	});
 	test("bounds initial neighbor occurrences and exposes all remaining parallel links through a native control", () => {
 		const data = graph();
 		data.edges = Array.from({ length: 8 }, (_, index) => ({ from: "A", to: "B", label: `actual edge ${index}` }));
-		const view = new GraphInspector(data, () => {}, () => ({} as Component));
+		const view = new GraphInspector(data, () => {}, () => ({} as NativeView));
 		view.handleNativeEvent({ type: "toggle", key: "graph-nodes", collapsed: false });
 		const initial = nodes(view.describe(native)).find(n => n.key === "node-0");
 		if (!initial || initial.k !== "tree") throw new Error("Missing tree");
@@ -255,7 +255,7 @@ describe("native graph navigation", () => {
 		const data = graph();
 		data.nodes[0].hit = hit({ symbol: "main", qualifiedName: "app.main", path: "src/main.ts" });
 		let changes = 0;
-		const view = new GraphInspector(data, () => changes++, () => ({} as Component));
+		const view = new GraphInspector(data, () => changes++, () => ({} as NativeView));
 		view.handleNativeEvent({ type: "toggle", key: "graph-nodes", collapsed: false });
 		view.setActivity(["app.main.extra"]);
 		let tree = nodes(view.describe(native)).find(n => n.key === "node-0");
@@ -281,7 +281,7 @@ describe("native graph navigation", () => {
 		data.nodes[0].indexing = "pending";
 		data.nodes[1].indexing = "failed"; data.nodes[1].indexingError = "Embedding provider rejected this file";
 		data.nodes[2].indexing = "ready"; data.nodes[3].indexing = "unknown";
-		const view = new GraphInspector(data, () => {}, () => ({} as Component));
+		const view = new GraphInspector(data, () => {}, () => ({} as NativeView));
 		view.handleNativeEvent({ type: "toggle", key: "graph-nodes", collapsed: false });
 		const rendered = view.describe(native);
 		expect(nodes(rendered).find(node => node.key === "node-1")?.p?.title).toContain("Embedding provider rejected this file");
@@ -300,7 +300,7 @@ describe("native graph navigation", () => {
 			const data = graph();
 			data.nodes[0] = { ...data.nodes[0], label: "src/main.ts", path: "src/main.ts", category,
 				detail: "Full selected description", indexing: "failed", indexingError: diagnostic };
-			const view = new GraphInspector(data, () => {}, () => ({} as Component));
+			const view = new GraphInspector(data, () => {}, () => ({} as NativeView));
 			const title = nodes(view.describe(native)).find(node => node.key === "quick-0")?.p?.title!;
 			expectCompact(title);
 			expect(title.split("\n").filter(line => line === "src/main.ts")).toHaveLength(1);
@@ -333,7 +333,7 @@ describe("native graph navigation", () => {
 			{ value: 6 / 30, token: "muted", label: "6 pending" }, { value: 8 / 30, token: "error", label: "8 failed" },
 			{ value: 10 / 30, token: "dim", label: "10 unknown" },
 		];
-		const view = new GraphInspector(data, () => {}, () => ({} as Component), null, undefined, "body", "overview");
+		const view = new GraphInspector(data, () => {}, () => ({} as NativeView), null, undefined, "body", "overview");
 		const withoutMeter: DescribeContext = { ...native, supports: kind => kind !== "meter" };
 		for (const scoped of [false, true]) {
 			if (scoped) action(view, "group:0");
@@ -374,7 +374,7 @@ describe("native graph navigation", () => {
 		data.nodes = data.nodes.map(node => ({ ...node, label: `${long}${node.label}`, path: `${long}${node.id}.ts`, category: "file" as const,
 			indexing: "failed" as const, indexingError: `${"Provider failure ".repeat(12)}\nsecond line` }));
 		for (const presentation of ["inline", "overview"] as const) {
-			const view = new GraphInspector(data, () => {}, () => ({} as Component), null, undefined, "body", presentation);
+			const view = new GraphInspector(data, () => {}, () => ({} as NativeView), null, undefined, "body", presentation);
 			view.handleNativeEvent({ type: "toggle", key: "graph-nodes", collapsed: false });
 			const titles = nodes(view.describe(native)).map(node => node.p?.title).filter((title): title is string => typeof title === "string");
 			expect(titles.length).toBeGreaterThan(0);
@@ -389,7 +389,7 @@ describe("native graph navigation", () => {
 		data.nodes = Array.from({ length: 96 }, (_, index) => ({ id: String(index), label: `File ${index}`,
 			category: "file", path: `src/file-${index}.ts`, detail: `Selected file ${index}`, hit: null }));
 		data.roots = ["0"]; data.edges = [];
-		const view = new GraphInspector(data, () => {}, () => ({} as Component), null, undefined, "body", "overview");
+		const view = new GraphInspector(data, () => {}, () => ({} as NativeView), null, undefined, "body", "overview");
 		const group = nodes(view.describe(native)).find(node => node.key === "group-0")!;
 		expectCompact(group.p?.title);
 		expect(group.p?.title).toContain("96 nodes");
@@ -407,7 +407,7 @@ describe("native graph navigation", () => {
 		data.nodes = ["A", "B"].map(id => ({ id, label: id, detail: null, hit: null, category: "file", path: `src/${id}.ts` }));
 		data.edges = Array.from({ length: 12 }, (_, index) => ({ from: "A", to: "B", label: "references", kind: "reference",
 			symbol: `run${index}`, moniker: `local::run${index}` }));
-		const view = new GraphInspector(data, () => {}, () => ({} as Component));
+		const view = new GraphInspector(data, () => {}, () => ({} as NativeView));
 		action(view, "node:0");
 		action(view, "more-related");
 		action(view, "edge:11");
@@ -419,7 +419,7 @@ describe("native graph navigation", () => {
 		const data = graph();
 		data.nodes[0].hit = hit({ codebaseId: "local", symbol: "run", path: "src/lib.rs" });
 		data.nodes[1].hit = hit({ codebaseId: "foreign", symbol: "run", path: "src/lib.rs" });
-		const view = new GraphInspector(data, () => {}, () => ({} as Component), "local");
+		const view = new GraphInspector(data, () => {}, () => ({} as NativeView), "local");
 		view.handleNativeEvent({ type: "toggle", key: "graph-nodes", collapsed: false });
 		view.setActivity(["run", "src/lib.rs"]);
 		const tree = nodes(view.describe(native)).find(n => n.key === "node-0");
@@ -664,7 +664,7 @@ test("graph toolbar gives the overview a checkout subline without changing other
 		const view = new GraphPage({
 			operation, operations: [operation], cwd: "/workspace/checkout-name",
 			state: () => ({ loading: false, text: "Result" }), activity: () => ({ operations: [], targets: [], producer: null }),
-			appearance: new GraphAppearanceStore(), createInspector: () => ({} as Component),
+			appearance: new GraphAppearanceStore(), createInspector: () => ({} as NativeView),
 			requestRender() {}, height: () => 24, matches: () => false, close() {}, refresh() {}, showAppearance() {},
 		});
 		const root = view.describe(native), heading = nodes(root).find(node => node.key === "heading");

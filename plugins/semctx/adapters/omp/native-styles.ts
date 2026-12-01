@@ -1,12 +1,10 @@
-import type { DescribeContext, TUI } from "@oh-my-pi/pi-tui";
 import { GRAPH_STYLES } from "./graph-native-styles";
 import { CONCEPT_STYLES } from "./native-concepts";
-import { supportsElements } from "./native-elements";
 import { GRAPH_APPEARANCE_STYLES } from "./graph-appearance-styles";
 import { RESULT_STYLES } from "./result-styles";
 import { GRAPH_STATUS_STYLES } from "./graph-status";
 
-/** Tern's surface-confined stylesheet message. Stock OMP has no stylesheet node prop. */
+/** Tern's surface-confined stylesheet message (TSP verb `s`). Stock OMP has no stylesheet node prop. */
 export interface NativeStylesheet { name: string; css: string }
 
 /** Tern's dock width rule needs an important override. The height allowance keeps the card below shell chrome and above the composer. */
@@ -124,40 +122,8 @@ const POPUP_STYLES: NativeStylesheet = { name: "semctl-popups", css: `
 [data-role="semctl.graph.back"]{padding:1px 6px;border-radius:var(--r-ctl);background:var(--l1);cursor:pointer}
 [data-role="semctl.graph.back"]:hover,[data-role="semctl.graph.back"]:focus-visible{background:var(--l2)}
 ` };
-const active = new Map<TUI, { references: number; context?: DescribeContext }>();
-let encodedStyles: readonly string[] = [];
 
-/** The entry point supplies OMP's public TSP encoder, shared with its bundled runtime. */
-export function configureNativeStyles(encode: (sheet: NativeStylesheet) => string): void {
-	// Subagents bind the same extension factory. Do not reinstall CSS in the parent.
-	if (encodedStyles.length > 0) return;
-	encodedStyles = [...GRAPH_STYLES, ...CONCEPT_STYLES, ...GRAPH_APPEARANCE_STYLES, ...RESULT_STYLES, GRAPH_STATUS_STYLES, POPUP_STYLES].map(encode);
-}
-
-/** Concept updates can arrive after native event dispatch has already repainted. */
-export function requestNativeRender(): void {
-	for (const tui of active.keys()) tui.requestRender();
-}
-
-/** Mount only on OMP's inline surface. Native modal cards and widgets share that surface. */
-export class NativeSurface {
-	private disposed = false;
-	constructor(private readonly tui: TUI) {
-		const state = active.get(tui);
-		if (state) state.references++; else active.set(tui, { references: 1 });
-	}
-	prepare(cx: DescribeContext): void {
-		const state = active.get(this.tui);
-		if (this.disposed || !state || state.context === cx || !supportsElements(cx) || !cx.feature("styles") || encodedStyles.length === 0) return;
-		// OMP opens the native surface before it describes its components. Omitting sf
-		// targets that live surface. A new hello supplies a new context after reconnect.
-		for (const message of encodedStyles) this.tui.terminal.write(message);
-		state.context = cx;
-	}
-	dispose(): void {
-		if (this.disposed) return;
-		this.disposed = true;
-		const state = active.get(this.tui);
-		if (state && --state.references === 0) active.delete(this.tui);
-	}
-}
+/** Every stylesheet the native views use. The host sends them once per native session. */
+export const NATIVE_STYLES: readonly NativeStylesheet[] = [
+	...GRAPH_STYLES, ...CONCEPT_STYLES, ...GRAPH_APPEARANCE_STYLES, ...RESULT_STYLES, GRAPH_STATUS_STYLES, POPUP_STYLES,
+];

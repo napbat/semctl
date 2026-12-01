@@ -1,7 +1,7 @@
 import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
-import type { Component, DescribeContext, NativeNode, NativeScroll, NativeUiEvent } from "@oh-my-pi/pi-tui";
-import { NativeSurface } from "./native-surface";
+import type { NativeNode, NativeScroll, NativeView } from "./native-node";
+import type { NativeHost, NativeSurface } from "./native-host";
 import { progressTooltip } from "./status-tooltip";
 import { readyShare, type ReadyShare } from "./graph-status";
 import type { GraphReadiness } from "./overview";
@@ -205,12 +205,12 @@ function statusMark(indicator: Indicator | undefined, progress: number | undefin
 }
 
 /** Layout status only: native tool cards own every call, result and execution spinner. */
-export function installSyncStatus(pi: ExtensionAPI, openGraph?: (ctx: ExtensionContext, mode: "overview" | "live") => Promise<void>,
-	readiness?: GraphReadiness): void {
+export function installSyncStatus(pi: ExtensionAPI, host: NativeHost,
+	openGraph?: (ctx: ExtensionContext, mode: "overview" | "live") => Promise<void>, readiness?: GraphReadiness): void {
 	const observed = new Map<string, StatusUpdate>();
 	let activationContext: ExtensionContext | undefined;
 	let mounted = false;
-	let requestRender: (() => void) | undefined;
+	let surface: NativeSurface | undefined;
 	let visibleIndicator: Indicator | undefined;
 	let visibleDiagnostic: string | undefined;
 	// The ring shows the ready share of the cached map when one exists, so it agrees with the live popup.
@@ -218,9 +218,7 @@ export function installSyncStatus(pi: ExtensionAPI, openGraph?: (ctx: ExtensionC
 	let nativeNode: NativeNode | undefined;
 	let nativePresentation: number | undefined;
 	let plainRows: readonly string[] | undefined;
-	let nativeSurface: NativeSurface | undefined;
-	const widget: Component = {
-		invalidate() { plainRows = undefined; },
+	const widget: NativeView = {
 		render(width) {
 			if (!visibleIndicator || width < 1) return [];
 			if (!plainRows) {
@@ -230,7 +228,6 @@ export function installSyncStatus(pi: ExtensionAPI, openGraph?: (ctx: ExtensionC
 			return width >= 8 ? plainRows : [plainRows[0].slice(0, width)];
 		},
 		describe(cx) {
-			nativeSurface?.prepare(cx);
 			const styled = supportsElements(cx) && cx.feature("styles");
 			if (!cx.supports("col") || !cx.supports("text") || (!styled && !cx.supports("row"))) return null;
 			const meterSupported = cx.supports("meter");
@@ -284,12 +281,6 @@ export function installSyncStatus(pi: ExtensionAPI, openGraph?: (ctx: ExtensionC
 				void openGraph(activationContext, event.act === "live" ? "live" : "overview");
 			}
 		},
-		dispose() {
-			nativeSurface?.dispose();
-			nativeSurface = undefined;
-			mounted = false;
-			requestRender = undefined;
-		},
 	};
 	const missingSnapshot = (root: string): StatusUpdate => ({
 		root, indicator: { text: "snapshot unavailable", tone: "muted", symbol: "status.info" },
@@ -307,7 +298,8 @@ export function installSyncStatus(pi: ExtensionAPI, openGraph?: (ctx: ExtensionC
 		}
 		return selected;
 	};
-	const show = (ctx: ExtensionContext) => {
+	/** `remount` replaces the widget: a session change may have removed it. Notifications update it in place. */
+	const show = (ctx: ExtensionContext, remount = false) => {
 		if (!ctx.hasUI || typeof ctx.ui.setWidget !== "function") return;
 		const selected = selectedStatus(ctx), indicator = selected?.indicator ?? undefined;
 		const share = readiness && selected ? readyShare(readiness.read(selected.root)) : undefined;
@@ -319,18 +311,12 @@ export function installSyncStatus(pi: ExtensionAPI, openGraph?: (ctx: ExtensionC
 		visibleDiagnostic = selected?.diagnostic;
 		visibleShare = share;
 		if (changed) { nativeNode = undefined; plainRows = undefined; }
-		// setWidget replaces and disposes its old component. Mount once, then update
-		// this persistent component in place; notifications never remount it.
-		if (!mounted) {
+		// The host can build widget output more than once. The persistent view and its surface keep their state.
+		if (!mounted || remount) {
 			mounted = true;
-			ctx.ui.setWidget(STATUS_KEY, tui => {
-				nativeSurface = new NativeSurface(tui);
-				requestRender = () => tui.requestRender();
-				// Replacement may dispose the old widget again before this factory runs.
-				mounted = true;
-				return widget;
-			}, { placement: "aboveEditor" });
-		} else if (changed) requestRender?.();
+			const current = surface ??= host.surface();
+			ctx.ui.setWidget(STATUS_KEY, () => current.render(widget), { placement: "aboveEditor" });
+		} else if (changed) surface?.requestRender();
 	};
 	const statusCommand = {
 		description: "Inspect semctl status, diagnostics, and project relationships",
@@ -346,31 +332,24 @@ export function installSyncStatus(pi: ExtensionAPI, openGraph?: (ctx: ExtensionC
 			const selected = selectedStatus(ctx);
 			const details = (command === "details" ? selected?.details : selected?.summary) ??
 				"No producer snapshot is available for this checkout.\n\nNext: Check that the semctx MCP server is attached to this checkout. This command does not request status, source, indexing or retry.";
-			if (typeof ctx.ui.custom !== "function" || typeof pi.pi?.Text !== "function") {
+			if (typeof ctx.ui.custom !== "function") {
 				if (typeof ctx.ui.notify === "function") ctx.ui.notify(details, "info");
 				return;
 			}
-			const next = await ctx.ui.custom<"graph" | "live" | undefined>((tui, _theme, keys, done) => {
-				const nativeSurface = new NativeSurface(tui);
-				const body = new pi.pi.Text(details, 0, 0);
-				const heading = new pi.pi.Text(command === "details" ? "semctl details" : "semctl status", 0, 0);
-				const hint = new pi.pi.Text(`↑/↓ scroll · PgUp/PgDn page · Enter/Esc close${openGraph ? " · G graph" : ""}`, 0, 0);
+			const heading = command === "details" ? "semctl details" : "semctl status";
+			const hint = `↑/↓ scroll · PgUp/PgDn page · Enter/Esc close${openGraph ? " · G graph" : ""}`;
+			const next = await ctx.ui.custom<"graph" | "live" | undefined>((ui, _theme, keys, done) => {
+				const popup = host.surface();
+				const finish = (result: "graph" | "live" | undefined) => { popup.dispose(); done(result); };
 				let offset = 0, scroll: NativeScroll = { by: "start", n: 0 };
-				const height = () => Math.max(1, Math.min(18, Math.floor(tui.terminal.rows * 0.8) - 4));
-				return {
-					nativeOverlay: {
-						role: "omp.overlay.semctl-status", size: "md",
-						head: command === "details" ? "semctl details" : "semctl status",
-					},
-					dispose() { nativeSurface.dispose(); },
-					invalidate() { body.invalidate(); heading.invalidate(); hint.invalidate(); },
-					render(width: number) {
-						const rows = body.render(width), size = height();
+				const height = () => Math.max(1, Math.min(18, Math.floor(ui.size().rows * 0.8) - 4));
+				return popup.overlay({
+					render(width) {
+						const rows = host.wrap(details, width), size = height();
 						offset = Math.max(0, Math.min(offset, rows.length - size));
-						return [...heading.render(width), ...rows.slice(offset, offset + size), ...hint.render(width)];
+						return [...host.wrap(heading, width), ...rows.slice(offset, offset + size), ...host.wrap(hint, width)];
 					},
-					describe(cx: DescribeContext): NativeNode {
-						nativeSurface.prepare(cx);
+					describe() {
 						return { k: "col", p: { gap: "sm" }, c: [
 							{ k: "row", p: { gap: "sm" }, c: [
 								{ k: "spacer", p: { grow: 1 } },
@@ -386,33 +365,30 @@ export function installSyncStatus(pi: ExtensionAPI, openGraph?: (ctx: ExtensionC
 							{ k: "col", key: "snapshot", p: { role: "semctl.status.snapshot", max: { h: "18lines" } }, scroll, c: [
 								{ k: "text", key: "snapshot-text", p: { text: details, wrap: "word" } },
 							] },
-							{ k: "text", key: "hint", p: {
-								spans: [{ t: `↑/↓ scroll · PgUp/PgDn page · Enter/Esc close${openGraph ? " · G graph" : ""}`, s: "muted" }],
-								wrap: "word",
-							} },
+							{ k: "text", key: "hint", p: { spans: [{ t: hint, s: "muted" }], wrap: "word" } },
 						] };
 					},
-					handleNativeEvent(event: NativeUiEvent) {
+					handleNativeEvent(event) {
 						if (event.type !== "action") return;
-						if (event.act === "close") done(undefined);
-						else if (event.act === "graph" && openGraph) done("graph");
-						else if (event.act === "live" && openGraph) done("live");
+						if (event.act === "close") finish(undefined);
+						else if (event.act === "graph" && openGraph) finish("graph");
+						else if (event.act === "live" && openGraph) finish("live");
 					},
-					handleInput(data: string) {
-						if (keys.matches(data, "tui.select.cancel") || keys.matches(data, "tui.select.confirm")) { done(undefined); return; }
-						if (openGraph && data.toLowerCase() === "g") { done("graph"); return; }
+					handleKey(key) {
+						if (keys.matches(key, "tui.select.cancel") || keys.matches(key, "tui.select.confirm")) { finish(undefined); return true; }
+						if (openGraph && key.text?.toLowerCase() === "g") { finish("graph"); return true; }
 						let by: NativeScroll["by"], delta: number;
-						if (keys.matches(data, "tui.select.up")) { by = "line-up"; delta = -1; }
-						else if (keys.matches(data, "tui.select.down")) { by = "line-down"; delta = 1; }
-						else if (keys.matches(data, "tui.select.pageUp")) { by = "page-up"; delta = -height(); }
-						else if (keys.matches(data, "tui.select.pageDown")) { by = "page-down"; delta = height(); }
-						else return;
+						if (keys.matches(key, "tui.select.up")) { by = "line-up"; delta = -1; }
+						else if (keys.matches(key, "tui.select.down")) { by = "line-down"; delta = 1; }
+						else if (keys.matches(key, "tui.select.pageUp")) { by = "page-up"; delta = -height(); }
+						else if (keys.matches(key, "tui.select.pageDown")) { by = "page-down"; delta = height(); }
+						else return false;
 						offset += delta;
 						scroll = { by, n: scroll.n + 1 };
-						tui.requestRender();
+						return true;
 					},
-				};
-			}, { overlay: true, overlayOptions: { width: "80%", maxHeight: "80%", anchor: "center" } });
+				}, { role: "omp.overlay.semctl-status", size: "md", head: heading, anchor: "center", modal: true });
+			}, { overlay: true });
 			if (next === "graph") await openGraph?.(ctx, "overview");
 			else if (next === "live") await openGraph?.(ctx, "live");
 		},
@@ -451,9 +427,9 @@ export function installSyncStatus(pi: ExtensionAPI, openGraph?: (ctx: ExtensionC
 		}
 		show(ctx);
 	});
-	pi.on("session_start", (_event, ctx) => show(ctx));
+	pi.on("session_start", (_event, ctx) => show(ctx, true));
 	readiness?.subscribe(() => { if (activationContext) show(activationContext); });
-	pi.on("session_switch", (_event, ctx) => show(ctx));
+	pi.on("session_switch", (_event, ctx) => show(ctx, true));
 	pi.on("session_shutdown", (_event, ctx) => {
 		observed.clear();
 		activationContext = undefined;
@@ -463,6 +439,5 @@ export function installSyncStatus(pi: ExtensionAPI, openGraph?: (ctx: ExtensionC
 		plainRows = undefined;
 		if (mounted && ctx.hasUI && typeof ctx.ui.setWidget === "function") ctx.ui.setWidget(STATUS_KEY, undefined);
 		mounted = false;
-		requestRender = undefined;
 	});
 }

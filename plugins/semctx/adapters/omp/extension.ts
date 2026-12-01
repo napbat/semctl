@@ -5,7 +5,7 @@ import { readDisplay, SemctlInspector } from "./inspector";
 import { createGraphOverview } from "./overview";
 import { installSyncStatus, readStatusUpdate } from "./status";
 import type { GraphAppearanceStore } from "./graph-appearance";
-import type { GraphAppearanceKeyMatcher } from "./graph-appearance-panel";
+import type { NativeHost } from "./native-host";
 import { setGraphColorMode } from "./graph-colors";
 
 export { extractAdditionalContext } from "./hook-process";
@@ -141,7 +141,7 @@ function ompMcpTools(pi: ExtensionAPI): OmpMcpTools {
 	return "unavailable";
 }
 
-export function createSemctxExtension(invoker: HookInvoker = createSemctlHookInvoker(), appearance?: GraphAppearanceStore, appearanceKey?: GraphAppearanceKeyMatcher) {
+export function createSemctxExtension(host: NativeHost, invoker: HookInvoker = createSemctlHookInvoker(), appearance?: GraphAppearanceStore) {
 	return function semctxExtension(pi: ExtensionAPI): void {
 		const stopAppearance = appearance?.subscribe(() => setGraphColorMode(appearance.state.value.color));
 		if (appearance) {
@@ -149,7 +149,7 @@ export function createSemctxExtension(invoker: HookInvoker = createSemctlHookInv
 			void appearance.load();
 		}
 		const overview = createGraphOverview(pi, {
-			readDisplay, readStatusUpdate, appearance, appearanceKey,
+			readDisplay, readStatusUpdate, appearance, host,
 			createInspector: (display, requestRender, rawText, presentation) => new SemctlInspector(display, requestRender,
 				() => [{ k: "text", p: { text: rawText.replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "") } }], rawText, "body", presentation ?? "inline"),
 		});
@@ -266,6 +266,6 @@ export function createSemctxExtension(invoker: HookInvoker = createSemctlHookInv
 		});
 		pi.on("tool_result", (event, ctx) => overview.observe(event, ctx));
 		pi.on("mcp_notification", (event, ctx) => overview.observe(event, ctx));
-		installSyncStatus(pi, (ctx, mode) => mode === "live" ? overview.togglePopup(ctx) : overview.open(ctx), overview.readiness);
+		installSyncStatus(pi, host, (ctx, mode) => mode === "live" ? overview.togglePopup(ctx) : overview.open(ctx), overview.readiness);
 	};
 }

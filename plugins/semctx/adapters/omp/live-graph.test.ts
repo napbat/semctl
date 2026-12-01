@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import type { DescribeContext, NativeNode } from "@oh-my-pi/pi-tui";
+import type { DescribeContext, NativeNode } from "./native-node";
 import { LiveGraphPopup, livePopupOverlay, type LiveGraphState } from "./live-graph";
 import type { GraphActivity } from "./graph-activity";
 import type { Display } from "./inspector";
@@ -144,7 +144,7 @@ describe("representative live project graph", () => {
 });
 
 const native: DescribeContext = {
-	cols: 64, dark: true, reduceMotion: false,
+	dark: true, reduceMotion: false,
 	supports: kind => String(kind) === "el" || kind === "section" || kind === "meter", feature: name => name === "styles",
 };
 function tree(root: NativeNode): NativeNode[] {

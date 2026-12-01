@@ -1,9 +1,9 @@
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
-import type { Component, DescribeContext, NativeNode, NativeUiEvent } from "@oh-my-pi/pi-tui";
 import { nativeConceptCue } from "./native-concepts";
-import type { NativeChild } from "@oh-my-pi/pi-tui/native/node";
-import type { RenderResultContextOptions, ToolRenderer, ToolRenderResult } from "@oh-my-pi/pi-tui/tools";
+import type { DescribeContext, NativeChild, NativeNode, NativeUiEvent, NativeView } from "./native-node";
+import type { JSXNode } from "@oh-my-pi/pi-tui";
+import type { NativeHost, NativeSurface } from "./native-host";
 import { GraphInspector, readGraph, type GraphData, type GraphNavigation } from "./graph";
 import { strengths } from "./graph-data/matches.js";
 import { matchScoreIndicator, matchVerificationIcon } from "./match-indicators";
@@ -33,12 +33,6 @@ const OPERATIONS: Record<string, Display["kind"]> = {
 	flows_between: "graph", type_hierarchy: "graph", cycles: "graph", duplicates: "graph", unused: "graph",
 	imports: "graph", symbol_edges: "graph", external_links: "graph", list_projects: "graph", file_outline: "graph",
 	overview: "graph",
-};
-const TITLES: Record<string, string> = {
-	search_codebase: "Code search", read_source: "Read source", batch_lookup: "Find symbols", sync_status: "Index status",
-	find_definition: "Find definition", find_references: "Find references", who_calls: "Find callers",
-	implementations_of: "Find implementations", search_symbols: "Search symbols", expand_chunk: "Expand source",
-	symbol_at_position: "Inspect symbol",
 };
 // Raw, unsanitized MCP identities, not a prefix-based ownership test.
 // Claude/agent-plugin discovery namespaces `${plugin}:${server}`; native OMP packages keep the raw server name.
@@ -193,7 +187,7 @@ function location(h: Hit): string {
 	return `${h.path ?? "Path unavailable"}${h.startLine !== null && h.startLine > 0 ? `:${h.startLine}${h.endLine !== null && h.endLine !== h.startLine ? `–${h.endLine}` : ""}` : ""}`;
 }
 
-export class SemctlInspector implements Component {
+export class SemctlInspector implements NativeView {
 	private readonly expandedHits = new Set<number>();
 	private readonly expandedSections = new Set<string>();
 	private readonly graph?: GraphInspector;
@@ -241,7 +235,6 @@ export class SemctlInspector implements Component {
 			return preview;
 		}, display.identity.codebaseId, this.hits, this.supplementaryGraph ? "body" : graphSummary, presentation);
 	}
-	invalidate(): void { this.rowsCache = undefined; this.graph?.invalidate(); }
 	move(delta: number): void { this.graph?.move(delta); }
 	setActivity(targets: readonly string[]): void { this.graph?.setActivity(targets); }
 	setAppearance(appearance: Readonly<GraphAppearance>): void { this.graph?.setAppearance(appearance); }
@@ -529,7 +522,7 @@ export class SemctlInspector implements Component {
 }
 
 interface HeadBadge { text: string; tone: "muted" | "warning"; title: string }
-/** The tool header carries the codebase identity, so a result body starts with its content. */
+/** The card facts carry the codebase identity, so the inspector body starts with its content. */
 export function identityBadge(id: Display["identity"]): HeadBadge {
 	const name = id.name ?? (id.localRoot !== null && path.isAbsolute(id.localRoot) ? path.basename(id.localRoot) || "checkout" : "Codebase");
 	return { text: `${label(name)}${id.copy === "canonical" ? " · canonical" : ""}`, tone: "muted",
@@ -541,61 +534,66 @@ function headBadges(display: Display): HeadBadge[] {
 	return badges;
 }
 
-/** One tool can render many retained cards. MCP details own each response's local UI state. */
+/**
+ * The body of one semctl MCP result card. OMP draws the card head from its generic tool presenter, so the result
+ * count and the codebase identity lead the body.
+ */
+export class InspectorCard implements NativeView {
+	constructor(readonly view: SemctlInspector, readonly warnings: readonly string[], readonly meta: readonly string[],
+		readonly badges: readonly HeadBadge[]) {}
+	describe(cx: DescribeContext): NativeNode {
+		const badges = this.badges.map((badge): NativeNode => cx.supports("badge")
+			? { k: "badge", p: { text: badge.text, tone: badge.tone, title: badge.title } }
+			: text(badge.text, { tone: badge.tone, title: badge.title, wrap: "none" }));
+		return { k: "col", p: { gap: "sm" }, c: [
+			{ k: "row", key: "facts", p: { role: "semctl.card.facts", gap: "sm", align: "center", wrap: true }, c: [
+				...this.meta.map(fact => text(fact, { tone: "muted", wrap: "none" })), ...badges,
+			] },
+			...this.warnings.map(warning => text(warning, { role: "semctl.partial-answer", tone: "warning", wrap: "word" })),
+			this.view,
+		] };
+	}
+	render(width: number): readonly string[] { return this.view.render(width); }
+}
+
+/** The MCP result shape that OMP passes to a tool's `renderResult` hook. */
+export interface InspectorResult {
+	readonly content: readonly { readonly type: string; readonly text?: string }[];
+	readonly details?: unknown;
+	readonly isError?: boolean;
+}
+
+/** One tool can render many retained cards. MCP details own each response's local UI state and its surface. */
 export function createInspectorRenderer(server: string, operation: string) {
-	return ({ requestRender, fallback }: { requestRender(): void; fallback: ToolRenderer }): ToolRenderer => {
-		interface State {
-			view?: SemctlInspector;
-			result: ToolRenderResult;
-			options: RenderResultContextOptions;
-			args?: unknown;
-		}
+	return (host: Pick<NativeHost, "surface">) => {
+		interface State { view?: SemctlInspector; surface: NativeSurface; expanded: boolean }
 		const states = new WeakMap<object, State>();
 		return {
-			...fallback,
-			mergeCallAndResult: true,
-			describeCall(args, options) {
-				const original = fallback.describeCall?.(args, options);
-				if (operation !== "search_codebase" || !object(args) || typeof args.query !== "string") return original;
-				return { ...original, tool: { ...original?.tool, title: TITLES[operation], target: clean(args.query), targetKind: "query" } };
-			},
-			describeResult(result, options, args) {
+			/** Card output, or `undefined` so that OMP draws its generic result. */
+			renderResult(result: InspectorResult, options: { readonly expanded: boolean; readonly isPartial: boolean }): JSXNode | undefined {
 				const details = result.details;
 				if (result.isError || !object(details) || details.isError === true || details.serverName !== server ||
-					details.mcpToolName !== operation || !object(details.mcpMeta) || options.isPartial || options.cancelled) {
-					return fallback.describeResult?.(result, options, args);
-				}
+					details.mcpToolName !== operation || !object(details.mcpMeta) || options.isPartial) return undefined;
 				const warnings = readWarnings(details.mcpMeta.semctlWarnings);
 				const display = readDisplay(details.mcpMeta.semctlDisplay, operation);
-				if (!display || !warnings) return fallback.describeResult?.(result, options, args);
+				if (!display || !warnings) return undefined;
 				let state = states.get(details);
-				if (!state) { state = { result, options, args }; states.set(details, state); }
-				else { state.result = result; state.options = options; state.args = args; }
+				if (!state) { state = { surface: host.surface(), expanded: options.expanded }; states.set(details, state); }
 				const current = state;
+				current.expanded = options.expanded;
 				if (current.view?.display !== display) {
-					current.view = new SemctlInspector(display, requestRender,
-						() => fallback.describeResult?.(current.result, current.options, current.args)?.body ?? [],
-						result.content.filter(block => block.type === "text").map(block => block.text ?? "").join("\n\n"),
-						"header", "inline", () => current.options.expanded);
+					const raw = result.content.filter(block => block.type === "text").map(block => block.text ?? "").join("\n\n");
+					current.view = new SemctlInspector(display, current.surface.requestRender,
+						() => [{ k: "text", p: { text: clean(raw), wrap: "word" } }], raw, "header", "inline", () => current.expanded);
 				}
 				const count = display.kind === "search" ? display.hits.length :
 					display.kind === "batch" ? display.symbols.reduce((sum, s) => sum + s.hits.length, 0) : undefined;
-				return {
-					tool: { title: display.kind === "graph" ? clean(display.title) : TITLES[operation] ?? `${server}/${operation}`,
-						target: display.kind === "graph" ? clean(display.query ?? "") :
-							display.kind === "search" ? clean(display.query) : display.kind === "source" ? display.path :
-							display.kind === "batch" && display.symbols.length === 1 ? clean(display.symbols[0].symbol) : undefined,
-						targetKind: display.kind === "source" || operation === "expand_chunk" ? "path" :
-							display.kind === "search" || operation === "search_symbols" ? "query" : "text",
-						// The body badge already marks a partial graph; the header says when relationships are missing rather than zero.
-						meta: display.kind === "graph" ? [`${display.nodes.length} nodes`, display.edges.length ? `${display.edges.length} links`
-							: display.truncated || display.loading ? "relationships unavailable" : "0 links"] : count === undefined ? undefined : [
-								`${!options.expanded && count > COMPACT_MATCHES ? `${COMPACT_MATCHES} of ` : ""}${count} ${count === 1 ? "match" : "matches"}`,
-							], badges: headBadges(display) },
-					body: [...warnings.map(warning => text(warning, { role: "semctl.partial-answer", tone: "warning", wrap: "word" })), current.view],
-					inline: true,
-					preview: "children",
-				};
+				// The graph badge already marks a partial graph; the facts say when relationships are missing rather than zero.
+				const meta = display.kind === "graph" ? [`${display.nodes.length} nodes`, display.edges.length ? `${display.edges.length} links`
+					: display.truncated || display.loading ? "relationships unavailable" : "0 links"] : count === undefined ? [] : [
+						`${!options.expanded && count > COMPACT_MATCHES ? `${COMPACT_MATCHES} of ` : ""}${count} ${count === 1 ? "match" : "matches"}`,
+					];
+				return current.surface.render(new InspectorCard(current.view, warnings, meta, headBadges(display)));
 			},
 		};
 	};

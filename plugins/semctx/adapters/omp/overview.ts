@@ -1,7 +1,8 @@
 import * as path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
-import type { Component, DescribeContext, NativeNode, NativeUiEvent } from "@oh-my-pi/pi-tui";
+import type { NativeView } from "./native-node";
+import type { NativeHost } from "./native-host";
 import type { StatusUpdate } from "./status";
 import type { Display } from "./inspector";
 import { indexingCounts, type GraphIndexingCounts } from "./graph-indexing";
@@ -11,9 +12,8 @@ import { setAffinityRunner } from "./graph-affinity";
 import { readDocSources } from "./doc-sources";
 import type { DocSource } from "./graph-data/doc-concepts.js";
 import { LiveGraphPopup, livePopupOverlay, type LiveGraphState } from "./live-graph";
-import { NativeSurface } from "./native-surface";
 import { GraphAppearanceStore } from "./graph-appearance";
-import { GraphAppearancePanel, type GraphAppearanceKeyMatcher } from "./graph-appearance-panel";
+import { GraphAppearancePanel } from "./graph-appearance-panel";
 import { GraphPage } from "./graph-page";
 import { readWarnings } from "./partial-answers";
 
@@ -91,12 +91,12 @@ function queryDiagnostic(stderr: string, warnings: readonly string[] | undefined
 }
 
 export interface GraphOverviewDependencies {
+	host: NativeHost;
 	readDisplay(value: unknown, operation: string, localOverview?: boolean): Display | undefined;
-	createInspector(display: Display, requestRender: () => void, rawText: string, presentation?: "overview"): Component;
+	createInspector(display: Display, requestRender: () => void, rawText: string, presentation?: "overview"): NativeView;
 	readStatusUpdate?(params: unknown, previous?: StatusUpdate): StatusUpdate | undefined;
 	scheduleRefresh?(callback: () => void, delay: number): () => void;
 	appearance?: GraphAppearanceStore;
-	appearanceKey?: GraphAppearanceKeyMatcher;
 	/** Reads the checkout docs of a validated overview. The default reads the local files. */
 	readDocSources?(display: Display, signal: AbortSignal): Promise<readonly DocSource[]>;
 }
@@ -219,8 +219,8 @@ export function createGraphOverview(pi: ExtensionAPI, dependencies: GraphOvervie
 		if (closeAppearance || typeof ctx.ui.custom !== "function") return;
 		let ownedClose: (() => void) | undefined;
 		try {
-			await ctx.ui.custom<undefined>((tui, _theme, keys, done) => {
-				const surface = new NativeSurface(tui);
+			await ctx.ui.custom<undefined>((_ui, _theme, keys, done) => {
+				const surface = dependencies.host.surface();
 				let panel: GraphAppearancePanel | undefined, disposed = false;
 				const dispose = () => {
 					if (disposed) return;
@@ -230,28 +230,12 @@ export function createGraphOverview(pi: ExtensionAPI, dependencies: GraphOvervie
 				const close = () => { if (!disposed) { dispose(); done(undefined); } };
 				closeAppearance = close;
 				ownedClose = close;
-				panel = new GraphAppearancePanel(appearance, () => tui.requestRender(), close, (data, key) => {
-					if (key === "left" || key === "right") return dependencies.appearanceKey?.(data, key) ?? false;
-					const action = { up: "tui.select.up", down: "tui.select.down", enter: "tui.select.confirm", escape: "tui.select.cancel" } as const;
-					return keys.matches(data, action[key]);
-				});
-				const view = panel;
-				return {
-					nativeOverlay: view.nativeOverlay,
-					// Keep keyboard ownership without blurring the graph being adjusted.
-					nativeSheet: (cx: DescribeContext) => cx.supports("overlay"),
-					describe(cx: DescribeContext): NativeNode {
-						surface.prepare(cx);
-						const body = view.describe(cx);
-						return cx.supports("overlay") ? { k: "overlay", key: "appearance",
-							p: { ...view.nativeOverlay, modal: false, anchor: "center" }, c: [body] } : body;
-					},
-					render: (width: number) => view.render(width),
-					handleInput: (data: string) => view.handleInput(data),
-					handleNativeEvent: (event: NativeUiEvent) => view.handleNativeEvent(event),
-					dispose,
-				};
-			}, { overlay: true, overlayOptions: { width: 48, maxHeight: "85%" } });
+				const action = { up: "tui.select.up", down: "tui.select.down", enter: "tui.select.confirm", escape: "tui.select.cancel" } as const;
+				panel = new GraphAppearancePanel(appearance, surface.requestRender, close, (key, name) =>
+					name === "left" || name === "right" ? key.id === name : keys.matches(key, action[name]));
+				// A modeless sheet keeps keyboard ownership without blurring the graph being adjusted.
+				return surface.overlay(panel, { ...panel.nativeOverlay, modal: false, anchor: "center" });
+			}, { overlay: true });
 		} catch (error) {
 			ownedClose?.();
 			ctx.ui.notify?.(error instanceof Error ? error.message : "Graph appearance popup failed.", "error");
@@ -461,14 +445,13 @@ export function createGraphOverview(pi: ExtensionAPI, dependencies: GraphOvervie
 				const request = state.display || !entry?.last ? state : { ...state, text: entry.last.text, display: entry.last.display };
 				return { request, activity: activity(root, request), appearance: appearance.state.value, appearanceError: appearance.state.error };
 			};
-			let view: LiveGraphPopup | undefined, surface: NativeSurface | undefined, closed = false;
+			let view: LiveGraphPopup | undefined, closed = false;
 			let unsubscribeAppearance: (() => void) | undefined;
 			const dispose = () => {
 				if (closed) return;
 				closed = true;
 				unsubscribeAppearance?.();
 				view?.dispose();
-				surface?.dispose();
 				if (owner === popupGeneration) { closeAppearance?.(); stopLoadingRefresh(); stopProgressRefresh(); popup = undefined; popupGeneration++; if (!live) tracker.clearReceipts(); }
 			};
 			const close = () => {
@@ -481,27 +464,23 @@ export function createGraphOverview(pi: ExtensionAPI, dependencies: GraphOvervie
 			unsubscribeAppearance = appearance.subscribe(() => { if (current() && !closed) view?.update(snapshot()); });
 			void appearance.load();
 			try {
-				ctx.ui.setWidget("semctl.live", tui => {
-					surface = new NativeSurface(tui);
-					view = new LiveGraphPopup(snapshot(), () => tui.requestRender(), {
-						close,
-						refresh: () => { if (current()) { userRefresh = true; void warm(ctx, true); } },
-						expand: () => { if (current()) void this.open(ctx); },
-						appearance: () => { if (current()) void showAppearance(ctx); },
-						resize: size => { if (current()) void appearance.update({ popup: size }); },
-					});
-					void warm(ctx);
-					if (!current()) dispose();
-					return {
-						render: width => closed ? [] : view!.render(width),
-						describe(cx) {
-							surface?.prepare(cx);
-							// One dialog owns focus: the popup stays mounted but hidden while the full page is open, so its state returns unchanged.
-							return { k: "overlay", key: "semctl-live", p: livePopupOverlay(appearance.state.value.popup, closed || live !== undefined), c: view ? [view] : [] };
-						},
-						dispose,
-					};
-				}, { placement: "aboveEditor" });
+				// The host can build widget output more than once. The view lives until the popup closes.
+				const surface = dependencies.host.surface();
+				const shown = view = new LiveGraphPopup(snapshot(), surface.requestRender, {
+					close,
+					refresh: () => { if (current()) { userRefresh = true; void warm(ctx, true); } },
+					expand: () => { if (current()) void this.open(ctx); },
+					appearance: () => { if (current()) void showAppearance(ctx); },
+					resize: size => { if (current()) void appearance.update({ popup: size }); },
+				});
+				const frame: NativeView = {
+					render: width => closed ? [] : shown.render(width),
+					// One dialog owns focus: the popup stays mounted but hidden while the full page is open, so its state returns unchanged.
+					describe: () => ({ k: "overlay", key: "semctl-live", p: livePopupOverlay(appearance.state.value.popup, closed || live !== undefined), c: [shown] }),
+				};
+				ctx.ui.setWidget("semctl.live", () => surface.render(frame), { placement: "aboveEditor" });
+				void warm(ctx);
+				if (!current()) dispose();
 			} catch (error) {
 				if (!current()) return;
 				close();
@@ -526,10 +505,10 @@ export function createGraphOverview(pi: ExtensionAPI, dependencies: GraphOvervie
 			let operation = GRAPH_OPERATIONS[0], args: string[] = [];
 			while (owner === generation && graphRoot(ctx.cwd) === root) {
 				let currentRequest: GraphRequest | undefined;
-				const choice = await ctx.ui.custom<string | undefined>((tui, _theme, keys, done) => {
-					const surface = new NativeSurface(tui);
+				const choice = await ctx.ui.custom<string | undefined>((ui, _theme, keys, done) => {
+					const surface = dependencies.host.surface();
 					let page: GraphPage | undefined, disposed = false;
-					const request = new GraphRequest(pi.exec.bind(pi), dependencies, () => tui.requestRender(),
+					const request = new GraphRequest(pi.exec.bind(pi), dependencies, surface.requestRender,
 						operation.id === "overview" && catalog?.root === root ? catalog.request : undefined);
 					currentRequest = request;
 					const dispose = () => {
@@ -548,26 +527,19 @@ export function createGraphOverview(pi: ExtensionAPI, dependencies: GraphOvervie
 					};
 					page = new GraphPage({
 						operation, operations: GRAPH_OPERATIONS, cwd: ctx.cwd, state: () => request.state,
-						activity: () => activity(root, request.state), appearance, appearanceKey: dependencies.appearanceKey,
-						createInspector: dependencies.createInspector, requestRender: () => tui.requestRender(),
-						height: () => Math.max(1, tui.terminal.rows - 7),
-						matches: (data, key) => keys.matches(data, `tui.select.${key}`),
+						activity: () => activity(root, request.state), appearance,
+						createInspector: dependencies.createInspector, requestRender: surface.requestRender,
+						height: () => Math.max(1, ui.size().rows - 7),
+						matches: (key, name) => keys.matches(key, `tui.select.${name}`),
 						close, refresh: () => { void request.run(operation, args, ctx.cwd, () => observedCwd ?? ctx.cwd); },
 						showAppearance: () => { void showAppearance(ctx); },
 					});
-					const view = page;
-					live = { root, request, render: () => tui.requestRender(), close: () => close() };
+					live = { root, request, render: surface.requestRender, close: () => close() };
+					// The live popup hides while the page is open.
+					popup?.render("state");
 					void request.run(operation, args, ctx.cwd, () => observedCwd ?? ctx.cwd);
-					return {
-						nativeOverlay: view.nativeOverlay,
-						dispose,
-						invalidate: () => view.invalidate(),
-						render: (width: number) => view.render(width),
-						describe(cx: DescribeContext): NativeNode { surface.prepare(cx); return view.describe(cx); },
-						handleNativeEvent: (event: NativeUiEvent) => view.handleNativeEvent(event),
-						handleInput: (data: string) => view.handleInput(data),
-					};
-				}, { overlay: true, overlayOptions: { width: "88%", maxHeight: "90%" } });
+					return surface.overlay(page, { ...page.nativeOverlay, anchor: "center", modal: true });
+				}, { overlay: true });
 				currentRequest?.cancel();
 				if (owner !== generation) return;
 				live = undefined;

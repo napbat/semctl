@@ -1,193 +1,202 @@
 import { describe, expect, test } from "bun:test";
-import type { CustomTool, ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
-import type { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp";
-import type { DescribeContext, NativeNode } from "@oh-my-pi/pi-tui";
-import type { NativeToolView, RenderResultOptions, ToolRenderResult } from "@oh-my-pi/pi-tui/tools";
-import { SemctlInspector } from "./inspector";
+import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
+import { InspectorCard, SemctlInspector, type InspectorResult } from "./inspector";
 import { installMcpPresentation } from "./mcp-presentation";
+import type { NativeHost } from "./native-host";
+import type { DescribeContext } from "./native-node";
 
-type Manager = Pick<MCPManager, "getTools" | "addToolsChangedListener">;
-const options: RenderResultOptions = { expanded: false, isPartial: false };
-class StockTool {
-	name = "mcp__semctx_search_codebase";
-	label = "stock label";
-	description = "stock description";
-	parameters = { type: "object" };
-	approval = "write";
-	loadMode = "discoverable";
-	mcpReadOnlyHint = true;
-	calls = 0;
-	constructor(public mcpServerName = "semctx", public mcpToolName = "search_codebase") {}
-	formatApprovalDetails() { return this.label; }
-	async execute() {
-		this.calls++;
-		return { content: [{ type: "text", text: this.label }] };
+interface Options { readonly expanded: boolean; readonly isPartial: boolean }
+type Render = (result: InspectorResult, options: Options) => unknown;
+const options: Options = { expanded: false, isPartial: false };
+const cx: DescribeContext = { dark: true, reduceMotion: false, supports: () => true, feature: () => false };
+const stockRender: Render = () => "stock card";
+/** The forms of the stock hook on OMP's MCP tool prototype: absent, a method, or an accessor. */
+const STOCK = [undefined, "method", "accessor"] as const;
+
+/** A stand-in for OMP's `MCPTool`: identity and policy on the instance, behavior on the prototype. */
+function toolClass(stock?: (typeof STOCK)[number]) {
+	class StockTool {
+		name = "mcp__semctx_search_codebase";
+		label = "stock label";
+		description = "stock description";
+		parameters = { type: "object" };
+		readonly approval = "write";
+		loadMode = "discoverable";
+		mcpReadOnlyHint = true;
+		calls = 0;
+		// The result hook is a prototype member, so the instance declares no own property for it.
+		declare readonly renderResult?: Render;
+		constructor(public mcpServerName = "semctx", public mcpToolName = "search_codebase") {}
+		formatApprovalDetails() { return this.label; }
+		async execute() {
+			this.calls++;
+			return { content: [{ type: "text", text: this.label }] };
+		}
+		renderCall() { return { render: () => [this.label] }; }
 	}
-	renderCall() { return { render: () => [this.label] }; }
-	renderResult() { return { render: () => [`${this.label} ANSI result`] }; }
-	describeCall(_args: unknown, _options: RenderResultOptions): NativeToolView {
-		return { tool: { title: this.label }, body: [{ k: "text", p: { text: `${this.label} native call` } }] };
-	}
-	describeResult(_result: ToolRenderResult, _options: RenderResultOptions, _args?: unknown): NativeToolView {
-		return { body: [{ k: "text", p: { text: `${this.label} native result` } }] };
-	}
+	if (stock === "method") Object.defineProperty(StockTool.prototype, "renderResult", { value: stockRender, writable: true, configurable: true });
+	// The accessor gives the stock hook only to the tool instance that reads it.
+	if (stock === "accessor") Object.defineProperty(StockTool.prototype, "renderResult", {
+		get(this: unknown) { return this instanceof StockTool ? stockRender : undefined; }, configurable: true,
+	});
+	return StockTool;
+}
+function host(native: () => boolean = () => true): Pick<NativeHost, "native" | "surface"> {
+	return { native, surface: () => ({ requestRender: () => {}, render: view => view as never, overlay: view => view as never, dispose: () => {} }) };
 }
 function session() {
 	const shutdown: (() => void)[] = [];
 	const pi = { on(event: string, handler: () => void) { if (event === "session_shutdown") shutdown.push(handler); } } as unknown as ExtensionAPI;
 	return { pi, shutdown, close() { for (const callback of shutdown) callback(); } };
 }
-function manager(...initial: StockTool[]) {
-	let tools = initial, removed = 0;
-	const listeners = new Set<() => void>();
-	const api: Manager = {
-		getTools() { return tools as unknown as CustomTool[]; },
-		addToolsChangedListener(listener) {
-			listeners.add(listener);
-			return () => { removed++; listeners.delete(listener); };
-		},
-	};
-	return { api, listeners, get removed() { return removed; }, replace(...next: StockTool[]) {
-		tools = next;
-		for (const listener of listeners) listener();
+function display() {
+	return { version: 1, kind: "search", query: "query", indexWarning: null, hits: [{
+		path: "src/main.ts", symbol: "main", qualifiedName: "main", language: "typescript", kind: "function", score: 2,
+		startLine: 1, endLine: 1, startByte: null, endByte: null, snippet: "function main() {}",
+		snippetStartLine: 1, snippetEndLine: 1, snippetStartByte: null, snippetEndByte: null, focusLine: 1, focusByte: null,
+		codebaseId: "cb", binding: { state: "not-probed", reason: null },
+	}], identity: { codebaseId: "cb", name: null, localRoot: null, copy: "canonical" } };
+}
+function result(server = "semctx", details: Record<string, unknown> = {}): InspectorResult {
+	return { content: [{ type: "text", text: "unchanged producer output" }], details: {
+		serverName: server, mcpToolName: "search_codebase", mcpMeta: { semctlDisplay: display() }, ...details,
 	} };
 }
-function result(server = "semctx", query = "query"): ToolRenderResult {
-	return { content: [{ type: "text", text: "unchanged producer output" }], details: {
-		serverName: server, mcpToolName: "search_codebase", mcpMeta: { semctlDisplay: {
-			version: 1, kind: "search", query, indexWarning: null, hits: [{
-				path: "src/main.ts", symbol: "main", qualifiedName: "main", language: "typescript", kind: "function", score: 2,
-				startLine: 1, endLine: 1, startByte: null, endByte: null, snippet: "function main() {}",
-				snippetStartLine: 1, snippetEndLine: 1, snippetStartByte: null, snippetEndByte: null, focusLine: 1, focusByte: null,
-				codebaseId: "cb", binding: { state: "not-probed", reason: null },
-			}],
-			identity: { codebaseId: "cb", name: null, localRoot: null, copy: "canonical" },
-		} },
-	} };
+function card(render: Render | undefined, value = result(), state = options): InspectorCard {
+	const rendered = render?.(value, state);
+	if (!(rendered instanceof InspectorCard)) throw new Error("Missing semctl result card");
+	return rendered;
 }
 
-describe("stock MCP presentation decoration", () => {
-	test("only native presentation changes; execution, ANSI, identity, schema and approval remain stock", async () => {
-		const tool = new StockTool(), m = manager(tool), s = session();
-		const original = Object.getOwnPropertyDescriptors(tool);
-		const execute = tool.execute, ansiCall = tool.renderCall, ansiResult = tool.renderResult;
-		installMcpPresentation(s.pi, m.api);
-		for (const [key, descriptor] of Object.entries(original)) expect(Object.getOwnPropertyDescriptor(tool, key)).toEqual(descriptor);
-		expect(tool.execute).toBe(execute);
-		expect(tool.renderCall).toBe(ansiCall);
-		expect(tool.renderResult).toBe(ansiResult);
-		expect(tool.calls).toBe(0);
+describe("MCP result card hook", () => {
+	test("only the result hook changes; execution, call rendering, identity, schema and approval stay stock", async () => {
+		const Tool = toolClass(), tool = new Tool(), s = session();
+		const prototype = Object.getOwnPropertyDescriptors(Tool.prototype), own = Object.getOwnPropertyDescriptors(tool);
+		installMcpPresentation(s.pi, Tool.prototype, host());
+		const installed = Object.getOwnPropertyDescriptors(Tool.prototype);
+		expect(Object.keys(installed).sort()).toEqual([...Object.keys(prototype), "renderResult"].sort());
+		for (const key of Object.keys(prototype)) expect(installed[key]).toEqual(prototype[key]);
+		expect(Object.getOwnPropertyDescriptors(tool)).toEqual(own);
 		expect(tool.formatApprovalDetails()).toBe("stock label");
-		expect(tool.renderResult().render()).toEqual(["stock label ANSI result"]);
-		expect(tool.describeCall({ query: "native query" }, options).tool).toMatchObject({ title: "Code search", target: "native query" });
-		expect(tool.describeResult(result(), options).body?.[0]).toBeInstanceOf(SemctlInspector);
+		expect(tool.renderCall().render()).toEqual(["stock label"]);
+		const value = result(), before = JSON.stringify(value);
+		expect(card(tool.renderResult, value).view).toBeInstanceOf(SemctlInspector);
+		expect(JSON.stringify(value)).toBe(before);
+		expect(tool.calls).toBe(0);
 		expect((await tool.execute()).content).toEqual([{ type: "text", text: "stock label" }]);
 		expect(tool.calls).toBe(1);
 		s.close();
-		expect(Object.hasOwn(tool, "describeCall")).toBe(false);
-		expect(Object.hasOwn(tool, "describeResult")).toBe(false);
+		expect(Object.getOwnPropertyDescriptors(Tool.prototype)).toEqual(prototype);
 	});
 	test("raw identity matching excludes lookalikes and unsupported operations", () => {
-		const tools = [new StockTool("semctx"), new StockTool("semctx:semctx"),
-			new StockTool("semctx-other"), new StockTool("other:semctx"), new StockTool("semctx", "not_supported")];
-		const m = manager(...tools), s = session();
-		const originals = tools.map(tool => tool.describeResult);
-		installMcpPresentation(s.pi, m.api);
-		for (let i = 0; i < tools.length; i++) {
-			if (i < 2) expect(tools[i].describeResult(result(tools[i].mcpServerName), options).body?.[0]).toBeInstanceOf(SemctlInspector);
-			else expect(tools[i].describeResult).toBe(originals[i]);
+		for (const stock of STOCK) {
+			const Tool = toolClass(stock), s = session(), original = stock ? stockRender : undefined;
+			const tools = [new Tool("semctx"), new Tool("semctx:semctx"), new Tool("semctx-other"), new Tool("other:semctx"),
+				new Tool("Semctx"), new Tool("semctx", "not_supported"), new Tool("semctx", "searchCodebase")];
+			installMcpPresentation(s.pi, Tool.prototype, host());
+			for (const tool of tools.slice(0, 2)) expect(card(tool.renderResult, result(tool.mcpServerName)).view).toBeInstanceOf(SemctlInspector);
+			for (const tool of tools.slice(2)) expect(tool.renderResult).toBe(original);
+			s.close();
 		}
-		s.close();
 	});
-	test("native fallback stays bound to its original tool for errors, streaming and malformed carriers", () => {
-		const tool = new StockTool(), m = manager(tool), s = session();
-		installMcpPresentation(s.pi, m.api);
-		const describeResult = tool.describeResult;
-		const cases: [ToolRenderResult, RenderResultOptions][] = [
+	test("plain terminals keep the stock MCP card", () => {
+		let tern = false;
+		for (const stock of STOCK) {
+			const Tool = toolClass(stock), tool = new Tool(), s = session(), original = stock ? stockRender : undefined;
+			tern = false;
+			installMcpPresentation(s.pi, Tool.prototype, host(() => tern));
+			expect(tool.renderResult).toBe(original);
+			tern = true;
+			expect(card(tool.renderResult).view).toBeInstanceOf(SemctlInspector);
+			tern = false;
+			expect(tool.renderResult).toBe(original);
+			s.close();
+		}
+	});
+	test("errors, partial results and malformed carriers leave OMP's generic card", () => {
+		const Tool = toolClass(), tool = new Tool(), s = session();
+		installMcpPresentation(s.pi, Tool.prototype, host());
+		const render = tool.renderResult;
+		const cases: [InspectorResult, Options][] = [
+			[{ content: [] }, options],
 			[{ content: [], details: {} }, options],
 			[{ ...result(), isError: true }, options],
+			[result("semctx", { isError: true }), options],
 			[result("unrelated"), options],
+			[result("semctx", { mcpToolName: "read_source" }), options],
+			[result("semctx", { mcpMeta: { semctlDisplay: { version: 99 } } }), options],
+			[result("semctx", { mcpMeta: { semctlDisplay: display(), semctlWarnings: [42] } }), options],
 			[result(), { ...options, isPartial: true }],
-			[result(), { ...options, cancelled: true }],
 		];
-		for (const [value, state] of cases) {
-			const fallback = describeResult(value, state).body?.[0] as NativeNode;
-			expect(fallback).toMatchObject({ k: "text", p: { text: "stock label native result" } });
+		for (const [value, state] of cases) expect(render?.(value, state)).toBeUndefined();
+		expect(card(render).view).toBeInstanceOf(SemctlInspector);
+		s.close();
+	});
+	test("shared sessions install once and restore the exact original hook after the final owner shuts down", () => {
+		for (const stock of STOCK) {
+			const Tool = toolClass(stock), tool = new Tool(), a = session(), b = session();
+			const original = Object.getOwnPropertyDescriptor(Tool.prototype, "renderResult");
+			installMcpPresentation(a.pi, Tool.prototype, host());
+			const installed = Object.getOwnPropertyDescriptor(Tool.prototype, "renderResult"), render = tool.renderResult;
+			installMcpPresentation(a.pi, Tool.prototype, host());
+			installMcpPresentation(b.pi, Tool.prototype, host());
+			expect(a.shutdown).toHaveLength(1);
+			expect(b.shutdown).toHaveLength(1);
+			expect(Object.getOwnPropertyDescriptor(Tool.prototype, "renderResult")).toEqual(installed);
+			expect(tool.renderResult).toBe(render);
+			a.close();
+			expect(Object.getOwnPropertyDescriptor(Tool.prototype, "renderResult")).toEqual(installed);
+			expect(tool.renderResult).toBe(render);
+			b.close();
+			expect(Object.getOwnPropertyDescriptor(Tool.prototype, "renderResult")).toEqual(original);
+			expect(Object.hasOwn(Tool.prototype, "renderResult")).toBe(stock !== undefined);
+			// A later session installs again. The shutdown of an earlier session does not remove it.
+			const c = session();
+			installMcpPresentation(c.pi, Tool.prototype, host());
+			a.close(); b.close();
+			expect(card(tool.renderResult).view).toBeInstanceOf(SemctlInspector);
+			c.close();
+			expect(Object.getOwnPropertyDescriptor(Tool.prototype, "renderResult")).toEqual(original);
 		}
+	});
+	test("cleanup leaves a hook that another party replaced after install", () => {
+		const Tool = toolClass(), tool = new Tool(), s = session();
+		installMcpPresentation(s.pi, Tool.prototype, host());
+		const external: Render = () => "external card";
+		const replaced = { value: external, writable: true, enumerable: false, configurable: true };
+		Object.defineProperty(Tool.prototype, "renderResult", replaced);
 		s.close();
+		expect(Object.getOwnPropertyDescriptor(Tool.prototype, "renderResult")).toEqual(replaced);
+		expect(tool.renderResult).toBe(external);
 	});
-	test("shared sessions install once and restore only after the final owner shuts down", () => {
-		const tool = new StockTool(), m = manager(tool), a = session(), b = session();
-		const original = tool.describeResult;
-		installMcpPresentation(a.pi, m.api);
-		const wrapped = tool.describeResult;
-		installMcpPresentation(a.pi, m.api);
-		installMcpPresentation(b.pi, m.api);
-		expect(a.shutdown).toHaveLength(1);
-		expect(m.listeners.size).toBe(1);
-		expect(tool.describeResult).toBe(wrapped);
-		a.close();
-		expect(tool.describeResult).toBe(wrapped);
-		expect(m.removed).toBe(0);
-		b.close();
-		expect(tool.describeResult).toBe(original);
-		expect(m.listeners.size).toBe(0);
-		expect(m.removed).toBe(1);
-		a.close(); b.close();
-		expect(m.removed).toBe(1);
-	});
-	test("reconnect preserves retained match chips until the final session owner shuts down", () => {
-		const old = new StockTool(), next = new StockTool(), m = manager(old), a = session(), b = session();
-		const originalOld = old.describeResult, originalNext = next.describeResult;
-		const cx: DescribeContext = { cols: 100, dark: true, reduceMotion: false, supports: () => true, feature: () => false };
-		installMcpPresentation(a.pi, m.api);
-		installMcpPresentation(b.pi, m.api);
-		const wrappedOld = old.describeResult, value = result();
-		const initial = old.describeResult(value, options).body?.[0];
-		if (!(initial instanceof SemctlInspector)) throw new Error("Missing initial native inspector");
-		expect(JSON.stringify(initial.describe(cx))).toContain('"key":"hit-0"');
-		m.replace(next);
-		expect(old.describeResult).toBe(wrappedOld);
-		expect(next.describeResult).not.toBe(originalNext);
-		const wrappedNext = next.describeResult;
-		m.replace(next);
-		expect(next.describeResult).toBe(wrappedNext);
-		expect(old.describeResult(value, options).body?.[0]).toBe(initial);
-		expect(JSON.stringify(initial.describe(cx))).toContain('"key":"hit-0"');
-		expect(next.describeResult(result(), options).body?.[0]).toBeInstanceOf(SemctlInspector);
-		a.close();
-		expect(old.describeResult).toBe(wrappedOld);
-		expect(old.describeResult(value, options).body?.[0]).toBe(initial);
-		b.close();
-		expect(old.describeResult).toBe(originalOld);
-		expect(next.describeResult).toBe(originalNext);
-		expect(Object.hasOwn(old, "describeResult")).toBe(false);
-	});
-	test("shared instances across managers cannot stack wrappers or restore another owner's hooks", () => {
-		const tool = new StockTool(), one = manager(tool), two = manager(tool), a = session(), b = session();
-		const original = tool.describeResult;
-		installMcpPresentation(a.pi, one.api);
-		const wrapped = tool.describeResult;
-		installMcpPresentation(b.pi, two.api);
-		expect(tool.describeResult).toBe(wrapped);
-		one.replace();
-		expect(tool.describeResult).toBe(wrapped);
-		a.close();
-		expect(tool.describeResult).toBe(wrapped);
-		b.close();
-		expect(tool.describeResult).toBe(original);
-	});
-	test("cleanup preserves subsequent changes and restores exact original own descriptors", () => {
-		const tool = new StockTool(), m = manager(tool), s = session();
-		Object.defineProperty(tool, "describeCall", { value: tool.describeCall, writable: true, configurable: true, enumerable: true });
-		const original = Object.getOwnPropertyDescriptor(tool, "describeCall");
-		installMcpPresentation(s.pi, m.api);
-		const external = () => ({ body: [] });
-		tool.describeResult = external;
-		m.replace(tool);
-		expect(tool.describeResult).toBe(external);
+	test("tool wrappers created before or after install read the live hook", () => {
+		const Tool = toolClass(), tool = new Tool(), s = session();
+		// OMP mounts a tool behind a wrapper that forwards each member through a getter.
+		const wrap = (target: { readonly renderResult?: Render }) => ({ get renderResult() { return target.renderResult; } });
+		const early = wrap(tool);
+		expect(early.renderResult).toBeUndefined();
+		installMcpPresentation(s.pi, Tool.prototype, host());
+		const late = wrap(tool), value = result();
+		expect(late.renderResult).toBe(tool.renderResult);
+		expect(early.renderResult).toBe(tool.renderResult);
+		expect(card(late.renderResult, value).view).toBe(card(early.renderResult, value).view);
 		s.close();
-		expect(tool.describeResult).toBe(external);
-		expect(Object.getOwnPropertyDescriptor(tool, "describeCall")).toEqual(original);
+		expect(early.renderResult).toBeUndefined();
+		expect(late.renderResult).toBeUndefined();
+	});
+	test("repeated hook reads retain the card state of the same tool and result details", () => {
+		const Tool = toolClass(), tool = new Tool(), s = session();
+		installMcpPresentation(s.pi, Tool.prototype, host());
+		const value = result(), first = card(tool.renderResult, value);
+		expect(JSON.stringify(first.view.describe(cx))).not.toContain('"k":"code"');
+		first.view.handleNativeEvent({ type: "action", key: "hit-0", act: "hit:0", mods: [] });
+		const opened = JSON.stringify(first.view.describe(cx));
+		expect(opened).toContain('"k":"code"');
+		expect(tool.renderResult).toBe(tool.renderResult);
+		const again = card(tool.renderResult, value);
+		expect(again.view).toBe(first.view);
+		expect(JSON.stringify(again.view.describe(cx))).toBe(opened);
+		expect(card(tool.renderResult, result()).view).not.toBe(first.view);
+		s.close();
 	});
 });

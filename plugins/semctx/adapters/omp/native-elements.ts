@@ -1,5 +1,4 @@
-import type { DescribeContext, NativeNode } from "@oh-my-pi/pi-tui";
-import type { NativeChild } from "@oh-my-pi/pi-tui/native/node";
+import type { DescribeContext, NativeChild, NativeNode } from "./native-node";
 import type { TspCommonProps, TspKind } from "@oh-my-pi/pi-wire";
 
 interface ElementProps extends TspCommonProps {

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import type { DescribeContext } from "@oh-my-pi/pi-tui";
+import type { DescribeContext } from "./native-node";
 import { conceptRevision, groupConcept, lookupConcept, resetConcepts, setConceptSnapshot, subscribeConcepts } from "./concept-colors";
 import { bindGraphGroupColors, getGraphColorMode, graphColorRevision, graphGroupColor, lookupGraphColor, setGraphColorMode } from "./graph-colors";
 import type { GraphData } from "./graph";
@@ -147,7 +147,7 @@ describe("shared codebase graph colors", () => {
 		bindGraphGroupColors(projected, "doc-colors", [doc, directory, queue]);
 		expect(lookupGraphColor("doc-colors", projected, "concepts")).toBe(group!);
 		expect(graphGroupColor("doc-colors", [queue, file("lib/other.ts")], "concepts")).toBeUndefined();
-		const cx: DescribeContext = { cols: 80, dark: true, reduceMotion: false, supports: () => true, feature: name => name === "styles" };
+		const cx: DescribeContext = { dark: true, reduceMotion: false, supports: () => true, feature: name => name === "styles" };
 		const title = (value: typeof color) => value && nativeGraphColorCue(value, cx)?.p.title;
 		expect(title(color)).toBe("Concept: Dispatch\nFrom docs/dispatch.md · mentioned in the doc");
 		expect(title(folder)).toBe("Concept: Dispatch\nFrom docs/dispatch.md · same folder");

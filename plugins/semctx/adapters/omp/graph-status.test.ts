@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import type { DescribeContext, NativeNode } from "@oh-my-pi/pi-tui";
+import type { DescribeContext, NativeNode } from "./native-node";
 import type { GraphActivity } from "./graph-activity";
 import type { GraphRequestState } from "./overview";
 import { GRAPH_STATUS_STYLES, graphStatus, graphStatusModel } from "./graph-status";
@@ -57,7 +57,7 @@ describe("graph status evidence precedence", () => {
 	});
 });
 
-const native: DescribeContext = { cols: 40, dark: true, reduceMotion: false, supports: () => true, feature: () => true };
+const native: DescribeContext = { dark: true, reduceMotion: false, supports: () => true, feature: () => true };
 function nodes(root: NativeNode): NativeNode[] {
 	return [root, ...(root.c ?? []).flatMap(child => "k" in child ? nodes(child) : [])];
 }

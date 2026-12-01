@@ -1,4 +1,4 @@
-import type { Component, DescribeContext, NativeNode, NativeUiEvent } from "@oh-my-pi/pi-tui";
+import type { DescribeContext, NativeNode, NativeUiEvent, NativeView } from "./native-node";
 import { nativeGraphColorCue } from "./native-concepts";
 import type { Hit } from "./inspector";
 import { graphNodeTitle, graphPreview } from "./graph-preview";
@@ -98,10 +98,10 @@ export interface GraphNavigation { scope?: string; trail?: string[]; selected?: 
 const nodeIdentity = (node: GraphData["nodes"][number]) => JSON.stringify([node.category ?? null, node.path ?? null, node.hit?.path ?? null, node.hit?.symbol ?? null, node.label]);
 
 /** A rooted relationship navigator, not a unique-parent reinterpretation of the graph. */
-export class GraphInspector implements Component {
+export class GraphInspector implements NativeView {
 	private selected: string | undefined;
 	private relation: GraphRelation | undefined;
-	private previewComponent: Component | undefined;
+	private previewComponent: NativeView | undefined;
 	private selectionRevision = 0;
 	private readonly expanded = new Set<string>();
 	private readonly nodeById: Map<string, GraphData["nodes"][number]>;
@@ -154,7 +154,7 @@ export class GraphInspector implements Component {
 		if (!scope) return undefined;
 		return this.view ??= scopeView(this.data, scope, this.codebaseId, this.appearance?.detail ?? "balanced");
 	}
-	constructor(readonly data: GraphData, private readonly requestRender: () => void, private readonly preview: (hit: Hit) => Component,
+	constructor(readonly data: GraphData, private readonly requestRender: () => void, private readonly preview: (hit: Hit) => NativeView,
 		private readonly codebaseId: string | null = null, comparisonHits?: readonly Hit[], private readonly summary: "header" | "body" = "body",
 		private readonly presentation: "inline" | "overview" = "inline") {
 		this.shownGroups = presentation === "overview" ? 12 : 6;
@@ -171,7 +171,6 @@ export class GraphInspector implements Component {
 		// Settled semantic affinity reorganizes the open group without another overview request.
 		subscribeAffinity(this, owner => { if (owner.scope) { owner.view = undefined; owner.requestRender(); } });
 	}
-	invalidate(): void { this.quickCache = undefined; this.rowCache = undefined; this.previewComponent?.invalidate?.(); }
 	setAppearance(appearance: Readonly<GraphAppearance>): void {
 		if (this.appearance === appearance) return;
 		// The detail budget also bounds the number of subconcepts.

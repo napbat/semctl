@@ -1,4 +1,4 @@
-import type { Component, DescribeContext, NativeNode, NativeUiEvent } from "@oh-my-pi/pi-tui";
+import type { DescribeContext, NativeNode, NativeUiEvent, NativeView } from "./native-node";
 import { conceptRevision, subscribeConcepts } from "./concept-colors";
 import { projectSummary, REMAINDER_GROUP, type GraphGroup, type GraphRegion, type ProjectSummary } from "./graph-projection";
 import { graphPreview, type GraphFeedback, type GraphPreviewSize } from "./graph-preview";
@@ -177,7 +177,7 @@ function sameObservations(a: GraphActivity, b: GraphActivity): boolean {
 const lastNeighborPage = (count: number, chips: number) => Math.max(0, Math.ceil(count / chips) - 1);
 
 /** Passive native UI. The renderer owns motion; this component never animates or takes keyboard focus. */
-export class LiveGraphPopup implements Component {
+export class LiveGraphPopup implements NativeView {
 	private display?: Overview;
 	private counts?: GraphIndexingCounts;
 	private summary?: ProjectSummary;

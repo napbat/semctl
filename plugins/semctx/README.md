@@ -80,13 +80,17 @@ stay in the normal transcript, including calls routed through `xd://`. There is
 no above-editor result widget, second history, or replacement MCP tool. Each
 card owns its expansion state; concurrent calls cannot replace its results.
 
-The extension uses OMP's exported MCP manager to adapt native presentation hooks
-on the existing semctx tools. It leaves ANSI renderers and execution unchanged.
-Exact raw server and operation identities select the renderer. Tool refreshes
-receive the same presentation. Retained cards keep their state after reconnects.
-OMP still owns schemas, approvals, cancellation, status glyphs, elapsed time,
-and full-result expansion. The original MCP text and result details are unchanged.
-This integration does not require an OMP source patch or a custom executable.
+The extension requires OMP 19.2 or later, which draws extension UI with the
+reactive `@oh-my-pi/pi-tui`. It adds a `renderResult` hook to OMP's MCP tool
+prototype before the session mounts its MCP tools. The hook draws a semctl card
+only for exact raw semctx server and operation identities, and only while Tern
+draws the session. OMP reads the hook when it creates a card. Plain terminals
+keep OMP's stock MCP card. Tool refreshes receive the same presentation.
+Retained cards keep their state after reconnects.
+OMP still owns schemas, approvals, cancellation, the card head, status glyphs,
+elapsed time, and full-result expansion. The original MCP text and result
+details are unchanged. This integration does not require an OMP source patch or
+a custom executable.
 
 Plain-text search results put the exact query above a compact ranked table,
 without per-match Markdown headings or a separate weak-match section. Source
@@ -109,18 +113,18 @@ Markdown or model-facing `structuredContent`. Each payload is limited to 32 KiB.
 Match lists allow at most 32 total hits per call. Overflow omits their payload
 rather than silently showing a partial result. Graph previews have separate,
 explicit limits described below. Search metadata includes the nullable
-`indexWarning`. A warning badge with the text `index warning` in the native tool
-header shows it. The badge tooltip keeps the original freshness diagnostic.
+`indexWarning`. A warning badge with the text `index warning` in the card facts
+row shows it. The badge tooltip keeps the original freshness diagnostic.
 A missing or malformed warning field falls back
-to the complete native result, so older producer metadata cannot hide a warning.
-Missing/invalid metadata, wrong origins, errors, partial results, and
-cancellation also retain native rendering.
+to OMP's generic result card, so older producer metadata cannot hide a warning.
+Missing/invalid metadata, wrong origins, errors, and partial results also use
+the generic card.
 When the server returns a partial graph, the card shows the server warning
 above the result. A search budget notice appears before the matches.
 An open match distinguishes an expanded symbol from a chunk when the server
 reports the expansion state.
 
-The exact query appears in the native `Code search` header. Each match uses a
+OMP's card head shows the tool label and the query argument. Each match uses a
 native file chip with a file icon, linked filename, line range, and verification
 state. Rounded chips form one column in rank order. All chips take the width of
 the widest chip, so relevance bars and verification marks align at the right
@@ -129,14 +133,14 @@ Only the available row width can truncate a path. Hover or open Details to read
 the full location. Filenames use native link styling when a safe checkout link is available.
 Hover and expanded previews retain the symbol and
 reference context. An open preview occupies its own row.
-The native tool-header disclosure opens the entire result.
-A muted badge in the native tool header shows the codebase identity.
+OMP's card disclosure opens the entire result.
+The card facts row leads the body. It shows the match count and a muted badge
+with the codebase identity.
 The badge text is the display name. Canonical copies add `· canonical`.
 The badge tooltip shows the codebase ID, checkout path, and copy.
-Complete results start with the match chips.
+The match chips follow the facts row.
 No second result-list disclosure appears between chips.
-Hosts without the required native primitives use the original result body.
-ANSI and noninteractive output retain the original renderer.
+Plain terminals and noninteractive output keep OMP's stock MCP card.
 
 All match chips start folded. Select a chip to open or close its source preview
 in place. Multiple chips can stay open for comparison. Each open chip has a
@@ -187,9 +191,9 @@ Highlights stay inside the returned snippet and do not verify the current
 checkout. Invalid or missing snippet coordinates produce no highlight.
 
 Embedded source previews use bounded line windows and state when more lines
-exist. Full tool-header expansion shows the complete returned source for
+exist. Full card expansion shows the complete returned source for
 `read_source` and opened match chips. Compact results show the first six
-matches. The native tool header reveals every returned match. Folding restores
+matches. OMP's card disclosure reveals every returned match. Folding restores
 the compact preview. Reopening restores each chip's source selection.
 Result-card presentation makes no additional source requests.
 It does not combine calls automatically or claim token savings.
@@ -393,7 +397,7 @@ The graph page footer uses a native spinner while loading or working.
 Reduced-motion mode and Motion Off use static icons and labels instead.
 
 Graph-based feed results show a compact native dot graph directly.
-Node and link counts remain in the tool header. A partial or loading graph with
+Node and link counts lead the card body. A partial or loading graph with
 no links says `relationships unavailable` instead of `0 links`. Disconnected and
 single-node results retain their native node controls. `Browse N relationships`
 exposes the complete supplied link list, and `Browse N nodes` lists the nodes of
@@ -414,9 +418,10 @@ dependencies, or embedding similarity. Graph selection and open match chips
 survive collapse and reopen. Opening a source preview does not fetch more data.
 
 Graphs use Tern's native `el` elements and surface-scoped stylesheets.
-The extension checks the terminal's advertised capabilities and sends its styles
-through OMP's public terminal writer. Tern draws the elements and owns pointer
-targets, tooltips, and transitions. No patched node or status API is required.
+The extension sends its styles once per native session, when Tern advertises
+the `el` kind, through pi-tui's terminal sequence writer. Tern draws the
+elements and owns pointer targets, tooltips, and transitions. No patched node or
+status API is required.
 Tooltips use short headings and compact facts.
 Most hovers have at most three lines of 88 characters each.
 Progress and diagnostic summaries can use four lines.
@@ -671,10 +676,10 @@ Popup size applies only to the live popup.
   Documented concepts and large groups take priority over incidental hubs.
   Tooltips and group exploration remain available in every mode.
 - **Links:** Soft or Clear contrast. Direction and relation styles do not change.
-- **Motion:** System follows the terminal's reduced-motion preference.
-  Off disables graph animation, spinner rotation, shimmer, and animated
-  percentage digits. Reduced-motion mode also disables these effects.
-  Activity updates do not move nodes.
+- **Motion:** System leaves reduced motion to Tern. The graph stylesheets follow
+  the system reduced-motion setting. OMP 19.2 and later do not pass that setting
+  to extensions. Off disables graph animation, spinner rotation, shimmer, and
+  animated percentage digits. Activity updates do not move nodes.
 - **Popup size:** Small, Medium, or Large. The header grip changes the same setting.
 
 Use the arrow keys or Enter to change choices. Contextual help explains the

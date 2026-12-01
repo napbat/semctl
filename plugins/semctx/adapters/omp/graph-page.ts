@@ -1,9 +1,8 @@
 import * as path from "node:path";
-import type { Component, DescribeContext, NativeNode, NativeScroll, NativeUiEvent } from "@oh-my-pi/pi-tui";
+import type { DescribeContext, NativeChild, NativeKey, NativeNode, NativeScroll, NativeUiEvent, NativeView } from "./native-node";
 import { SemctlInspector, type Display } from "./inspector";
 import type { GraphActivity } from "./graph-activity";
 import type { GraphAppearanceStore } from "./graph-appearance";
-import type { GraphAppearanceKeyMatcher } from "./graph-appearance-panel";
 import type { GRAPH_OPERATIONS, GraphOverviewDependencies, GraphRequestState } from "./overview";
 import { nativeElement, supportsElements } from "./native-elements";
 import { graphStatus, graphStatusModel } from "./graph-status";
@@ -18,11 +17,10 @@ interface PageOptions {
 	state(): GraphRequestState;
 	activity(): GraphActivity;
 	appearance: GraphAppearanceStore;
-	appearanceKey?: GraphAppearanceKeyMatcher;
 	createInspector: GraphOverviewDependencies["createInspector"];
 	requestRender(): void;
 	height(): number;
-	matches(data: string, key: Key): boolean;
+	matches(key: NativeKey, name: Key): boolean;
 	close(next?: string): void;
 	refresh(): void;
 	showAppearance(): void;
@@ -52,7 +50,7 @@ function button(cx: DescribeContext, id: string, icon: "diagram" | "repeat" | "s
 }
 
 /** Full project page state belongs to this view, not to preference or activity updates. */
-export class GraphPage implements Component {
+export class GraphPage implements NativeView {
 	readonly nativeOverlay = { role: "omp.overlay.semctl-graph", size: "lg" as const };
 	private menu = false;
 	private group: number;
@@ -62,7 +60,7 @@ export class GraphPage implements Component {
 	private readonly expanded = new Set<string>();
 	private scroll: NativeScroll = { by: "start", n: 0 };
 	private offset = 0;
-	private inspector: Component | undefined;
+	private inspector: NativeView | undefined;
 	private lastDisplay: Display | undefined;
 	private disposed = false;
 	private readonly unsubscribe: () => void;
@@ -78,7 +76,6 @@ export class GraphPage implements Component {
 		this.unsubscribe();
 		this.inspector?.dispose?.();
 	}
-	invalidate(): void { this.inspector?.invalidate?.(); }
 	private get readingLabel(): string { return this.options.operation.id === "overview" ? "Reading indexed project map" : "Running analysis"; }
 	private togglePanel(panel: "menu" | "diagnostics"): void {
 		const open = !this[panel];
@@ -159,7 +156,7 @@ export class GraphPage implements Component {
 			] },
 		] }];
 		const reading = request.loading && !request.text && motion && cx.supports("spinner") && cx.supports("shimmer");
-		const body: (NativeNode | Component)[] = this.menu ? [this.chooser(cx)] : this.diagnostics ? [] : this.inspector ? [this.inspector] :
+		const body: NativeChild[] = this.menu ? [this.chooser(cx)] : this.diagnostics ? [] : this.inspector ? [this.inspector] :
 			reading ? [{ k: "row", key: "reading", p: { role: "semctl.graph.loading", gap: "sm", align: "center" }, c: [
 				{ k: "spinner", p: { style: "dots", tone: "muted", aria: this.readingLabel } },
 				{ k: "shimmer", p: { text: this.readingLabel, tone: "muted" } },
@@ -237,29 +234,29 @@ export class GraphPage implements Component {
 		}
 		this.inspector?.handleNativeEvent?.(event);
 	}
-	handleInput(data: string): void {
-		if (this.disposed) return;
+	handleKey(key: NativeKey): boolean {
+		if (this.disposed) return false;
 		const { matches, requestRender } = this.options;
-		if (matches(data, "cancel")) {
+		const letter = key.text?.toLowerCase();
+		if (matches(key, "cancel")) {
 			if (this.menu) this.togglePanel("menu");
 			else if (this.diagnostics) this.togglePanel("diagnostics");
 			else this.options.close();
-			return;
+			return true;
 		}
-		if (data === "a" || data === "A") { this.togglePanel("menu"); return; }
-		if (data === "s" || data === "S") { this.options.showAppearance(); return; }
-		if (data === "i" || data === "I") { this.togglePanel("diagnostics"); return; }
-		if ((data === "r" || data === "R") && !this.menu) { if (!this.options.state().loading) this.options.refresh(); return; }
+		if (letter === "a") { this.togglePanel("menu"); return true; }
+		if (letter === "s") { this.options.showAppearance(); return true; }
+		if (letter === "i") { this.togglePanel("diagnostics"); return true; }
+		if (letter === "r" && !this.menu) { if (!this.options.state().loading) this.options.refresh(); return true; }
 		const results = !this.menu && !this.diagnostics && this.inspector instanceof SemctlInspector ? this.inspector : undefined;
-		if ((data === "e" || data === "E") && results?.handlePageKey("expand")) return;
-		if (matches(data, "confirm") && results?.handlePageKey("confirm")) return;
-		if (this.menu && matches(data, "confirm")) { this.options.close(this.selectedMenu); return; }
-		if (this.menu && (this.options.appearanceKey?.(data, "left") || data === "\x1b[D" || this.options.appearanceKey?.(data, "right") || data === "\x1b[C" || data === "\t")) {
-			const left = this.options.appearanceKey?.(data, "left") || data === "\x1b[D";
-			this.chooseGroup((this.group + (left ? -1 : 1) + groups.length) % groups.length); return;
+		if (letter === "e" && results?.handlePageKey("expand")) return true;
+		if (matches(key, "confirm") && results?.handlePageKey("confirm")) return true;
+		if (this.menu && matches(key, "confirm")) { this.options.close(this.selectedMenu); return true; }
+		if (this.menu && (key.id === "left" || key.id === "right" || key.id === "tab")) {
+			this.chooseGroup((this.group + (key.id === "left" ? -1 : 1) + groups.length) % groups.length); return true;
 		}
-		if (matches(data, "up") || matches(data, "down")) {
-			const delta = matches(data, "up") ? -1 : 1;
+		if (matches(key, "up") || matches(key, "down")) {
+			const delta = matches(key, "up") ? -1 : 1;
 			if (this.menu) {
 				const operations = this.groupOperations(), at = operations.findIndex(operation => operation.id === this.selectedMenu);
 				this.selectedMenu = operations[Math.max(0, Math.min(operations.length - 1, at + delta))].id;
@@ -267,12 +264,13 @@ export class GraphPage implements Component {
 			} else {
 				// The terminal fallback scrolls the complete text, even when native arrows select matches.
 				this.offset += delta;
-				if (results?.handlePageKey(delta > 0 ? "down" : "up")) return;
+				if (results?.handlePageKey(delta > 0 ? "down" : "up")) return true;
 				this.scroll = { by: delta > 0 ? "line-down" : "line-up", n: this.scroll.n + 1 };
 			}
-		} else if (matches(data, "pageUp") || matches(data, "pageDown")) {
-			const down = matches(data, "pageDown"); this.offset += down ? this.options.height() : -this.options.height(); this.scroll = { by: down ? "page-down" : "page-up", n: this.scroll.n + 1 };
-		} else return;
+		} else if (matches(key, "pageUp") || matches(key, "pageDown")) {
+			const down = matches(key, "pageDown"); this.offset += down ? this.options.height() : -this.options.height(); this.scroll = { by: down ? "page-down" : "page-up", n: this.scroll.n + 1 };
+		} else return false;
 		requestRender();
+		return true;
 	}
 }

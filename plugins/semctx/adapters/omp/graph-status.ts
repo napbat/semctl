@@ -1,4 +1,4 @@
-import type { DescribeContext, NativeNode } from "@oh-my-pi/pi-tui";
+import type { DescribeContext, NativeNode } from "./native-node";
 import type { GraphActivity } from "./graph-activity";
 import type { GraphAppearance } from "./graph-appearance";
 import type { GraphRequestState } from "./overview";

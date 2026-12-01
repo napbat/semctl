@@ -1,9 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { DescribeContext, NativeNode } from "@oh-my-pi/pi-tui";
-import type { ToolRenderer, ToolRenderResult } from "@oh-my-pi/pi-tui/tools";
-import { SemctlInspector, createInspectorRenderer, identityBadge, readDisplay, snippetWindow, type Display, type Hit } from "./inspector";
+import type { DescribeContext, NativeNode } from "./native-node";
+import type { NativeHost } from "./native-host";
+import { InspectorCard, SemctlInspector, createInspectorRenderer, identityBadge, readDisplay, snippetWindow, type Display, type Hit, type InspectorResult } from "./inspector";
 import { strengths } from "./graph-data/matches.js";
 import { GraphInspector } from "./graph";
 import { resultGraph } from "./result-graph";
@@ -19,7 +19,7 @@ function match(overrides: Partial<Hit> = {}): Hit {
 function search(rows: Hit[] = [match()], query = "find main"): Extract<Display, { kind: "search" }> {
 	return { version: 1, kind: "search", query, identity: { codebaseId: "cb", name: null, localRoot: resolve("/repo"), copy: "checkout" }, hits: rows, indexWarning: null };
 }
-const native: DescribeContext = { cols: 100, dark: true, reduceMotion: false, supports: () => true, feature: () => false };
+const native: DescribeContext = { dark: true, reduceMotion: false, supports: () => true, feature: () => false };
 function nodes(root: NativeNode | null): NativeNode[] {
 	if (!root) return [];
 	const result = [root];
@@ -43,24 +43,28 @@ function activate(view: SemctlInspector, prefix: string): void {
 	}
 }
 const compact = { expanded: false, isPartial: false };
-const nativeFallback = { body: [{ k: "text", p: { text: "complete native output" } } as NativeNode] };
-const fallback: ToolRenderer = {
-	renderCall: () => undefined,
-	renderResult: () => undefined,
-	describeResult: () => nativeFallback,
+const cardHost: Pick<NativeHost, "surface"> = {
+	surface: () => ({ requestRender: () => {}, render: view => view as never, overlay: view => view as never, dispose: () => {} }),
 };
-function result(display: Display = search(), details: Record<string, unknown> = {}): ToolRenderResult {
+/** The tool render hook from `createInspectorRenderer`. */
+interface Renderer {
+	renderResult(result: InspectorResult, options: typeof compact): unknown;
+}
+function result(display: Display = search(), details: Record<string, unknown> = {}): InspectorResult {
 	return { content: [{ type: "text", text: "complete raw result" }], details: {
 		serverName: "semctx", mcpToolName: "search_codebase", mcpMeta: { semctlDisplay: display }, ...details,
 	} };
 }
-function renderer(server = "semctx") {
-	return createInspectorRenderer(server, "search_codebase")({ requestRender: () => {}, fallback });
+function renderer(server = "semctx", operation = "search_codebase"): Renderer {
+	return createInspectorRenderer(server, operation)(cardHost);
 }
-function component(r: ToolRenderer, value: ToolRenderResult, options = compact): SemctlInspector {
-	const body = r.describeResult!(value, options)?.body?.[0];
-	if (!(body instanceof SemctlInspector)) throw new Error("Missing semctl result component");
-	return body;
+function card(r: Renderer, value: InspectorResult, options = compact): InspectorCard {
+	const rendered = r.renderResult(value, options);
+	if (!(rendered instanceof InspectorCard)) throw new Error("Missing semctl result card");
+	return rendered;
+}
+function component(r: Renderer, value: InspectorResult, options = compact): SemctlInspector {
+	return card(r, value, options).view;
 }
 function hrefs(root: NativeNode | null): string[] {
 	return nodes(root).flatMap(node => [
@@ -176,11 +180,13 @@ describe("per-card native renderer", () => {
 	test("native results keep partial-answer warnings visible and fall back when warning metadata is invalid", () => {
 		const r = renderer(), payload = search(), warning = "Partial graph: providers unavailable";
 		const withWarnings = (semctlWarnings: unknown) => result(payload, { mcpMeta: { semctlDisplay: payload, semctlWarnings } });
-		const rendered = r.describeResult!(withWarnings([warning]), compact);
-		const note = rendered?.body?.[0];
+		const rendered = card(r, withWarnings([warning]));
+		expect(rendered.warnings[0]).toBe(warning);
+		const children = rendered.describe(native).c ?? [];
+		const index = children.findIndex(child => "k" in child && child.p?.role === "semctl.partial-answer"), note = children[index];
 		expect(note && "k" in note && textContent(note)).toBe(warning);
-		expect(rendered?.body?.[1]).toBeInstanceOf(SemctlInspector);
-		expect(r.describeResult!(withWarnings([42]), compact)).toBe(nativeFallback);
+		expect(children[index + 1]).toBe(rendered.view);
+		expect(r.renderResult(withWarnings([42]), compact)).toBeUndefined();
 	});
 	test("a budget cut stays visible before folded hits and an open chunk is not labeled as a whole symbol", () => {
 		const budgetNote = "The server shortened this result. Narrow the query.";
@@ -282,12 +288,12 @@ describe("per-card native renderer", () => {
 			expect(described.filter(node => node.key !== "verification").every(node => !node.p?.title?.includes(reason))).toBe(true);
 		}
 	});
-	test("freshness warnings move to a header badge without repeating warning prose in the body", () => {
+	test("freshness warnings move to a card badge without repeating warning prose in the body", () => {
 		const warning = "The latest indexing job failed; results may be stale.";
 		const value = result({ ...search(), indexWarning: warning }), r = renderer();
 		const view = component(r, value);
-		expect(r.describeResult!(value, compact)?.tool?.badges).toEqual([identityBadge(search().identity), { text: "index warning", tone: "warning", title: warning }]);
-		expect(renderer().describeResult!(result(), compact)?.tool?.badges).toEqual([identityBadge(search().identity)]);
+		expect(card(r, value).badges).toEqual([identityBadge(search().identity), { text: "index warning", tone: "warning", title: warning }]);
+		expect(card(renderer(), result()).badges).toEqual([identityBadge(search().identity)]);
 		for (const cx of [native, { ...native, supports: (kind: string) => kind !== "icon" }]) {
 			const described = nodes(view.describe(cx));
 			expect(described.some(node => node.key === "index-warning" || node.p?.role === "semctl.index-warning")).toBe(false);
@@ -295,23 +301,31 @@ describe("per-card native renderer", () => {
 		}
 		for (const indexWarning of [undefined, 42, {}]) {
 			const unknown = result(search(), { mcpMeta: { semctlDisplay: { ...search(), indexWarning } } });
-			expect(renderer().describeResult!(unknown, compact)).toBe(nativeFallback);
+			expect(renderer().renderResult(unknown, compact)).toBeUndefined();
 		}
 	});
-	test("the tool header carries codebase identity and bodies start with their content", () => {
+	test("the card facts carry the result count and codebase identity, and bodies start with their content", () => {
 		const styled: DescribeContext = { ...native, feature: name => name === "styles" };
 		const r = renderer(), value = result(search([match(), match({ path: "other.ts" })]));
-		expect(r.describeResult!(value, compact)?.tool?.badges).toEqual([
-			{ text: "repo", tone: "muted", title: `Codebase: cb\nCheckout: ${resolve("/repo")}\nCopy: checkout` },
-		]);
+		const repo = { text: "repo", tone: "muted", title: `Codebase: cb\nCheckout: ${resolve("/repo")}\nCopy: checkout` };
+		const rendered = card(r, value);
+		expect(rendered.badges).toEqual([repo]);
+		expect(rendered.meta).toEqual(["2 matches"]);
 		expect(identityBadge({ codebaseId: null, name: "semctl", localRoot: null, copy: "canonical" }))
 			.toEqual({ text: "semctl · canonical", tone: "muted", title: "Codebase: unbound\nCopy: canonical" });
 		expect(identityBadge({ codebaseId: "cb", name: null, localRoot: null, copy: "canonical" }).text).toBe("Codebase · canonical");
 		const source: Display = { version: 1, kind: "source", identity: search().identity, path: "src/main.ts", text: "one",
 			language: "typescript", sourceOrigin: "content-plane", contentHash: "hash", encoding: "utf-8", binary: false, truncated: false,
 			byteStart: 0, byteEnd: 3, fileSize: 3, lineStart: 1, lineEnd: 1 };
-		const view = component(r, value);
+		const view = rendered.view;
 		for (const cx of [native, styled]) {
+			const facts = rendered.describe(cx).c?.[0];
+			if (!facts || !("k" in facts)) throw new Error("Missing card facts");
+			expect(facts).toMatchObject({ k: "row", key: "facts" });
+			expect(facts.c).toHaveLength(2);
+			const [count, badge] = facts.c ?? [];
+			expect(count && "k" in count ? textContent(count) : undefined).toBe("2 matches");
+			expect(badge).toEqual({ k: "badge", p: repo });
 			const root = view.describe(cx), first = root?.c?.[0];
 			expect(nodes(root).some(node => node.p?.role === "semctl.identity")).toBe(false);
 			expect(first && "k" in first ? first.p?.role : undefined).toBe("semctl.matches");
@@ -320,13 +334,13 @@ describe("per-card native renderer", () => {
 			expect(sourceFirst && "k" in sourceFirst ? textContent(sourceFirst) : undefined).toStartWith("src/main.ts");
 		}
 	});
-	test("header badges and match hovers stay within short tooltip bounds", () => {
+	test("card badges and match hovers stay within short tooltip bounds", () => {
 		const longRoot = resolve(`/${"checkout-segment/".repeat(8)}repo`);
 		const badge = identityBadge({ codebaseId: "cb".repeat(60), name: null, localRoot: longRoot, copy: "checkout" });
 		expect(badge.title.split("\n")).toHaveLength(3);
 		for (const line of badge.title.split("\n")) expect(line.length).toBeLessThanOrEqual(88);
 		const warning = Array.from({ length: 6 }, (_, index) => `Warning line ${index}: ${"stale ".repeat(30)}`).join("\n");
-		const warned = renderer().describeResult!(result({ ...search(), indexWarning: warning }), compact)?.tool?.badges?.[1];
+		const warned = card(renderer(), result({ ...search(), indexWarning: warning })).badges[1];
 		expect(warned?.title?.split("\n").length).toBe(4);
 		for (const line of warned?.title?.split("\n") ?? []) expect(line.length).toBeLessThanOrEqual(88);
 		const long = "segment::".repeat(20);
@@ -353,10 +367,9 @@ describe("per-card native renderer", () => {
 		expect(view.describe(styled)?.c?.map(child => "k" in child ? child.key : undefined)).toEqual(["matches", "result-graph"]);
 		expect(new SemctlInspector(search(), () => {}).describe(native)?.c?.some(child => "k" in child && nodes(child).some(node => node.key === "graph-control"))).toBe(false);
 	});
-	test("concurrent cards retain independent query and open matches across repaint and full-result expansion", () => {
+	test("concurrent cards retain independent open matches across repaint and full-result expansion", () => {
 		const older = renderer(), newer = older;
-		const query = "  exact \"quoted\" \\\\ query\nsecond line 中";
-		const first = result(search([match(), match({ path: "other.ts" })], query));
+		const first = result(search([match(), match({ path: "other.ts" })]));
 		const second = result(search([match({ path: "new.ts" })], "different query"));
 		const before = JSON.stringify(first), a = component(older, first), b = component(newer, second);
 		a.handleNativeEvent({ type: "action", key: "hit-1", act: "hit:1", mods: [] });
@@ -364,7 +377,6 @@ describe("per-card native renderer", () => {
 		expect(component(older, first)).toBe(a);
 		expect(nodes(a.describe(native)).find(n => n.k === "code")?.p?.path).toBe("other.ts");
 		expect(nodes(b.describe(native)).find(n => n.k === "code")?.p?.path).toBe("new.ts");
-		expect(older.describeResult!(first, compact)?.tool?.target).toBe(query);
 		expect(component(older, first, { ...compact, expanded: true })).toBe(a);
 		expect(nodes(a.describe(native)).find(n => n.k === "code")?.p?.path).toBe("other.ts");
 		expect(component(older, first)).toBe(a);
@@ -373,13 +385,14 @@ describe("per-card native renderer", () => {
 	test("compact previews retain rank and restore late source selections when expanded", () => {
 		const r = renderer();
 		const value = result(search(Array.from({ length: 32 }, (_, i) => match({ path: `src/${i}.ts`, score: 32 - i }))));
-		const view = component(r, value);
+		const compactCard = card(r, value), view = compactCard.view;
 		const visible = () => nodes(view.describe(native)).filter(node => /^match-\d+$/.test(node.key ?? "") && !node.p?.hidden);
 		const initial = visible().map(node => node.key);
 		expect(initial.length).toBeLessThan(32);
 		expect(initial).toEqual(Array.from({ length: initial.length }, (_, i) => `match-${i}`));
 		expect(visible().flatMap(nodes).filter(node => node.k === "meter").map(node => node.p?.value)).toEqual(initial.map((_, i) => (32 - i) / 32));
-		component(r, value, { ...compact, expanded: true });
+		expect(compactCard.meta).toEqual([`${initial.length} of 32 matches`]);
+		expect(card(r, value, { ...compact, expanded: true }).meta).toEqual(["32 matches"]);
 		activate(view, "hit-31");
 		expect(visible().map(node => node.key)).toEqual(Array.from({ length: 32 }, (_, i) => `match-${i}`));
 		expect(visible().flatMap(nodes).find(node => node.k === "code")?.p?.path).toBe("src/31.ts");
@@ -389,7 +402,7 @@ describe("per-card native renderer", () => {
 		component(r, value, { ...compact, expanded: true });
 		expect(visible().flatMap(nodes).find(node => node.k === "code")?.p?.path).toBe("src/31.ts");
 	});
-	test("invalid carriers, wrong origins, failures, cancellation and partial results retain native output", () => {
+	test("invalid carriers, wrong origins, failures and partial results leave the generic tool card", () => {
 		const r = renderer();
 		component(r, result());
 		for (const value of [
@@ -399,10 +412,9 @@ describe("per-card native renderer", () => {
 			result(search(), { mcpMeta: { semctlDisplay: { version: 99 } } }),
 			result(search(), { isError: true }),
 			{ ...result(), isError: true },
-		]) expect(r.describeResult!(value, compact)).toBe(nativeFallback);
-		expect(r.describeResult!(result(), { ...compact, isPartial: true })).toBe(nativeFallback);
-		expect(r.describeResult!(result(), { ...compact, cancelled: true })).toBe(nativeFallback);
-		expect(renderer("semctx:semctx").describeResult!(result(search(), { serverName: "semctx-semctx" }), compact)).toBe(nativeFallback);
+		]) expect(r.renderResult(value, compact)).toBeUndefined();
+		expect(r.renderResult(result(), { ...compact, isPartial: true })).toBeUndefined();
+		expect(renderer("semctx:semctx").renderResult(result(search(), { serverName: "semctx-semctx" }), compact)).toBeUndefined();
 		expect(component(renderer("semctx:semctx"), result(search(), { serverName: "semctx:semctx" })).display).toEqual(search());
 	});
 	test("a different result resets open matches without changing another card", () => {
@@ -420,7 +432,7 @@ describe("per-card native renderer", () => {
 			edges: [{ from: "main", to: "worker", label: "calls" }, { from: "worker", to: "main", label: "calls" }],
 			roots: ["main"], caveats: [], truncated: false };
 		const value = result(display, { mcpToolName: "call_graph" });
-		const first = createInspectorRenderer("semctx", "call_graph")({ requestRender: () => {}, fallback });
+		const first = renderer("semctx", "call_graph");
 		const a = component(first, value), b = component(first, result(display, { mcpToolName: "call_graph" }));
 		const body = (view: SemctlInspector) => nodes(view.describe(native)).flatMap(node => node.c ?? []).find(child => child instanceof GraphInspector);
 		const graph = body(a);
@@ -438,7 +450,7 @@ describe("per-card native renderer", () => {
 	});
 	test("the result Graph control retains graph selection and independent match expansion", () => {
 		const view = new SemctlInspector(search([match(), match({ path: "other.ts" })]), () => {});
-		const host = { ...native, cols: 40, supports: (kind: string) => kind !== "section" };
+		const host = { ...native, supports: (kind: string) => kind !== "section" };
 		const body = () => nodes(view.describe(host)).flatMap(node => node.c ?? []).find(child => child instanceof GraphInspector);
 		activate(view, "hit-0");
 		expect(body()).toBeUndefined();
@@ -488,11 +500,11 @@ describe("per-card native renderer", () => {
 		expect(selected?.p?.value).toBe(0.25);
 		expect(selected?.p?.title).toContain("Rank 2");
 	});
-	test("narrow graphical hosts retain native matches and score bars", () => {
-		const described = nodes(component(renderer(), result()).describe({ ...native, cols: 20 }));
+	test("graphical hosts draw native matches and score bars instead of the raw result", () => {
+		const described = nodes(component(renderer(), result()).describe(native));
 		expect(described.some(node => node.key === "hit-0")).toBe(true);
 		expect(described.some(node => node.k === "meter")).toBe(true);
-		expect(described.some(node => textContent(node) === "complete native output")).toBe(false);
+		expect(described.some(node => textContent(node) === "complete raw result")).toBe(false);
 	});
 	test("styled matches expose data-motion from reduced motion and keep match keys across expansion", () => {
 		const styled: DescribeContext = { ...native, feature: name => name === "styles" };
@@ -606,7 +618,7 @@ describe("native provenance presentation", () => {
 		const payload = readDisplay({ version: 1, kind: "batch", identity: search().identity,
 			symbols: Array.from({ length: 33 }, (_, i) => ({ symbol: `missing-${i}`, hits: [] })) }, "batch_lookup");
 		expect(payload).toBeDefined();
-		const r = createInspectorRenderer("semctx", "batch_lookup")({ requestRender: () => {}, fallback });
+		const r = renderer("semctx", "batch_lookup");
 		const value = result(payload!, { mcpToolName: "batch_lookup" }), view = component(r, value);
 		const expected = payload!.kind === "batch" ? payload!.symbols.map(group => group.symbol) : [];
 		for (const expanded of [true, false, true]) {
@@ -642,7 +654,7 @@ describe("native provenance presentation", () => {
 			{ symbol: "early-miss", hits: [] }, { symbol: "many", hits: Array.from({ length: 10 }, (_, index) => match({ path: `src/${index}.ts` })) },
 			{ symbol: "late-miss", hits: [] },
 		] };
-		const r = createInspectorRenderer("semctx", "batch_lookup")({ requestRender: () => {}, fallback });
+		const r = renderer("semctx", "batch_lookup");
 		const value = result(payload, { mcpToolName: "batch_lookup" }), view = component(r, value);
 		activate(view, "hit-9");
 		for (const expanded of [true, false, true]) {
@@ -658,7 +670,7 @@ describe("native provenance presentation", () => {
 		const payload: Display = { version: 1, kind: "batch", identity: search().identity, symbols: [
 			{ symbol: "first", hits: [match()] }, { symbol: "second", hits: [match({ path: "second.ts" })] },
 		] };
-		const r = createInspectorRenderer("semctx", "batch_lookup")({ requestRender: () => {}, fallback });
+		const r = renderer("semctx", "batch_lookup");
 		const value = result(payload, { mcpToolName: "batch_lookup" });
 		for (const expanded of [false, true, false]) {
 			const view = component(r, value, { ...compact, expanded });
@@ -672,10 +684,9 @@ describe("native provenance presentation", () => {
 			binding: { state: "not-probed", reason: null } });
 		const payload: Display = { version: 1, kind: "batch", identity: search().identity,
 			symbols: [{ symbol: "main", hits: [reference] }] };
-		const r = createInspectorRenderer("semctx", "find_references")({ requestRender: () => {}, fallback });
+		const r = renderer("semctx", "find_references");
 		const response = result(payload, { mcpToolName: "find_references" });
 		const view = component(r, response);
-		expect(r.describeResult!(response, compact)?.tool?.target).toBe("main");
 		expect(nodes(view.describe(native)).some(n => n.k === "meter")).toBe(false);
 		activate(view, "hit-0");
 		activate(view, "match-details-0");
@@ -840,7 +851,7 @@ describe("native provenance presentation", () => {
 		const payload: Display = { version: 1, identity: search().identity, kind: "source", path: "src/main.ts", text: source,
 			language: "typescript", sourceOrigin: "content-plane", contentHash: "hash", encoding: "utf-8", binary: false, truncated: false,
 			byteStart: 0, byteEnd: source.length, fileSize: source.length, lineStart: 10, lineEnd: 49 };
-		const r = createInspectorRenderer("semctx", "read_source")({ requestRender: () => {}, fallback });
+		const r = renderer("semctx", "read_source");
 		const value = result(payload, { mcpToolName: "read_source" }), view = component(r, value);
 		expect(nodes(view.describe(native)).find(node => node.k === "code")?.p?.text).not.toContain("source line 40");
 		expect(component(r, value, { ...compact, expanded: true })).toBe(view);

@@ -1,6 +1,6 @@
 import { GRAPH_CANVAS } from "./graph-canvas";
 import { conceptSwatches } from "./graph-data/palette.js";
-import type { NativeStylesheet } from "./native-surface";
+import type { NativeStylesheet } from "./native-styles";
 
 // A single surface-lifetime sheet, independent of graph identities, labels and history.
 // Coarse quarter-percent classes plus 1/32-percent residuals keep the shared sheet

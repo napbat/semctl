@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import * as path from "node:path";
 import type { ExecOptions, ExecResult, ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
-import type { Component, DescribeContext, NativeNode, NativeUiEvent, TUI } from "@oh-my-pi/pi-tui";
+import type { DescribeContext, NativeKey, NativeNode, NativeUiEvent, NativeView } from "./native-node";
+import type { NativeHost } from "./native-host";
 import { readDisplay, SemctlInspector, type Display, type Hit } from "./inspector";
 import { readStatusUpdate } from "./status";
 import { GRAPH_OPERATIONS, GraphRequest, createGraphOverview, graphArguments, type GraphOverviewDependencies } from "./overview";
@@ -12,14 +13,24 @@ import type { DocSource } from "./graph-data/doc-concepts.js";
 import { asNativeElement } from "./native-elements";
 
 const cwd = path.resolve("graph-overview-checkout");
-const native: DescribeContext = { cols: 88, dark: true, reduceMotion: false, supports: () => true, feature: () => false };
+const native: DescribeContext = { dark: true, reduceMotion: false, supports: () => true, feature: () => false };
+// The fake surface returns each view itself, so tests describe, render and send keys to the mounted view.
+function fakeHost(requestRender: () => void = () => {}): NativeHost {
+	return {
+		surface: () => ({ requestRender, render: view => view as never, overlay: view => view as never, dispose() {} }),
+		native: () => true,
+		wrap: (text, width) => text.split("\n").flatMap(line => line.length ? line.match(new RegExp(`.{1,${width}}`, "g"))! : [""]),
+	};
+}
+const key = (id: string, text?: string): NativeKey => ({ id, text, kind: "press", raw: text ?? id });
 type Result = ExecResult;
 const result = (stdout: string, extra: Partial<Result> = {}): Result => ({ stdout, stderr: "", code: 0, killed: false, ...extra });
 interface Deferred<T> { promise: Promise<T>; resolve(value: T): void; reject(error: Error): void }
 function deferred<T>(): Deferred<T> { return Promise.withResolvers<T>(); }
 const deps: GraphOverviewDependencies = {
+	host: fakeHost(),
 	readDisplay: () => undefined,
-	createInspector: () => ({ render: () => [], invalidate() {} }),
+	createInspector: () => ({ render: () => [] }),
 };
 function pendingExecutor() {
 	const pending: { command: string; args: string[]; options: ExecOptions | undefined; response: Deferred<Result> }[] = [];
@@ -332,22 +343,22 @@ describe("overview doc concepts", () => {
 	});
 });
 
-type View = Omit<Component, "describe" | "handleInput" | "handleNativeEvent"> & { describe(cx: DescribeContext): NativeNode; handleInput(data: string): void; handleNativeEvent(event: NativeUiEvent): void };
+type View = Omit<NativeView, "describe" | "handleKey" | "handleNativeEvent"> & { describe(cx: DescribeContext): NativeNode; handleKey(key: NativeKey): boolean; handleNativeEvent(event: NativeUiEvent): void };
 function harness(extra: Partial<GraphOverviewDependencies> = {}) {
-	const host = pendingExecutor();
+	const executor = pendingExecutor();
 	const views: View[] = [], answers: (string | undefined)[] = [], prompts: string[] = [], notifications: string[] = [];
 	let renders = 0;
-	let widget: Component | undefined;
-	const tui = { terminal: { rows: 24 }, requestRender: () => renders++ } as unknown as TUI;
+	let widget: NativeView | undefined;
+	const ui = { requestRender() {}, size: () => ({ columns: 80, rows: 24 }) };
+	const keys = { matches: (input: NativeKey, action: string) => input.id === action };
 	const ctx = { cwd, hasUI: true, ui: {
-		custom(factory: (tui: unknown, theme: unknown, keys: unknown, done: (value: string | undefined) => void) => View) {
+		custom(factory: (ui: unknown, theme: unknown, keys: unknown, done: (value: string | undefined) => void) => View) {
 			const pending = Promise.withResolvers<string | undefined>();
-			views.push(factory(tui, {}, { matches: (data: string, action: string) => data === action }, pending.resolve));
+			views.push(factory(ui, {}, keys, pending.resolve));
 			return pending.promise;
 		},
-		setWidget(_key: string, factory: ((tui: TUI) => Component) | undefined) {
-			widget?.dispose?.();
-			widget = factory?.(tui);
+		setWidget(_key: string, factory: ((ui: unknown, theme: unknown) => NativeView) | undefined) {
+			widget = factory?.(ui, {});
 			const root = widget?.describe?.(native);
 			const content = root?.c?.find(child => !("k" in child) && child.handleNativeEvent);
 			if (content) views.push(content as View);
@@ -355,9 +366,9 @@ function harness(extra: Partial<GraphOverviewDependencies> = {}) {
 		input: async (title: string) => { prompts.push(title); return answers.shift(); },
 		notify: (message: string) => notifications.push(message),
 	} } as unknown as ExtensionContext;
-	const pi = { exec: host.exec } as ExtensionAPI;
-	const overview = createGraphOverview(pi, { ...deps, ...extra });
-	return { ...host, overview, ctx, views, answers, prompts, notifications, get renders() { return renders; }, get widget() { return widget; } };
+	const pi = { exec: executor.exec } as ExtensionAPI;
+	const overview = createGraphOverview(pi, { ...deps, host: fakeHost(() => { renders++; }), ...extra });
+	return { ...executor, overview, ctx, views, answers, prompts, notifications, get renders() { return renders; }, get widget() { return widget; } };
 }
 async function settle(): Promise<void> { await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); }
 function action(view: View, act: string): void { view.handleNativeEvent({ type: "action", key: "", act, mods: [] }); }
@@ -376,7 +387,7 @@ describe("native overview popup", () => {
 		action(h.views[0], "info");
 		expect(content(h.views[0].describe(native))).toContain(cwd);
 		action(h.views[0], "info");
-		h.views[0].handleInput("tui.select.cancel");
+		h.views[0].handleKey(key("tui.select.cancel"));
 		await open;
 		expect(h.pending[0].options?.signal?.aborted).toBe(true);
 	});
@@ -409,20 +420,20 @@ describe("native overview popup", () => {
 			reachable.push(...items.flatMap(node => node.key ? [node.key] : []));
 		}
 		expect(reachable.sort()).toEqual(GRAPH_OPERATIONS.map(operation => operation.id).sort());
-		h.views[0].handleInput("tui.select.cancel");
+		h.views[0].handleKey(key("tui.select.cancel"));
 		expect(h.pending[0].options?.signal?.aborted).toBe(false);
 		expect(nodes(h.views[0].describe(native)).some(node => node.key === "chooser")).toBe(false);
-		h.views[0].handleInput("tui.select.cancel"); await open;
+		h.views[0].handleKey(key("tui.select.cancel")); await open;
 	});
 	test("keyboard group navigation runs the selected analysis and retains argument prompts", async () => {
 		const h = harness(); const open = h.overview.open(h.ctx);
 		h.answers.push("start", "finish");
-		h.views[0].handleInput("a");
-		h.views[0].handleInput("\x1b[C");
-		h.views[0].handleInput("\x1b[C");
+		h.views[0].handleKey(key("a", "a"));
+		h.views[0].handleKey(key("right"));
+		h.views[0].handleKey(key("right"));
 		expect(nodes(h.views[0].describe(native)).filter(node => node.k === "item").map(node => node.key)).toEqual(["call-graph", "call-path", "cycles"]);
-		h.views[0].handleInput("tui.select.down");
-		h.views[0].handleInput("tui.select.confirm");
+		h.views[0].handleKey(key("tui.select.down"));
+		h.views[0].handleKey(key("tui.select.confirm"));
 		await settle();
 		expect(h.prompts).toEqual(["Shortest call path · From symbol", "Shortest call path · To symbol"]);
 		expect(h.pending[1].args).toEqual(["graph", "--json", "call-path", "--", "start", "finish"]);
@@ -438,15 +449,15 @@ describe("native overview popup", () => {
 			const overview = h.views[0];
 			expect(overview.render(120).join("\n")).toContain("A analyses");
 			h.answers.push("main");
-			overview.handleInput("a");
-			overview.handleInput("\x1b[C");
-			overview.handleInput("tui.select.down");
-			overview.handleInput("tui.select.down");
+			overview.handleKey(key("a", "a"));
+			overview.handleKey(key("right"));
+			overview.handleKey(key("tui.select.down"));
+			overview.handleKey(key("tui.select.down"));
 			const chooser = overview.render(120).join("\n");
 			expect(chooser).toContain("[Symbols]");
 			expect(chooser).toContain("> References");
 			expect(chooser).not.toContain("Original overview");
-			overview.handleInput("tui.select.confirm");
+			overview.handleKey(key("tui.select.confirm"));
 			await settle();
 			expect(h.pending[1].args).toEqual(["graph", "--json", "references", "--", "main"]);
 
@@ -470,28 +481,28 @@ describe("native overview popup", () => {
 			expect(heading?.p).toMatchObject({ spans: [{ t: "main · 8 matches", s: "muted" }] });
 			expect(content(view.describe(native))).toContain("↑/↓ select match · Enter source");
 			expect(described().find(n => n.key === "result-rows")?.p?.aria).toBe("Show 2 more results (E)");
-			view.handleInput("e");
+			view.handleKey(key("e", "e"));
 			expect(visible()).toHaveLength(8);
-			for (let i = 0; i < hits.length; i++) view.handleInput("tui.select.down");
-			view.handleInput("tui.select.confirm");
+			for (let i = 0; i < hits.length; i++) view.handleKey(key("tui.select.down"));
+			view.handleKey(key("tui.select.confirm"));
 			expect(described().find(n => n.key === "hit-7")?.reveal?.at).toBe("nearest");
 			expect(visible().flatMap(nodes).find(n => n.k === "code")?.p).toMatchObject({ text: snippet, wrap: true });
 			const fold = described().find(n => n.key === "result-rows")?.p?.actions?.click;
 			if (!fold) throw new Error("Missing fold action");
 			action(view, fold);
 			expect(visible()).toHaveLength(6);
-			view.handleInput("E");
+			view.handleKey(key("shift+e", "E"));
 			expect(visible().flatMap(nodes).find(n => n.k === "code")?.p?.text).toBe(snippet);
-			view.handleInput("tui.select.pageDown");
+			view.handleKey(key("tui.select.pageDown"));
 			expect(described().find(n => n.key === "body")?.scroll?.by).toBe("page-down");
 
-			view.handleInput("a");
-			view.handleInput("tui.select.cancel");
+			view.handleKey(key("a", "a"));
+			view.handleKey(key("tui.select.cancel"));
 			const firstPage = view.render(120);
 			expect(firstPage).toContain("Original reference locations");
 			expect(firstPage).toContain("Returned source");
 			expect(firstPage).not.toContain("returned source line 20");
-			view.handleInput("tui.select.pageDown");
+			view.handleKey(key("tui.select.pageDown"));
 			expect(view.render(120).join("\n")).toContain("returned source line 20");
 			expect(h.pending).toHaveLength(2);
 		} finally { h.overview.reset(); await open; }
@@ -507,12 +518,12 @@ describe("native overview popup", () => {
 			display: { ...display, nodes: display.nodes.map(node => ({ ...node, detail: `Selected file ${node.id}` })) } })));
 		await settle();
 		h.views[0].describe(native);
-		h.views[0].handleInput("tui.select.down");
+		h.views[0].handleKey(key("tui.select.down"));
 		expect(content(h.views[0].describe(native))).toContain("Selected file 0");
 		action(h.views[0], "info");
 		expect(content(h.views[0].describe(native))).not.toContain("Selected file 0");
-		h.views[0].handleInput("tui.select.down");
-		h.views[0].handleInput("tui.select.cancel");
+		h.views[0].handleKey(key("tui.select.down"));
+		h.views[0].handleKey(key("tui.select.cancel"));
 		expect(content(h.views[0].describe(native))).toContain("Selected file 0");
 		expect(h.pending).toHaveLength(1);
 		action(h.views[0], "appearance");
@@ -587,7 +598,7 @@ describe("native overview popup", () => {
 		h.overview.observe({ server: "semctx", method: "notifications/semctl/sync_status", params: { root: cwd } }, h.ctx);
 		expect(content(h.views[0].describe(native))).not.toContain("Raw producer job identity");
 		expect(content(h.views[0].describe(native))).not.toContain("configured semctl CLI");
-		h.views[0].handleInput("i");
+		h.views[0].handleKey(key("i", "i"));
 		expect(content(h.views[0].describe(native))).toContain("configured semctl CLI");
 		h.views[0].handleNativeEvent({ type: "toggle", key: "producer", collapsed: false });
 		expect(content(h.views[0].describe(native))).toContain("Raw producer job identity");
@@ -639,7 +650,7 @@ describe("native overview popup", () => {
 		expect(nodes(failed).some(node => node.p?.title?.includes("graph service unavailable"))).toBe(true);
 		action(h.views[0], "info");
 		expect(content(h.views[0].describe(native))).toContain("graph service unavailable");
-		h.views[0].handleInput("tui.select.pageDown");
+		h.views[0].handleKey(key("tui.select.pageDown"));
 		expect(nodes(h.views[0].describe(native)).find(n => n.key === "body")?.scroll?.by).toBe("page-down");
 		action(h.views[0], "refresh");
 		expect(h.pending).toHaveLength(2);
@@ -805,7 +816,7 @@ describe("native live graph popup", () => {
 		action(h.views[0], "expand"); await settle();
 		// One dialog owns focus while the page is open; the popup stays mounted with its state.
 		expect(hidden()).toBe(true);
-		h.views.at(-1)!.handleInput("tui.select.cancel"); await settle();
+		h.views.at(-1)!.handleKey(key("tui.select.cancel")); await settle();
 		expect(hidden()).toBe(false);
 		expect(nodes(h.views[0].describe(native)).find(node => node.k === "section" && node.key === "groups")?.p?.collapsed).toBe(false);
 		h.overview.reset();
@@ -1055,7 +1066,7 @@ describe("native observation engine", () => {
 	});
 	test("appearance edits preserve the live selection without fetching and stop accepting input after reset", async () => {
 		const appearance = new GraphAppearanceStore();
-		const h = harness({ readDisplay, appearance, appearanceKey: (data, key) => data === key });
+		const h = harness({ readDisplay, appearance });
 		await h.overview.togglePopup(h.ctx);
 		const live = h.views[0];
 		h.pending[0].response.resolve(result(JSON.stringify({ text: "Available graph", display: indexedOverview(32) })));
@@ -1067,12 +1078,12 @@ describe("native observation engine", () => {
 		action(live, "appearance");
 		await settle();
 		const settings = h.views[1];
-		settings.handleInput("right");
+		settings.handleKey(key("right"));
 		await appearance.flush();
 		expect(appearance.state.value.layout).toBe("force");
 		expect(h.pending).toHaveLength(1);
 		expect(nodes(live.describe(native)).some(node => node.p?.actions?.click === "clear-group")).toBe(true);
-		settings.handleInput("tui.select.cancel");
+		settings.handleKey(key("tui.select.cancel"));
 		await settle();
 		expect(nodes(live.describe(native)).some(node => node.p?.actions?.click === "clear-group")).toBe(true);
 		action(live, "appearance");
@@ -1080,7 +1091,7 @@ describe("native observation engine", () => {
 		const reopened = h.views[2], before = appearance.state.value;
 		expect(reopened).toBeDefined();
 		h.overview.reset();
-		reopened.handleInput("right");
+		reopened.handleKey(key("right"));
 		await appearance.flush();
 		expect(appearance.state.value).toBe(before);
 		expect(h.pending).toHaveLength(1);

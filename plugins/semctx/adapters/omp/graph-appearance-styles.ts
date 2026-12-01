@@ -1,4 +1,4 @@
-/** Registered by NativeSurface, separately from the component to avoid runtime import cycles. */
+/** Collected in native-styles.ts, separately from the component to avoid runtime import cycles. */
 export const GRAPH_APPEARANCE_STYLES: readonly { name: string; css: string }[] = [{ name: "semctl-graph-appearance", css: `
 .sf-overlay[data-role="omp.overlay.semctl-appearance"]{backdrop-filter:none;background:transparent}
 .sf-overlay[data-role="omp.overlay.semctl-appearance"]>.sf-ov-card{width:min(390px,calc(100vw - 32px));max-height:calc(100vh - 80px)}

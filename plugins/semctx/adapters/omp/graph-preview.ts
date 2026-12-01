@@ -1,4 +1,4 @@
-import type { DescribeContext, NativeNode } from "@oh-my-pi/pi-tui";
+import type { DescribeContext, NativeNode } from "./native-node";
 import { getGraphColorMode, lookupGraphColor, type GraphColor } from "./graph-colors";
 import type { GraphData } from "./graph";
 import type { GraphAppearance } from "./graph-appearance";

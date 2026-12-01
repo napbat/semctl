@@ -1,11 +1,17 @@
 import { describe, expect, test } from "bun:test";
-import type { DescribeContext, NativeNode } from "@oh-my-pi/pi-tui";
+import type { DescribeContext, NativeKey, NativeNode } from "./native-node";
 import { DEFAULT_GRAPH_APPEARANCE, GraphAppearanceStore } from "./graph-appearance";
 import { GraphAppearancePanel, type GraphAppearanceKeyMatcher } from "./graph-appearance-panel";
 import { asNativeElement } from "./native-elements";
 
-const native: DescribeContext = { cols: 40, dark: true, reduceMotion: false, supports: () => true, feature: () => true };
-const match: GraphAppearanceKeyMatcher = (data, key) => data === key;
+const native: DescribeContext = { dark: true, reduceMotion: false, supports: () => true, feature: () => true };
+const key = (id: string, text?: string): NativeKey => ({ id, text, kind: "press", raw: text ?? id });
+type PanelCommand = Parameters<GraphAppearanceKeyMatcher>[1];
+// The harness binds panel commands to host ids, so a panel that ignores the injected matcher fails these tests.
+const match: GraphAppearanceKeyMatcher = (pressed, name) => pressed.id === `host.${name}`;
+function press(panel: GraphAppearancePanel, name: PanelCommand): boolean {
+	return panel.handleKey(key(`host.${name}`));
+}
 function nodes(root: NativeNode): NativeNode[] {
 	const result = [root];
 	for (const child of root.c ?? []) if ("k" in child) result.push(...nodes(child));
@@ -55,32 +61,37 @@ describe("native graph appearance panel", () => {
 
 	test("keyboard moves rows, wraps choices in both directions, cycles with Enter and reaches reset/close", () => {
 		const h = harness();
-		h.panel.handleInput("left");
+		expect(press(h.panel, "left")).toBe(true);
 		expect(h.store.state.value.layout).toBe("components");
-		h.panel.handleInput("right");
+		expect(press(h.panel, "right")).toBe(true);
 		expect(h.store.state.value.layout).toBe("map");
-		h.panel.handleInput("enter");
+		expect(press(h.panel, "enter")).toBe(true);
 		expect(h.store.state.value.layout).toBe("force");
-		h.panel.handleInput("down");
-		h.panel.handleInput("right");
+		expect(h.panel.handleKey(key("x", "x"))).toBe(false);
+		expect(h.store.state.value.layout).toBe("force");
+		expect(press(h.panel, "down")).toBe(true);
+		press(h.panel, "right");
 		expect(h.store.state.value.color).toBe("structure");
-		for (let i = 0; i < 4; i++) h.panel.handleInput("down");
-		h.panel.handleInput("enter");
+		for (let i = 0; i < 4; i++) press(h.panel, "down");
+		press(h.panel, "enter");
 		expect(h.store.state.value.motion).toBe("off");
-		h.panel.handleInput("down"); // Popup size.
-		h.panel.handleInput("right");
+		press(h.panel, "down"); // Popup size.
+		press(h.panel, "right");
 		expect(h.store.state.value.popup).toBe("medium");
-		h.panel.handleInput("left");
-		h.panel.handleInput("left");
+		press(h.panel, "left");
+		press(h.panel, "left");
 		expect(h.store.state.value.popup).toBe("large");
-		h.panel.handleInput("down"); // Reset defaults.
-		h.panel.handleInput("enter");
+		press(h.panel, "down"); // Reset defaults.
+		// Action rows ignore left and right, so the host keeps those keys.
+		expect(press(h.panel, "right")).toBe(false);
+		expect(h.store.state.value.popup).toBe("large");
+		expect(press(h.panel, "enter")).toBe(true);
 		expect(h.store.state.value).toEqual(DEFAULT_GRAPH_APPEARANCE);
 		// Reset returns to the first row; Close follows the seven rows and Reset defaults.
-		for (let i = 0; i < 8; i++) h.panel.handleInput("down");
-		h.panel.handleInput("enter");
+		for (let i = 0; i < 8; i++) press(h.panel, "down");
+		press(h.panel, "enter");
 		expect(h.closes).toBe(1);
-		h.panel.handleInput("escape");
+		expect(press(h.panel, "escape")).toBe(true);
 		expect(h.closes).toBe(2);
 		h.panel.dispose();
 	});
@@ -96,17 +107,17 @@ describe("native graph appearance panel", () => {
 			["map", "force", "radial", "layers", "components"].map(layout => `appearance:layout:${layout}`));
 		expect(asNativeElement(control(h.panel, "appearance:layout:map"))?.p.text).toBe("Concept map");
 		expect(help()?.text).toContain("Groups placed by shared doc concepts and terms; position is not a score.");
-		h.panel.handleInput("right");
+		press(h.panel, "right");
 		expect(help()?.text).toContain("Nearby nodes do not imply extra relationships");
-		h.panel.handleInput("right");
+		press(h.panel, "right");
 		expect(help()?.text).toContain("undirected hops");
-		h.panel.handleInput("right");
+		press(h.panel, "right");
 		expect(help()?.text).toContain("Cycles share a column");
-		h.panel.handleInput("right");
+		press(h.panel, "right");
 		expect(h.store.state.value.layout).toBe("components");
 		expect(help()?.text).toContain("Rows within a block do not imply direction");
 		expect(asNativeElement(control(h.panel, "appearance:layout:components"))?.p.attrs?.["aria-pressed"]).toBe(true);
-		h.panel.handleInput("right");
+		press(h.panel, "right");
 		expect(h.store.state.value.layout).toBe("map");
 		action(h.panel, "appearance:layout:components");
 		expect(h.store.state.value.layout).toBe("components");
@@ -114,7 +125,7 @@ describe("native graph appearance panel", () => {
 		action(h.panel, "appearance:detail:calm");
 		expect(help()?.text).toContain("Overview maps");
 		expect(help()?.text).toContain("Exact node navigation stays available");
-		h.panel.handleInput("up");
+		press(h.panel, "up");
 		expect(help()?.text).toContain("Color");
 		expect(h.store.state.value.layout).toBe("components");
 		h.panel.dispose();
@@ -144,16 +155,18 @@ describe("native graph appearance panel", () => {
 		h.panel.dispose();
 	});
 
-	test("supports stock-style ANSI keys when no matcher is supplied", () => {
+	test("supports stock key ids when no matcher is supplied", () => {
 		const store = new GraphAppearanceStore();
 		let closes = 0;
 		const panel = new GraphAppearancePanel(store, () => {}, () => closes++);
-		panel.handleInput("\x1b[C");
+		expect(panel.handleKey(key("right"))).toBe(true);
 		expect(store.state.value.layout).toBe("force");
-		panel.handleInput("\x1b[B");
-		panel.handleInput("\r");
+		expect(panel.handleKey(key("host.right"))).toBe(false);
+		expect(store.state.value.layout).toBe("force");
+		expect(panel.handleKey(key("down"))).toBe(true);
+		expect(panel.handleKey(key("enter"))).toBe(true);
 		expect(store.state.value.color).toBe("structure");
-		panel.handleInput("\x1b");
+		expect(panel.handleKey(key("escape"))).toBe(true);
 		expect(closes).toBe(1);
 		panel.dispose();
 	});
@@ -179,11 +192,11 @@ describe("native graph appearance panel", () => {
 		h.panel.dispose();
 	});
 
-	test("motion selection stays explicit across system reduced-motion changes and narrow descriptions", () => {
+	test("motion selection stays explicit across system reduced-motion changes", () => {
 		const h = harness();
 		action(h.panel, "appearance:motion:off");
 		for (const reduceMotion of [true, false]) {
-			const cx = { ...native, cols: 20, reduceMotion };
+			const cx = { ...native, reduceMotion };
 			expect(asNativeElement(control(h.panel, "appearance:motion:off", cx))?.p.attrs?.["aria-pressed"]).toBe(true);
 			expect(nodes(h.panel.describe(cx)).some(node => node.k === "spinner" || node.k === "shimmer")).toBe(false);
 		}
@@ -243,8 +256,8 @@ describe("native graph appearance panel", () => {
 		await store.flush();
 		expect(writes).toBe(0);
 		expect(contents).toBe("not JSON");
-		for (let i = 0; i < 7; i++) h.panel.handleInput("down");
-		h.panel.handleInput("enter"); // Keyboard retry, not an appearance edit.
+		for (let i = 0; i < 7; i++) press(h.panel, "down");
+		press(h.panel, "enter"); // Keyboard retry, not an appearance edit.
 		await store.flush();
 		expect(writes).toBe(0);
 		action(h.panel, "reset");
@@ -277,8 +290,8 @@ describe("native graph appearance panel", () => {
 		action(h.panel, "reset");
 		action(h.panel, "close");
 		h.panel.handleNativeEvent({ type: "activate", key: "", item: "appearance:layout:layers" });
-		h.panel.handleInput("right");
-		h.panel.handleInput("escape");
+		expect(press(h.panel, "right")).toBe(false);
+		expect(press(h.panel, "escape")).toBe(false);
 		expect(h.store.state.value).toEqual({ ...DEFAULT_GRAPH_APPEARANCE, motion: "off" });
 		expect(h.closes).toBe(0);
 		await h.store.update({ color: "neutral" });

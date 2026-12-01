@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext, ExtensionWidgetContent } from "@oh-my-pi/pi-coding-agent";
-import type { Component, DescribeContext, NativeNode } from "@oh-my-pi/pi-tui";
+import type { DescribeContext, NativeKey, NativeNode, NativeView } from "./native-node";
+import type { NativeHost, NativeOverlayProps } from "./native-host";
 import { installSyncStatus, readStatusUpdate } from "./status";
 import { asNativeElement } from "./native-elements";
 import type { GraphReadiness } from "./overview";
@@ -9,8 +10,9 @@ import type { GraphIndexingCounts } from "./graph-indexing";
 
 const root = path.resolve("status-fixture");
 const describeContext: DescribeContext = {
-	cols: 80, reduceMotion: false, dark: true, supports: () => true, feature: () => false,
+	reduceMotion: false, dark: true, supports: () => true, feature: () => false,
 };
+const key = (id: string, text?: string): NativeKey => ({ id, text, kind: "press", raw: text ?? id });
 function status(overrides: Record<string, unknown> = {}) {
 	return { version: 1, status: { root, codebase_id: "codebase", running: false, pending_triggers: 0,
 		last_error: null, first_index: null, sync_progress: null, watcher: "active", ...overrides } };
@@ -29,37 +31,41 @@ function indicatorNode(node: NativeNode | null | undefined): NativeNode | undefi
 	return undefined;
 }
 function harness(cwd = root, hasUI = true, options: {
-	commands?: boolean; custom?: boolean; text?: boolean;
+	commands?: boolean; custom?: boolean;
 	openGraph?: (ctx: ExtensionContext, mode: "overview" | "live") => Promise<void>;
 	readiness?: GraphReadiness;
 } = {}) {
 	type Handler = (event: Record<string, unknown>, ctx: ExtensionContext) => unknown;
 	type Command = (args: string, ctx: ExtensionContext) => Promise<void>;
 	const handlers = new Map<string, Handler[]>(), commands = new Map<string, Command>(), notices: string[] = [];
-	let widget: Component | undefined, view: Component | undefined, closed = 0, renders = 0, mounts = 0, unmounts = 0;
+	let widget: NativeView | undefined, view: NativeView | undefined, closed = 0, renders = 0, mounts = 0, unmounts = 0;
 	const statusCalls: unknown[][] = [];
 	let popupOptions: Parameters<ExtensionContext["ui"]["custom"]>[1];
-	const tui = { terminal: { rows: 14, columns: 80, write(_data: string) {} }, requestRender() { renders++; } };
-	class Text {
-		constructor(readonly text: string) {}
-		render(_width: number) { return this.text.split("\n"); }
-		invalidate() {}
-	}
+	let overlayProps: NativeOverlayProps | undefined;
+	// The fake surface returns the view itself, so the tests read its rows and description directly.
+	const host: NativeHost = {
+		surface: () => ({
+			requestRender() { renders++; },
+			render: view => view as never,
+			overlay(view, props) { overlayProps = props; return view as never; },
+			dispose() {},
+		}),
+		native: () => true,
+		wrap: (text, width) => text.split("\n").flatMap(line => line.length ? line.match(new RegExp(`.{1,${width}}`, "g"))! : [""]),
+	};
 	const pi = {
 		on(event: string, handler: Handler) { handlers.set(event, [...(handlers.get(event) ?? []), handler]); },
 		...(options.commands === false ? {} : {
 			registerCommand(name: string, value: { handler: Command }) { commands.set(name, value.handler); },
 		}),
-		pi: options.text === false ? {} : { Text },
 	} as unknown as ExtensionAPI;
 	const ctx = { cwd, hasUI, ui: {
 		setStatus(...args: unknown[]) { statusCalls.push(args); },
 		setWidget(_key: string, content: ExtensionWidgetContent, placement?: { placement?: string }) {
 			expect(placement?.placement ?? "aboveEditor").toBe("aboveEditor");
-			widget?.dispose?.();
 			if (typeof content === "function") {
 				mounts++;
-				widget = content(tui as never, {} as never);
+				widget = content({} as never, {} as never) as unknown as NativeView;
 			} else { unmounts++; widget = undefined; }
 		},
 		theme: { fg: (_tone: string, text: string) => text, symbol: (name: string) => name },
@@ -68,12 +74,13 @@ function harness(cwd = root, hasUI = true, options: {
 			async custom(factory: Parameters<ExtensionContext["ui"]["custom"]>[0],
 				options?: Parameters<ExtensionContext["ui"]["custom"]>[1]) {
 				popupOptions = options;
-				view = await factory(tui as never,
-					{} as never, { matches: (data: string, key: string) => data === key } as never, () => { closed++; });
+				const ui = { requestRender() {}, size: () => ({ columns: 80, rows: 14 }), suspend() {} };
+				const keys = { matches: (key: NativeKey, action: string) => key.id === action };
+				view = await factory(ui as never, {} as never, keys as never, () => { closed++; }) as unknown as NativeView;
 			},
 		}),
 	} } as unknown as ExtensionContext;
-	installSyncStatus(pi, options.openGraph, options.readiness);
+	installSyncStatus(pi, host, options.openGraph, options.readiness);
 	const emit = (name: string, event: Record<string, unknown>, context = ctx) => { for (const handler of handlers.get(name) ?? []) handler(event, context); };
 	const native = (cx = describeContext) => indicatorNode(widget?.describe?.(cx));
 	const meter = () => {
@@ -83,7 +90,7 @@ function harness(cwd = root, hasUI = true, options: {
 	};
 	return { ctx, commands, notices, statusCalls, get shown() { return widget?.render(80).join("\n") || undefined; },
 		get widget() { return widget; }, get view() { return view; }, get meter() { return meter(); },
-		get popupOptions() { return popupOptions; },
+		get popupOptions() { return popupOptions; }, get overlayProps() { return overlayProps; },
 		get closed() { return closed; }, get renders() { return renders; }, get mounts() { return mounts; },
 		get unmounts() { return unmounts; }, native, emit,
 		activate(act = "status") { return widget?.handleNativeEvent?.({ type: "action", key: "", act, mods: [] }); },
@@ -311,11 +318,12 @@ describe("persistent composer widget", () => {
 		const widget = h.widget, node = h.native();
 		h.emit("session_start", {});
 		h.emit("session_switch", {});
+		expect(h.mounts).toBe(3);
 		h.notify({ version: 1, root, status: null });
 		expect(h.native()).toBe(node);
 		h.notify(status({ embedding: embedding({ files_embedded: 3 }) }));
 		expect(h.widget).toBe(widget);
-		expect(h.mounts).toBe(1);
+		expect(h.mounts).toBe(3);
 		expect(h.meter?.value).toBe(0.3);
 		expect(h.native()?.p?.hidden).toBe(false);
 	});
@@ -430,8 +438,8 @@ describe("persistent composer widget", () => {
 		h.notify(status({ embedding: embedding({ files_embedded: 3 }) }));
 		const widget = h.widget, node = h.native();
 		for (const cols of [120, 8, 1, 80]) {
-			expect(h.native({ ...describeContext, cols })).toBe(node);
 			expect(widget?.render(cols).every(row => row.length <= cols)).toBe(true);
+			expect(h.native()).toBe(node);
 		}
 		expect(widget?.describe?.({ ...describeContext, supports: () => false })).toBeNull();
 		expect(h.native()).toBe(node);
@@ -600,14 +608,17 @@ describe("composer actions", () => {
 		widget?.handleNativeEvent?.({ type: "action", key: "", act: "graph", mods: [] });
 		expect(graphs).toHaveLength(4);
 	});
-	test("host disposal permits remounting but never occurs for notification updates", () => {
+	test("session switches remount the persistent widget while notifications only repaint it", () => {
 		const h = harness();
 		h.notify(status({ embedding: embedding({ files_embedded: 3 }) }));
-		h.widget?.dispose?.();
+		const widget = h.widget;
 		h.emit("session_switch", {});
 		expect(h.mounts).toBe(2);
+		expect(h.widget).toBe(widget);
+		const renders = h.renders;
 		h.notify(status({ embedding: embedding({ files_embedded: 4 }) }));
 		expect(h.mounts).toBe(2);
+		expect(h.renders).toBe(renders + 1);
 		expect(h.meter?.value).toBe(0.4);
 	});
 });
@@ -618,13 +629,10 @@ describe("native status inspection", () => {
 		h.notify(status({ last_error: "native diagnostic\nsecond line" }));
 		for (const command of ["status", "details"]) {
 			await h.command(command);
-			expect(h.popupOptions).toEqual({
-				overlay: true, overlayOptions: { width: "80%", maxHeight: "80%", anchor: "center" },
+			expect(h.popupOptions).toEqual({ overlay: true });
+			expect(h.overlayProps).toEqual({
+				role: "omp.overlay.semctl-status", size: "md", head: `semctl ${command}`, anchor: "center", modal: true,
 			});
-			expect(h.view?.nativeOverlay).toEqual({
-				role: "omp.overlay.semctl-status", size: "md", head: `semctl ${command}`,
-			});
-			expect(h.view?.describeScreen).toBeUndefined();
 			const node = h.view?.describe?.(describeContext);
 			const snapshot = node?.c?.find(child => "k" in child && child.key === "snapshot") as NativeNode | undefined;
 			expect(snapshot).toMatchObject({
@@ -634,12 +642,11 @@ describe("native status inspection", () => {
 			const body = snapshot?.c?.[0] as NativeNode | undefined;
 			expect(body?.k === "text" ? body.p?.text : undefined).toContain("native diagnostic\nsecond line");
 			expect(h.view?.render(80).join("\n")).toContain(`semctl ${command}`);
-			h.view?.handleInput?.("tui.select.down");
+			expect(h.view?.handleKey?.(key("tui.select.down"))).toBe(true);
 			const scrolled = h.view?.describe?.(describeContext);
 			expect(scrolled?.c?.find(child => "k" in child && child.key === "snapshot")).toMatchObject({
 				scroll: { by: "line-down", n: 1 },
 			});
-			h.view?.dispose?.();
 		}
 	});
 	test("native activation opens the latest owned diagnostic without using a command or model turn", async () => {
@@ -652,7 +659,7 @@ describe("native status inspection", () => {
 		const pages: string[] = [];
 		for (let i = 0; i < 4; i++) {
 			pages.push(h.view!.render(100).join("\n"));
-			h.view!.handleInput?.("tui.select.pageDown");
+			h.view!.handleKey?.(key("tui.select.pageDown"));
 		}
 		expect(pages.join("\n")).toContain("current diagnostic");
 		expect(pages.join("\n")).not.toContain("older diagnostic");
@@ -692,7 +699,7 @@ describe("native status inspection", () => {
 		expect(firstPage.join("\n")).not.toContain("JSON TAIL");
 		let sawDiagnosticTail = false, sawJsonTail = false;
 		for (let page = 0; page < 100; page++) {
-			view.handleInput?.("tui.select.pageDown");
+			view.handleKey?.(key("tui.select.pageDown"));
 			const visible = view.render(80).join("\n");
 			sawDiagnosticTail ||= visible.includes("DIAGNOSTIC TAIL");
 			sawJsonTail ||= visible.includes("JSON TAIL");
@@ -700,12 +707,12 @@ describe("native status inspection", () => {
 		}
 		expect(sawDiagnosticTail).toBe(true);
 		expect(sawJsonTail).toBe(true);
-		for (let page = 0; page < 100; page++) view.handleInput?.("tui.select.pageUp");
+		for (let page = 0; page < 100; page++) view.handleKey?.(key("tui.select.pageUp"));
 		expect(view.render(80)).toEqual(firstPage);
 		view.handleNativeEvent?.({ type: "action", key: "close", act: "close", mods: [] });
 		expect(h.closed).toBe(1);
 		await h.command();
-		h.view?.handleInput?.("tui.select.cancel");
+		h.view?.handleKey?.(key("tui.select.cancel"));
 		expect(h.closed).toBe(2);
 	});
 	test("detach, root changes and shutdown remove diagnostics from inspection", async () => {
@@ -729,10 +736,6 @@ describe("native status inspection", () => {
 		await h.command("details");
 		expect(h.notices.join("\n")).toContain("full watcher diagnostic");
 		expect(h.view).toBeUndefined();
-		const noText = harness(root, true, { text: false });
-		await noText.command();
-		expect(noText.notices).toHaveLength(1);
-		expect(noText.view).toBeUndefined();
 		const old = harness(root, true, { commands: false });
 		old.notify(status());
 		expect(old.shown).toBe("○ semctl");

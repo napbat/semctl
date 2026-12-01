@@ -1,26 +1,35 @@
 import * as path from "node:path";
-import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { getAgentDir } from "@oh-my-pi/pi-coding-agent";
-import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp";
-import { matchesKey } from "@oh-my-pi/pi-tui";
-import { encodeTspJson } from "@oh-my-pi/pi-tui/native/encode";
+import { MCPTool } from "@oh-my-pi/pi-coding-agent/mcp";
+import { createRoot, nativeRendering, nativeSupports, signal, UiNode, type UiKind, untrack } from "@oh-my-pi/pi-tui";
+import { writeTerminalSequence } from "@oh-my-pi/pi-tui/driver/session";
+import { encodeTspJson } from "@oh-my-pi/pi-tui/native/apc";
+import { truncate, wrap } from "@oh-my-pi/pi-tui/text/width";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { createSemctxExtension } from "./extension";
 import { installMcpPresentation } from "./mcp-presentation";
-import { configureNativeStyles } from "./native-surface";
+import { createNativeHost } from "./native-host";
+import { NATIVE_STYLES } from "./native-styles";
 import { GraphAppearanceStore } from "./graph-appearance";
 
+// Subagents bind the same extension factory. One host per process sends the stylesheets once per native session.
+const host = createNativeHost({
+	node: (kind, attributes, key) => new UiNode(kind as UiKind, attributes, key),
+	signal,
+	createRoot,
+	untrack,
+	native: nativeRendering,
+	supports: nativeSupports,
+	dark: () => currentTheme().dark,
+	truncate: (text, width) => truncate(text, width, ""),
+	wrap,
+	// Tern advertises the styles verb. Stock OMP's encoder supports its framing, but its verb union does not include "s".
+	writeStylesheet: sheet => writeTerminalSequence(encodeTspJson("s" as Parameters<typeof encodeTspJson>[0], sheet)),
+}, NATIVE_STYLES);
+
 export default function semctxExtension(pi: ExtensionAPI): void {
-	// Tern advertises the styles verb. Stock OMP's encoder supports its framing,
-	// but its older TypeScript verb union does not yet include "s".
-	configureNativeStyles(sheet => encodeTspJson("s" as Parameters<typeof encodeTspJson>[0], sheet));
-	// Interactive startup can preload extension factories before the MCP manager.
-	// Session events run after OMP binds its live tools. Installation is idempotent.
-	const install = (_event: unknown, ctx: ExtensionContext) => {
-		if (!ctx.hasUI) return;
-		const manager = MCPManager.instance();
-		if (manager) installMcpPresentation(pi, manager);
-	};
-	pi.on("session_start", install);
-	pi.on("session_switch", install);
-	createSemctxExtension(undefined, new GraphAppearanceStore(path.join(getAgentDir(), "semctl", "graph-appearance.json")), matchesKey)(pi);
+	// OMP copies the members of an MCP tool when it mounts the tool. Install before the session mounts its MCP tools.
+	installMcpPresentation(pi, MCPTool.prototype, host);
+	createSemctxExtension(host, undefined, new GraphAppearanceStore(path.join(getAgentDir(), "semctl", "graph-appearance.json")))(pi);
 }
