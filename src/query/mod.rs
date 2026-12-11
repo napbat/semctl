@@ -25,7 +25,7 @@ mod render;
 mod source;
 
 pub use affinity::affinity;
-pub(crate) use display::{Evidence, with_index_warning};
+pub(crate) use display::{Evidence, FollowUp, with_index_warning};
 pub use display::{QueryOutput, QueryPresentation};
 pub use error::{FailureKind, ToolError};
 pub(crate) use file_context::{FileContextRequest, file_context};
@@ -45,8 +45,8 @@ pub use advanced::*;
 use completeness::{BudgetedResult, budget_note};
 pub use render::render_projects;
 use render::{
-    HitContext, local_path, markdown_code, render_boundaries, render_compact, render_hits,
-    render_hits_inner, render_outline,
+    HitContext, markdown_code, render_boundaries, render_compact, render_hits, render_hits_inner,
+    render_outline,
 };
 pub(crate) use render::{hit_location, render_source_diagnostic};
 
@@ -186,7 +186,16 @@ pub async fn search(
         stale_paths: (!sources.is_empty()).then_some(stale_paths),
         truncated: truncation.is_some(),
     };
-    Ok(QueryOutput::new(text, display).with_evidence(evidence))
+    // The first ranked code symbol is the likeliest subject of a next exact
+    // question; a document heading is not a graph symbol.
+    let follow_up = hits
+        .iter()
+        .filter(|hit| hit.domain_id == "code")
+        .find_map(|hit| hit.symbol.clone())
+        .map(FollowUp::Symbol);
+    Ok(QueryOutput::new(text, display)
+        .with_evidence(evidence)
+        .with_follow_up(follow_up))
 }
 
 /// The codebase of `client`, or the `op` failure that says why none is bound.
@@ -220,15 +229,15 @@ pub async fn trace(
             None,
         ));
     }
-    let root = client.local_root();
+    let codebase = client.codebase_raw();
 
     let mut out = format!("## Definition of {}\n\n", markdown_code(symbol));
-    out.push_str(&render_hits(&t.definition, "", root, false));
+    out.push_str(&render_hits(&t.definition, "", codebase, false));
 
     write!(out, "\n## Callers ({})\n\n", t.callers.len()).expect("writing to a String cannot fail");
-    out.push_str(&render_compact(&t.callers, "  (none)", root));
+    out.push_str(&render_compact(&t.callers, "  (none)"));
     write!(out, "\n## Callees ({})\n\n", t.callees.len()).expect("writing to a String cannot fail");
-    out.push_str(&render_compact(&t.callees, "  (none)", root));
+    out.push_str(&render_compact(&t.callees, "  (none)"));
     Ok(graph_output(
         client,
         out,
@@ -258,7 +267,8 @@ pub async fn find_definition(
             None,
         ));
     }
-    Ok(lookup_output(client, symbol, &hits, "", presentation))
+    Ok(lookup_output(client, symbol, &hits, "", presentation)
+        .with_follow_up(Some(FollowUp::Symbol(symbol.to_string()))))
 }
 
 /// Symbol-graph: references to `symbol` in the codebase.
@@ -361,7 +371,7 @@ pub async fn call_path(
     let text = render_hits(
         &hits,
         &format!("no call path from `{from}` to `{to}`"),
-        client.local_root(),
+        client.codebase_raw(),
         false,
     );
     Ok(graph_output(
@@ -456,7 +466,7 @@ pub async fn flows_between(
     let text = render_hits(
         &hits,
         &format!("no value flow from `{from}` to `{to}`"),
-        client.local_root(),
+        client.codebase_raw(),
         false,
     );
     Ok(graph_output(
@@ -504,23 +514,18 @@ pub async fn grep(
         write!(out, "no matches for `{pattern}`").expect("writing to a String cannot fail");
         return Ok(QueryOutput::new(out, None).with_evidence(evidence));
     }
-    let root = client.local_root();
     if let Some(file) = single_file_target(path, &matches)
-        && root.is_some_and(|root| root.join(file).is_file())
+        && client
+            .local_root()
+            .is_some_and(|root| root.join(file).is_file())
     {
         out.push_str(
             "note: for one local file, host Grep is current; this searched the indexed snapshot.\n",
         );
     }
     for m in &matches {
-        writeln!(
-            out,
-            "{}:{}: {}",
-            local_path(root, &m.path),
-            m.line_number,
-            m.line.trim_end()
-        )
-        .expect("writing to a String cannot fail");
+        writeln!(out, "{}:{}: {}", m.path, m.line_number, m.line.trim_end())
+            .expect("writing to a String cannot fail");
     }
     writeln!(
         out,
@@ -568,7 +573,7 @@ pub async fn file_outline(
     let text = if outline.entries.is_empty() {
         format!("{} is indexed but has no chunks", markdown_code(path))
     } else {
-        render_outline(&outline, client.local_root())
+        render_outline(&outline)
     };
     Ok(graph_output(
         client,
@@ -613,7 +618,7 @@ fn lookup_output(
     empty: &str,
     presentation: QueryPresentation,
 ) -> QueryOutput {
-    let text = render_hits(hits, empty, client.local_root(), false);
+    let text = render_hits(hits, empty, client.codebase_raw(), false);
     let display = if presentation == QueryPresentation::Inspector {
         display::lookup(client, symbol, hits)
     } else {
@@ -662,7 +667,6 @@ async fn near_miss(client: &Client, symbol: &str, what: &str) -> String {
         return miss;
     };
     let needle = symbol.to_lowercase();
-    let root = client.local_root();
     let mut seen = std::collections::HashSet::new();
     let mut out = String::new();
     for h in &hits {
@@ -676,7 +680,7 @@ async fn near_miss(client: &Client, symbol: &str, what: &str) -> String {
             && (lower.contains(&needle) || needle.contains(&lower))
             && seen.insert(sym.to_string())
         {
-            writeln!(out, "  `{sym}`  {}", hit_location(h, root))
+            writeln!(out, "  `{sym}`  {}", hit_location(h))
                 .expect("writing to a String cannot fail");
         }
         if seen.len() == 5 {

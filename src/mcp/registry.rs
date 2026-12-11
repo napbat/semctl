@@ -7,7 +7,7 @@
 //! selection, and `semctl doctor` read this table. No other list of tools
 //! exists.
 
-use rmcp::model::{Tool, ToolAnnotations};
+use rmcp::model::{Meta, Tool, ToolAnnotations};
 
 use super::profile::Profile;
 
@@ -49,6 +49,13 @@ pub(crate) struct ToolSpec {
     pub(crate) doc: &'static str,
     pub(crate) title: &'static str,
     pub(crate) effect: ToolEffect,
+    /// Whether Claude Code loads the schema with the session instead of on
+    /// demand. Claude Code defers MCP schemas behind its `ToolSearch` tool, and
+    /// a model that sees only a name picks the names that match its own tools
+    /// (`grep`, `read_source`). A preloaded schema shows what the tool
+    /// returns, at the cost of its schema in every request, so only the few
+    /// tools that answer the most common questions are preloaded.
+    pub(crate) preload: bool,
 }
 
 impl ToolSpec {
@@ -60,8 +67,9 @@ impl ToolSpec {
     }
 
     /// Put the description, the title, and the safety annotations of this
-    /// row onto a tool that the router built.
-    pub(crate) fn describe(&self, mut tool: Tool) -> Tool {
+    /// row onto a tool that the router built. With `preload`, a preloaded row
+    /// also gets the `anthropic/alwaysLoad` metadata of Claude Code.
+    pub(crate) fn describe(&self, mut tool: Tool, preload: bool) -> Tool {
         tool.description = Some(self.doc.into());
         tool.title = Some(self.title.into());
         let annotations = match self.effect {
@@ -78,9 +86,17 @@ impl ToolSpec {
         let mut annotations = annotations.open_world(false);
         annotations.title = Some(self.title.into());
         tool.annotations = Some(annotations);
+        if preload && self.preload {
+            let mut meta = Meta::new();
+            meta.insert(ALWAYS_LOAD.into(), true.into());
+            tool.meta = Some(meta);
+        }
         tool
     }
 }
+
+/// The tool metadata key that makes Claude Code load a schema with the session.
+pub(crate) const ALWAYS_LOAD: &str = "anthropic/alwaysLoad";
 
 /// The row of the tool `name`, or `None` for a name that no tool has.
 pub(crate) fn spec(name: &str) -> Option<&'static ToolSpec> {
@@ -88,6 +104,12 @@ pub(crate) fn spec(name: &str) -> Option<&'static ToolSpec> {
 }
 
 macro_rules! tool {
+    (preload $name:literal, $group:ident, $profile:ident, $title:literal, $effect:expr) => {
+        ToolSpec {
+            preload: true,
+            ..tool!($name, $group, $profile, $title, $effect)
+        }
+    };
     ($name:literal, $group:ident, $profile:ident, $title:literal, $effect:expr) => {
         ToolSpec {
             name: $name,
@@ -96,6 +118,7 @@ macro_rules! tool {
             doc: include_str!(concat!("docs/tools/", $name, ".md")),
             title: $title,
             effect: $effect,
+            preload: false,
         }
     };
 }
@@ -110,18 +133,24 @@ const EDIT: ToolEffect = ToolEffect::Edit { idempotent: false };
 /// call them, so a profile without them would give instructions that the model
 /// cannot follow.
 pub(crate) static TOOLS: &[ToolSpec] = &[
-    tool!("search_codebase", Search, Core, "Search code", READ),
+    tool!(preload "search_codebase", Search, Core, "Search code", READ),
     tool!("search_symbols", Search, Core, "Search symbols", READ),
     tool!("grep", Search, Core, "Search text", READ),
     tool!(
-        "find_definition",
+        preload "find_definition",
         Navigation,
         Core,
         "Find definitions",
         READ
     ),
-    tool!("find_references", Navigation, Core, "Find references", READ),
-    tool!("who_calls", Navigation, Core, "Find callers", READ),
+    tool!(
+        preload "find_references",
+        Navigation,
+        Core,
+        "Find references",
+        READ
+    ),
+    tool!(preload "who_calls", Navigation, Core, "Find callers", READ),
     tool!("file_outline", Navigation, Core, "Show file outline", READ),
     tool!("read_source", Navigation, Core, "Read indexed source", READ),
     tool!("file_context", Navigation, Core, "Show file context", READ),

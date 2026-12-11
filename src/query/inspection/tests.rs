@@ -749,7 +749,7 @@ fn outline_bodies_retain_exact_source_and_explicit_nesting() {
     }))
     .unwrap();
 
-    let text = render_outline(&outline, None);
+    let text = render_outline(&outline);
     let (summary, body) = text.split_once("\n### ").unwrap();
     assert!(summary.contains("Outer::nested"));
     assert!(summary.contains(&markdown_cell("Outer::nested|name")));

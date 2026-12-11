@@ -315,7 +315,7 @@ async fn user_prompt_context(cli: &Cli, input: &HookInput) -> Option<String> {
          when current working-tree bytes matter:\n",
     );
     for (h, source) in &hits {
-        let location = crate::query::hit_location(h, None);
+        let location = crate::query::hit_location(h);
         let freshness = source.warning().map_or_else(String::new, |warning| {
             format!("  [source verification: {warning}]")
         });
@@ -486,35 +486,31 @@ async fn session_orientation_context(cli: &Cli, input: &HookInput) -> Option<Str
     }
 }
 
-/// The routes of the orientation, each to the tools that serve it.
-const ORIENTATION_ROUTES: &[(&str, &[&str])] = &[
-    ("concept or unknown location", &["search_codebase"]),
-    (
-        "definition or uses",
-        &["find_definition", "find_references"],
-    ),
-    ("callers", &["who_calls"]),
-    ("how A reaches B", &["call_path"]),
-    ("implementations", &["implementations_of"]),
-    ("file dependencies", &["imports"]),
-    ("repo-wide literal", &["grep"]),
-];
-
+/// The orientation of an indexed checkout: the routes of
+/// [`crate::mcp::steering::ROUTES`] that the session lists, by tool name.
 fn indexed_orientation(steer: &Steer) -> String {
-    let routes: Vec<String> = ORIENTATION_ROUTES
+    let routes: Vec<String> = crate::mcp::steering::ROUTES
         .iter()
-        .filter_map(|(need, tools)| steer.bare(tools).map(|names| format!("{need} → {names}")))
+        .filter_map(|route| {
+            steer
+                .bare(&[route.tool])
+                .map(|name| format!("{} → {name}", route.need))
+        })
         .collect();
     let routing = if routes.is_empty() {
         String::new()
     } else {
-        format!("For missing evidence: {}. ", routes.join("; "))
+        format!(
+            "For repository evidence that the conversation does not hold, one call answers \
+             each question: {}. ",
+            routes.join("; ")
+        )
     };
     format!(
-        "This repository is indexed by semctl. Use fresh evidence already in the \
-         conversation first. {routing}Local file tools fit current bytes at a known path. \
-         Omit `codebase` for this checkout; for another, pass its immutable codebase ID or \
-         local directory path. See the codebase-retrieval skill."
+        "This repository is indexed by semctl. Results name files relative to the repository \
+         root. {routing}Local Read and Grep show the current bytes of a known path. Omit \
+         `codebase` for this checkout; for another, pass its immutable codebase ID or local \
+         directory path. See the codebase-retrieval skill."
     )
 }
 

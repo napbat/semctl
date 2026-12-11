@@ -18,7 +18,7 @@ use std::path::Path;
 use tokio::task::JoinSet;
 
 use super::inspection::{GRAPH_LIST_CAP, fetch_all_pages};
-use super::render::{hit_location, local_path, markdown_code};
+use super::render::{hit_location, markdown_code};
 use super::{Evidence, QueryOutput, ToolError, bound_codebase, urlencode};
 use crate::client::{Client, api};
 
@@ -205,14 +205,7 @@ pub(crate) async fn file_context(
     };
     let mut out = String::new();
     for (index, card) in &cards {
-        render_card(
-            &mut out,
-            client.local_root(),
-            &request.parts,
-            &lists,
-            *index,
-            card,
-        );
+        render_card(&mut out, &request.parts, &lists, *index, card);
         out.push('\n');
     }
     if !dropped.is_empty() {
@@ -333,26 +326,18 @@ struct Lists<'a> {
     links: Option<&'a Result<EdgeList<api::ExternalLink>, String>>,
 }
 
-fn render_card(
-    out: &mut String,
-    root: Option<&Path>,
-    parts: &Parts,
-    lists: &Lists<'_>,
-    index: usize,
-    card: &Card,
-) {
+fn render_card(out: &mut String, parts: &Parts, lists: &Lists<'_>, index: usize, card: &Card) {
     match card {
         Card::File { path, outline } => {
-            writeln!(out, "## {}", markdown_code(&local_path(root, path)))
-                .expect("writing to a String cannot fail");
+            writeln!(out, "## {}", markdown_code(path)).expect("writing to a String cannot fail");
             if parts.has(Part::Outline) {
                 render_outline_rows(out, outline);
             }
             if parts.has(Part::Callers) {
-                render_callers(out, root, path, lists.callers, index);
+                render_callers(out, path, lists.callers, index);
             }
             if let Some(imports) = lists.imports {
-                render_imports(out, root, path, imports.as_ref());
+                render_imports(out, path, imports.as_ref());
             }
             if let Some(links) = lists.links {
                 render_links(out, path, links.as_ref());
@@ -364,7 +349,7 @@ fn render_card(
             write_capped(
                 out,
                 "definitions",
-                definitions.iter().map(|hit| hit_location(hit, root)),
+                definitions.iter().map(hit_location),
                 definitions.len(),
                 MAX_DEFINITIONS,
             );
@@ -373,7 +358,7 @@ fn render_card(
                     .first()
                     .and_then(|hit| hit.path.as_deref())
                     .unwrap_or_default();
-                render_callers(out, root, path, lists.callers, index);
+                render_callers(out, path, lists.callers, index);
             }
         }
     }
@@ -564,7 +549,6 @@ fn render_outline_rows(out: &mut String, outline: &api::FileOutline) {
 
 fn render_callers(
     out: &mut String,
-    root: Option<&Path>,
     own_path: &str,
     callers: &BTreeMap<(usize, String), Callers>,
     index: usize,
@@ -599,7 +583,7 @@ fn render_callers(
             .hits
             .iter()
             .take(MAX_CALLERS_SHOWN)
-            .map(|hit| hit_location(hit, root))
+            .map(hit_location)
             .collect();
         let more = total - shown.len();
         writeln!(
@@ -622,7 +606,6 @@ fn render_callers(
 
 fn render_imports(
     out: &mut String,
-    root: Option<&Path>,
     path: &str,
     imports: Result<&EdgeList<api::ImportEdge>, &String>,
 ) {
@@ -639,14 +622,14 @@ fn render_imports(
     write_capped(
         out,
         "imports",
-        outgoing.iter().map(|edge| local_path(root, &edge.to)),
+        outgoing.iter().map(|edge| edge.to.clone()),
         outgoing.len(),
         MAX_EDGE_ROWS,
     );
     write_capped(
         out,
         "imported by",
-        incoming.iter().map(|edge| local_path(root, &edge.from)),
+        incoming.iter().map(|edge| edge.from.clone()),
         incoming.len(),
         MAX_EDGE_ROWS,
     );

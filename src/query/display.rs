@@ -36,6 +36,19 @@ pub struct QueryOutput {
     /// What the query learned about the completeness of its own answer.
     #[serde(skip)]
     pub(crate) evidence: Evidence,
+    /// The subject that a graph tool can answer next questions about.
+    #[serde(skip)]
+    pub(crate) follow_up: Option<FollowUp>,
+}
+
+/// The subject of a result that a graph tool can take next. The MCP result
+/// renderer names the tools; a command-line query ignores it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum FollowUp {
+    /// A symbol that the result defined or ranked first.
+    Symbol(String),
+    /// A file that the result showed part of.
+    File(String),
 }
 
 /// Completeness facts that only the query knows. The MCP result renderer
@@ -56,11 +69,17 @@ impl QueryOutput {
             text,
             display,
             evidence: Evidence::default(),
+            follow_up: None,
         }
     }
 
     pub(crate) fn with_evidence(mut self, evidence: Evidence) -> Self {
         self.evidence = evidence;
+        self
+    }
+
+    pub(crate) fn with_follow_up(mut self, follow_up: Option<FollowUp>) -> Self {
+        self.follow_up = follow_up;
         self
     }
 

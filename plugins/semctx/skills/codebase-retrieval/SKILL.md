@@ -41,6 +41,15 @@ Each tool description says what the tool returns; the routing above and the
 server instructions say when to use it. Read the parameters in the tool
 schema, don't guess.
 
+Results name each file by its path relative to the root of its codebase. A hit
+from another codebase names that codebase. A search, definition, or source
+result can end with a `next:` line that names the graph tools for its subject;
+one of those calls replaces a chain of text searches and file reads.
+
+Claude Code defers MCP tool schemas behind ToolSearch. In an indexed checkout,
+`search_codebase`, `find_definition`, `find_references`, and `who_calls` load
+with the session; load another tool through ToolSearch by its name.
+
 The host lists one tool profile: core (search, exact lookup, `file_context`,
 lifecycle, and edits), standard (core plus navigation and structure tools), or
 full. A tool in this table that the host does not list is outside its profile.

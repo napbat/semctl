@@ -50,6 +50,7 @@ impl ToolNameStyle {
 }
 
 use crate::mcp::profile::{McpClient, ToolSelection};
+use crate::mcp::steering::join_clauses;
 
 /// How the copy names semctx tools for one host session: the host prefix and
 /// the tools that the session lists.
@@ -114,16 +115,6 @@ impl Steer {
             })
             .collect();
         join_clauses(&parts)
-    }
-}
-
-/// `a`, `a and b`, or `a, b, and c`.
-pub(super) fn join_clauses(parts: &[String]) -> Option<String> {
-    match parts {
-        [] => None,
-        [one] => Some(one.clone()),
-        [first, second] => Some(format!("{first} and {second}")),
-        [rest @ .., last] => Some(format!("{}, and {last}", rest.join(", "))),
     }
 }
 
@@ -471,20 +462,5 @@ mod tests {
 
         assert!(tier1(&steer).is_none());
         assert!(tier2(&steer, SearchKind::Content, 5, Some("x")).is_none());
-    }
-
-    #[test]
-    fn clauses_join_as_a_list() {
-        let parts = |items: &[&str]| items.iter().map(ToString::to_string).collect::<Vec<_>>();
-        assert_eq!(join_clauses(&[]), None);
-        assert_eq!(join_clauses(&parts(&["a"])).as_deref(), Some("a"));
-        assert_eq!(
-            join_clauses(&parts(&["a", "b"])).as_deref(),
-            Some("a and b")
-        );
-        assert_eq!(
-            join_clauses(&parts(&["a", "b", "c"])).as_deref(),
-            Some("a, b, and c")
-        );
     }
 }

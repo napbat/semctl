@@ -73,6 +73,11 @@ watcher and periodic reconciliation; inspect `sync_status` before recovery.
 
 ## Result notes
 
+- Results name each file by its path relative to the root of its codebase. A
+  hit from another codebase names that codebase.
+- The first search, definition, or source result of a session for each kind
+  of subject ends with a `next:` line. It names the graph tools that answer
+  the next question about that symbol or file in one call.
 - A result whose index is not current ends with an `(index freshness: …)` line.
   The same facts are in the result metadata `semctlFreshness`: the index state,
   the indexed revision, the stale path count, and `complete`.

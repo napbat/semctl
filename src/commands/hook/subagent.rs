@@ -6,9 +6,10 @@
 //! tools that the session lists.
 
 use super::checkout::local_checkout;
-use super::message::{Steer, join_clauses};
+use super::message::Steer;
 use super::trace::Outcome;
 use super::{Handled, HookInput};
+use crate::mcp::steering::join_clauses;
 
 /// Answer one `SubagentStart` event.
 pub(super) fn subagent_steer(input: &HookInput, steer: &Steer) -> Handled {

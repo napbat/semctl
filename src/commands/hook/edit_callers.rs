@@ -271,7 +271,7 @@ fn count_outside(key: String, own_path: &str, hits: &[api::SearchHit], now: u64)
     let sample = outside
         .iter()
         .take(MAX_SAMPLE)
-        .map(|hit| crate::query::hit_location(hit, None))
+        .map(|hit| crate::query::hit_location(hit))
         .collect();
     CallerCount {
         key,

@@ -3,8 +3,8 @@
 use std::fmt::Write;
 
 use super::render::{
-    hit_location, local_path, markdown_cell, markdown_code, render_fenced, render_files,
-    render_projects, render_tree, strip_verbatim_prefix, truncation_note,
+    hit_location, markdown_cell, markdown_code, render_fenced, render_files, render_projects,
+    render_tree, strip_verbatim_prefix, truncation_note,
 };
 use super::{Client, ToolError, api, bound_codebase, urlencode};
 use crate::engine::CoordinatorStatus;
@@ -107,7 +107,6 @@ pub async fn list_files(
     page_size: Option<u32>,
 ) -> Result<String, ToolError> {
     let cb = bound_codebase(client, "list_files")?;
-    let root = client.local_root();
 
     // Filtered: the filter is the narrowing tool, so it spans the whole catalog
     // — walk every server page (max chunk) and keep the matches. `page` /
@@ -145,7 +144,7 @@ pub async fn list_files(
             ));
         }
         matches.sort_by(|a, b| a.path.cmp(&b.path));
-        let mut out = render_files(&matches, root);
+        let mut out = render_files(&matches);
         writeln!(
             out,
             "\n({} of {total} files match {})",
@@ -179,7 +178,7 @@ pub async fn list_files(
     files.sort_by(|a, b| a.path.cmp(&b.path));
     let start = pg as usize * page_size as usize; // 0-based index of the first row
     let end = start + files.len(); // exclusive
-    let mut out = render_files(&files, root);
+    let mut out = render_files(&files);
     write!(out, "\n(rows {}–{end} of {total}", start + 1).expect("writing to a String cannot fail");
     if end < total {
         write!(out, "; pass page={} for the next {page_size}", pg + 1)
@@ -745,14 +744,13 @@ pub async fn imports(
             presentation,
         ));
     }
-    let root = client.local_root();
     let mut out = String::from("| From | To | Import |\n| --- | --- | --- |\n");
     for e in &edges {
         writeln!(
             out,
             "| {} | {} | {} |",
-            markdown_cell(&local_path(root, &e.from)),
-            markdown_cell(&local_path(root, &e.to)),
+            markdown_cell(&e.from),
+            markdown_cell(&e.to),
             markdown_cell(&e.import_path)
         )
         .expect("writing to a String cannot fail");
@@ -790,18 +788,14 @@ pub async fn symbol_edges(
             presentation,
         ));
     }
-    let root = client.local_root();
     let mut out = String::from("| From | Name | To | Moniker |\n| --- | --- | --- | --- |\n");
     for e in &edges {
         writeln!(
             out,
             "| {} | {} | {} | {} |",
-            markdown_cell(&local_path(root, &e.from_file)),
+            markdown_cell(&e.from_file),
             markdown_cell(&e.name),
-            markdown_cell(&api::located(
-                &local_path(root, &e.to_file),
-                Some(e.anchor())
-            )),
+            markdown_cell(&api::located(&e.to_file, Some(e.anchor()))),
             markdown_cell(&e.moniker)
         )
         .expect("writing to a String cannot fail");
@@ -840,15 +834,12 @@ pub async fn external_links(
             presentation,
         ));
     }
-    // Only `from_file` is local — `target_file` lives in the linked codebase,
-    // so it stays relative (we have no root for it here).
-    let root = client.local_root();
     let mut out = String::new();
     for l in &links {
         writeln!(
             out,
             "{} `{}`  ->  {} `{}`  ({} {}/{}, cb={} conf={})",
-            local_path(root, &l.from_file),
+            l.from_file,
             l.import_path,
             api::located(
                 &l.target_file,
@@ -951,7 +942,6 @@ pub async fn batch_lookup(
             unmatched + usize::from(result.hits.is_empty()),
         )
     });
-    let root = client.local_root();
     let mut out = format!(
         "**{} symbols · {matches} {kind} · {unmatched} unmatched**\n\n\
          | Symbol | {column} |\n| --- | --- |\n",
@@ -964,12 +954,8 @@ pub async fn batch_lookup(
             continue;
         }
         for h in &r.hits {
-            writeln!(
-                out,
-                "| {symbol} | {} |",
-                markdown_cell(&hit_location(h, root))
-            )
-            .expect("writing to a String cannot fail");
+            writeln!(out, "| {symbol} | {} |", markdown_cell(&hit_location(h)))
+                .expect("writing to a String cannot fail");
         }
     }
     let display = if presentation == super::QueryPresentation::Inspector {

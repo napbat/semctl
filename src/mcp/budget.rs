@@ -19,7 +19,7 @@ use tokio::time::{Instant, error::Elapsed};
 use super::registry;
 use crate::client::{Client, DEADLINE_MARGIN, PartialAnswer, PartialAnswers};
 use crate::query::choices::{ChoiceSet, IgnoredArgument};
-use crate::query::{Evidence, FailureKind, QueryOutput, ToolError};
+use crate::query::{Evidence, FailureKind, FollowUp, QueryOutput, ToolError};
 
 /// How long one call may run, as a moment in time, and the record of the call.
 /// An unbounded budget has no moment.
@@ -43,6 +43,8 @@ pub(crate) struct CallRecord {
     pub(crate) subject: Option<Client>,
     /// The completeness evidence of the query.
     pub(crate) evidence: Evidence,
+    /// The subject that a graph tool can take next.
+    pub(crate) follow_up: Option<FollowUp>,
 }
 
 // `Client` has no `Debug`: it holds credentials. The record names only the
@@ -57,6 +59,7 @@ impl std::fmt::Debug for CallRecord {
                 &self.subject.as_ref().and_then(Client::codebase_raw),
             )
             .field("evidence", &self.evidence)
+            .field("follow_up", &self.follow_up)
             .finish()
     }
 }
@@ -107,9 +110,11 @@ impl CallBudget {
         self.lock().subject = Some(client.clone());
     }
 
-    /// Record the completeness evidence of `output`.
+    /// Record the completeness evidence and the follow-up subject of `output`.
     pub(crate) fn observe_output(&self, output: &QueryOutput) {
-        self.lock().evidence = output.evidence;
+        let mut record = self.lock();
+        record.evidence = output.evidence;
+        record.follow_up.clone_from(&output.follow_up);
     }
 
     /// Take the record when the call has finished.

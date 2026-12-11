@@ -2,6 +2,11 @@
 //! strings) the query operations receive into the text an MCP host shows the
 //! model. No `Client`, no `async`, no network — just formatting, so this
 //! layer is cheap to unit-test in isolation.
+//!
+//! Every rendered file name is the codebase-relative path that the server
+//! reports, never a host path: the root of a checkout is a fact of the
+//! session, not of each hit, and repeating it costs about 75 characters per
+//! hit. [`hit_location`] and [`api::located`] format every location.
 
 use std::borrow::Cow;
 use std::fmt::Write;
@@ -13,7 +18,9 @@ use super::completeness::write_expansion_marker;
 use super::inspection::GRAPH_LIST_CAP;
 use super::source::HitSource;
 
-/// Local paths are valid only for hits from the selected checkout.
+/// The codebase that a result answers about. Source verification reads local
+/// bytes only for hits of the selected checkout. The renderer labels a hit of
+/// any other codebase, because each path is relative to its own codebase root.
 #[derive(Clone, Copy)]
 pub(super) struct HitContext<'a> {
     root: Option<&'a Path>,
@@ -22,10 +29,11 @@ pub(super) struct HitContext<'a> {
 }
 
 impl<'a> HitContext<'a> {
-    fn local(root: Option<&'a Path>) -> Self {
+    /// A result of the `codebase_id` codebase that no source check reads.
+    pub(super) fn selected(codebase_id: Option<&'a str>) -> Self {
         Self {
-            root,
-            codebase_id: None,
+            root: None,
+            codebase_id,
             allow_unidentified: true,
         }
     }
@@ -49,22 +57,20 @@ impl<'a> HitContext<'a> {
             _ => None,
         }
     }
-}
 
-/// Absolutize a codebase-relative path against the local checkout `root`,
-/// so the host can open it directly. With no known root (canonical /
-/// server-pulled codebase) the path is left relative — absolutizing it
-/// would fabricate a location that isn't on disk.
-pub(super) fn local_path(root: Option<&Path>, rel: &str) -> String {
-    match root {
-        Some(root) => strip_verbatim_prefix(root.join(rel).to_string_lossy().into_owned()),
-        None => rel.to_string(),
+    /// Whether `hit` names a codebase other than the selected one. Its path
+    /// is then relative to that other codebase, so the hit names it.
+    fn foreign(self, hit: &api::SearchHit) -> bool {
+        hit.codebase_id
+            .as_deref()
+            .is_some_and(|id| Some(id) != self.codebase_id)
     }
 }
 
 /// Drop Windows' `\\?\` extended-length ("verbatim") prefix that
 /// `fs::canonicalize` stamps onto the checkout root: terminals and editors don't
-/// treat a `\\?\C:\…` path as clickable, defeating the point of absolutizing.
+/// treat a `\\?\C:\…` path as clickable. The binding reports of
+/// `current_context` and the inspector identity show the root this way.
 /// `\\?\C:\x` -> `C:\x`; `\\?\UNC\srv\share` -> `\\srv\share`. No-op otherwise
 /// (and on non-Windows, where the prefix never appears).
 pub(super) fn strip_verbatim_prefix(p: String) -> String {
@@ -80,11 +86,7 @@ pub(super) fn strip_verbatim_prefix(p: String) -> String {
 /// Compact one-line-plus-signature renderer for a borrowed hit list — used by
 /// `trace` for the caller/callee groups, where the full snippet block of
 /// [`render_hits`] would bury the structure.
-pub(super) fn render_compact(
-    hits: &[api::SearchHit],
-    empty_msg: &str,
-    root: Option<&Path>,
-) -> String {
+pub(super) fn render_compact(hits: &[api::SearchHit], empty_msg: &str) -> String {
     if hits.is_empty() {
         return format!("{empty_msg}\n");
     }
@@ -94,7 +96,7 @@ pub(super) fn render_compact(
         writeln!(
             out,
             "| {} | {} | {} |",
-            markdown_cell(&hit_location(h, root)),
+            markdown_cell(&hit_location(h)),
             markdown_cell(&hit_symbol(h)),
             markdown_cell(if marker.is_empty() {
                 "-"
@@ -127,28 +129,22 @@ pub(super) fn render_boundaries(boundaries: &[String], empty_msg: &str) -> Strin
     out
 }
 
-/// Render a file list (sorted by path), absolutizing each against the local
-/// checkout when known.
-pub(super) fn render_files(files: &[api::CodebaseFile], root: Option<&Path>) -> String {
+/// Render a file list (sorted by path).
+pub(super) fn render_files(files: &[api::CodebaseFile]) -> String {
     let mut out = String::from("| Path | Bytes |\n| --- | ---: |\n");
     for f in files {
-        writeln!(
-            out,
-            "| {} | {} |",
-            markdown_cell(&local_path(root, &f.path)),
-            f.size
-        )
-        .expect("writing to a String cannot fail");
+        writeln!(out, "| {} | {} |", markdown_cell(&f.path), f.size)
+            .expect("writing to a String cannot fail");
     }
     out
 }
 
 /// Keep outline depth explicit and declaration bodies separate from metadata.
-pub(super) fn render_outline(outline: &api::FileOutline, root: Option<&Path>) -> String {
-    let location = local_path(root, &outline.path);
+pub(super) fn render_outline(outline: &api::FileOutline) -> String {
+    let location = outline.path.as_str();
     let mut out = format!(
         "{} · {} outline entries\n\n| Depth | Position | Kind | Symbol |\n| ---: | --- | --- | --- |\n",
-        markdown_code(&location),
+        markdown_code(location),
         outline.entries.len(),
     );
     for entry in &outline.entries {
@@ -173,7 +169,7 @@ pub(super) fn render_outline(outline: &api::FileOutline, root: Option<&Path>) ->
             writeln!(
                 out,
                 "### {}\n",
-                markdown_code(&api::located(&location, Some(entry.anchor())))
+                markdown_code(&api::located(location, Some(entry.anchor())))
             )
             .expect("writing to a String cannot fail");
             render_fenced(&mut out, body, source_language_hint(&outline.path));
@@ -262,13 +258,13 @@ pub(super) fn render_tree(nodes: &[api::FileTreeNode], depth: usize, out: &mut S
 pub(super) fn render_hits(
     hits: &[api::SearchHit],
     empty_msg: &str,
-    root: Option<&Path>,
+    codebase_id: Option<&str>,
     show_score: bool,
 ) -> String {
     render_hits_inner(
         hits,
         empty_msg,
-        HitContext::local(root),
+        HitContext::selected(codebase_id),
         show_score,
         &[],
         false,
@@ -296,14 +292,13 @@ pub(super) fn render_hits_inner(
     );
     out.push('\n');
     if show_score {
-        render_search_table(&mut out, hits, context, sources);
+        render_search_table(&mut out, hits, sources);
     }
     for (index, h) in hits.iter().enumerate() {
-        let root = context.root_for(h);
         if show_score {
             writeln!(out, "\n**{}**", index + 1).expect("writing to a String cannot fail");
         } else {
-            render_hit_heading(&mut out, h, root);
+            render_hit_heading(&mut out, h);
         }
         // The preview starts at the first nonblank line. Expanded bodies retain
         // all source bytes, including leading blank lines and indentation.
@@ -322,7 +317,7 @@ pub(super) fn render_hits_inner(
         if !snippet.is_empty() {
             render_fenced(&mut out, &snippet, h.language.as_deref());
         }
-        render_hit_metadata(&mut out, h);
+        render_hit_metadata(&mut out, h, context.foreign(h));
         if show_score {
             writeln!(out, "Score: {:.3}", h.score).expect("writing to a String cannot fail");
         }
@@ -348,12 +343,7 @@ pub(super) fn render_hits_inner(
 }
 
 /// Rank rows summarize the same evidence retained in the source previews below.
-fn render_search_table(
-    out: &mut String,
-    hits: &[api::SearchHit],
-    context: HitContext<'_>,
-    sources: &[HitSource],
-) {
+fn render_search_table(out: &mut String, hits: &[api::SearchHit], sources: &[HitSource]) {
     // Both scales match the native inspector and are query-relative, not confidence.
     // Nonnegative scores use ratios; signed scores use the result set's range.
     let scale = score_scale(hits);
@@ -371,7 +361,7 @@ fn render_search_table(
             "| {}\u{a0}{} | {} — {}",
             index + 1,
             score_bar(hit.score, scale),
-            markdown_code(&hit_location(hit, context.root_for(hit))).replace('|', "\\|"),
+            markdown_code(&hit_location(hit)).replace('|', "\\|"),
             markdown_code(&format!("{}{}", hit_symbol(hit), write_marker(hit))).replace('|', "\\|"),
         )
         .expect("writing to a String cannot fail");
@@ -414,12 +404,12 @@ fn score_bar(score: f64, scale: Option<ScoreScale>) -> &'static str {
     })
 }
 
-fn render_hit_heading(out: &mut String, hit: &api::SearchHit, root: Option<&Path>) {
+fn render_hit_heading(out: &mut String, hit: &api::SearchHit) {
     out.push_str("### ");
     write!(
         out,
         "{} — {}",
-        markdown_code(&hit_location(hit, root)),
+        markdown_code(&hit_location(hit)),
         markdown_code(&hit_symbol(hit))
     )
     .expect("writing to a String cannot fail");
@@ -444,14 +434,16 @@ pub(crate) fn render_source_diagnostic(out: &mut String, path: &str, source: &Hi
     }
 }
 
-fn render_hit_metadata(out: &mut String, hit: &api::SearchHit) {
+/// `foreign` names the codebase of a hit outside the selected codebase. A hit
+/// of the selected codebase leaves it out: the session already knows it.
+fn render_hit_metadata(out: &mut String, hit: &api::SearchHit, foreign: bool) {
     write!(out, "Domain: {}", markdown_code(&hit.domain_id))
         .expect("writing to a String cannot fail");
     if !hit.kind.is_empty() {
         write!(out, " · Kind: {}", markdown_code(&hit.kind))
             .expect("writing to a String cannot fail");
     }
-    if let Some(codebase) = &hit.codebase_id {
+    if let Some(codebase) = hit.codebase_id.as_deref().filter(|_| foreign) {
         write!(out, " · Codebase: {}", markdown_code(codebase))
             .expect("writing to a String cannot fail");
     }
@@ -602,11 +594,11 @@ fn write_marker(h: &api::SearchHit) -> String {
     }
 }
 
-/// `path:line:column` for a hit, or `path:start-end` for a chunk, absolutized
-/// against the local checkout when known. Shared by every hit renderer.
-pub(crate) fn hit_location(h: &api::SearchHit, root: Option<&Path>) -> String {
+/// `path:line:column` for a hit, or `path:start-end` for a chunk. The path is
+/// the codebase-relative path of the server. Shared by every hit renderer.
+pub(crate) fn hit_location(h: &api::SearchHit) -> String {
     match &h.path {
-        Some(p) => api::located(&local_path(root, p), h.anchor()),
+        Some(p) => api::located(p, h.anchor()),
         None => "(no location)".into(),
     }
 }
@@ -661,7 +653,7 @@ mod tests {
     }
 
     fn expanded(hits: &[api::SearchHit]) -> String {
-        render_hits_inner(hits, "none", HitContext::local(None), true, &[], true)
+        render_hits_inner(hits, "none", HitContext::selected(None), true, &[], true)
     }
 
     fn assert_score_bars(scores: &[f64], bars: &[&str]) {
@@ -675,7 +667,7 @@ mod tests {
             })
             .collect();
         let mut output = String::new();
-        super::render_search_table(&mut output, &hits, HitContext::local(None), &[]);
+        super::render_search_table(&mut output, &hits, &[]);
         for (index, bar) in bars.iter().enumerate() {
             assert!(
                 output.contains(&format!("| {}\u{a0}{bar} |", index + 1)),
@@ -802,7 +794,7 @@ mod tests {
     }
 
     #[test]
-    fn search_locations_keep_codebases_with_the_same_path_separate() {
+    fn search_locations_stay_codebase_relative_and_name_only_a_foreign_codebase() {
         let root = std::path::Path::new("checkout-a");
         let mut local = node("local", "src/lib.rs");
         local.codebase_id = Some("a".into());
@@ -819,22 +811,25 @@ mod tests {
             &sources,
             false,
         );
-        let local_row = output
-            .lines()
-            .find(|line| line.contains("`local`"))
-            .unwrap();
-        let remote_row = output
-            .lines()
-            .find(|line| line.contains("`remote`"))
-            .unwrap();
-        let unknown_row = output
-            .lines()
-            .find(|line| line.contains("`unidentified`"))
-            .unwrap();
-        assert!(local_row.contains(&root.join("src/lib.rs").display().to_string()));
-        assert!(remote_row.contains("`src/lib.rs:1-2`") && !remote_row.contains("checkout-a"));
-        assert!(unknown_row.contains("`src/lib.rs:1-2`") && !unknown_row.contains("checkout-a"));
-        assert!(output.contains("Codebase: `a`") && output.contains("Codebase: `b`"));
+        for symbol in ["`local`", "`remote`", "`unidentified`"] {
+            let row = output.lines().find(|line| line.contains(symbol)).unwrap();
+            assert!(row.contains("`src/lib.rs:1-2`"), "{output}");
+        }
+        assert!(!output.contains("checkout-a"), "{output}");
+        assert!(!output.contains("Codebase: `a`"), "{output}");
+        assert!(output.contains("Codebase: `b`"), "{output}");
+    }
+
+    #[test]
+    fn graph_hits_name_the_relative_path_and_no_codebase_of_the_session() {
+        let mut hit = node("dispatch", "src/run.rs");
+        hit.codebase_id = Some("a".into());
+        let output = super::render_hits(&[hit], "none", Some("a"), false);
+        assert!(
+            output.contains("### `src/run.rs:1-2` — `dispatch`"),
+            "{output}"
+        );
+        assert!(!output.contains("Codebase:"), "{output}");
     }
 
     #[test]
@@ -862,7 +857,7 @@ mod tests {
         let out = render_hits_inner(
             &[read, write],
             "none",
-            HitContext::local(None),
+            HitContext::selected(None),
             false,
             &[],
             false,
@@ -893,7 +888,7 @@ mod tests {
         let out = render_hits_inner(
             &[caller, recursive],
             "none",
-            HitContext::local(None),
+            HitContext::selected(None),
             false,
             &[],
             false,
@@ -925,9 +920,9 @@ mod tests {
     #[test]
     fn hit_locations_print_the_character_column_of_the_name_or_the_occurrence() {
         let hits = non_ascii_hits();
-        assert_eq!(super::hit_location(&hits[0], None), "src/ü.rs:3:4");
-        assert_eq!(super::hit_location(&hits[1], None), "src/ü.rs:3:11");
-        let out = super::render_compact(&hits, "none", None);
+        assert_eq!(super::hit_location(&hits[0]), "src/ü.rs:3:4");
+        assert_eq!(super::hit_location(&hits[1]), "src/ü.rs:3:11");
+        let out = super::render_compact(&hits, "none");
         assert!(out.contains("| `src/ü.rs:3:4` | `😀é` |"), "{out}");
         assert!(out.contains("| `src/ü.rs:3:11` | `é😀` |"), "{out}");
     }
@@ -940,7 +935,7 @@ mod tests {
         let output = render_hits_inner(
             &[hit],
             "none",
-            HitContext::local(None),
+            HitContext::selected(None),
             false,
             &[HitSource::Unverified(diagnostic.into())],
             true,
@@ -956,7 +951,14 @@ mod tests {
         hit.snippet =
             "\n  \nfn example() {\n    ```rust\n    ~~~\n    **text** <tag>  \n    omitted\n}"
                 .into();
-        let output = render_hits_inner(&[hit], "none", HitContext::local(None), false, &[], false);
+        let output = render_hits_inner(
+            &[hit],
+            "none",
+            HitContext::selected(None),
+            false,
+            &[],
+            false,
+        );
         assert!(
             output.contains(
                 "\n````rust\nfn example() {\n    ```rust\n    ~~~\n    **text** <tag>  \n````\n"
@@ -971,7 +973,8 @@ mod tests {
         let mut hit = node("expanded", "source.rs");
         let source = "\r\n  fn example() {\r\n    one\r\n    two\r\n    three\r\n    four\r\n    `````\r\n  }\r\n";
         hit.snippet = source.into();
-        let output = render_hits_inner(&[hit], "none", HitContext::local(None), false, &[], true);
+        let output =
+            render_hits_inner(&[hit], "none", HitContext::selected(None), false, &[], true);
         assert!(
             output.contains(&format!("\n``````rust\n{source}``````\n")),
             "{output}"
@@ -985,7 +988,8 @@ mod tests {
         hit.domain_id = "<details>\n```".into();
         hit.codebase_id = Some("a`\r\n# hidden".into());
         hit.snippet = "let value = 1;".into();
-        let output = render_hits_inner(&[hit], "none", HitContext::local(None), true, &[], false);
+        let output =
+            render_hits_inner(&[hit], "none", HitContext::selected(None), true, &[], false);
         let row = output
             .lines()
             .find(|line| line.contains("`symbol`"))
@@ -1000,7 +1004,7 @@ mod tests {
     fn render_empty_results_preserves_the_exact_message() {
         for message in ["no results", "nothing calls `run`", ""] {
             assert_eq!(
-                render_hits_inner(&[], message, HitContext::local(None), true, &[], false,),
+                render_hits_inner(&[], message, HitContext::selected(None), true, &[], false,),
                 message
             );
         }
@@ -1013,7 +1017,14 @@ mod tests {
         hit.domain_id.clear();
         hit.language = None;
         hit.kind.clear();
-        let output = render_hits_inner(&[hit], "none", HitContext::local(None), false, &[], false);
+        let output = render_hits_inner(
+            &[hit],
+            "none",
+            HitContext::selected(None),
+            false,
+            &[],
+            false,
+        );
         assert!(output.contains("`(no location)` — (empty)"));
         assert!(output.contains("Domain: (empty)"));
     }

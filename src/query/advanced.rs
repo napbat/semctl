@@ -8,7 +8,7 @@ use crate::client::{Client, api};
 
 use super::render::{markdown_cell, markdown_code, render_fenced, source_language_hint};
 use super::source::{fetch_source, verified_local_window};
-use super::{FailureKind, ToolError, bound_codebase, local_path, render_hits, urlencode};
+use super::{FailureKind, ToolError, bound_codebase, render_hits, urlencode};
 
 const CODEBASE_PAGE_SIZE: u32 = 500;
 const MAX_CODEBASE_PAGES: u32 = 100;
@@ -216,7 +216,7 @@ pub async fn read_source(
         });
     let mut out = format!(
         "{} · bytes {}-{} of {} · source {}",
-        markdown_code(&local_path(client.local_root(), &content.path)),
+        markdown_code(&content.path),
         content.byte_start,
         content.byte_end,
         content.size,
@@ -241,14 +241,13 @@ pub async fn read_source(
         markdown_code(cb),
     )
     .expect("writing to a String cannot fail");
-    Ok(super::QueryOutput::new(
-        out,
-        if presentation == super::QueryPresentation::Inspector {
-            super::display::source(client, &content, body, language, source)
-        } else {
-            None
-        },
-    ))
+    let display = if presentation == super::QueryPresentation::Inspector {
+        super::display::source(client, &content, body, language, source)
+    } else {
+        None
+    };
+    Ok(super::QueryOutput::new(out, display)
+        .with_follow_up(Some(super::FollowUp::File(content.path.clone()))))
 }
 
 pub struct SymbolSearchOptions<'a> {
@@ -296,10 +295,7 @@ pub async fn search_symbols(
                 writeln!(
                     out,
                     "{}  {}  {}  [{} project={} score={}]",
-                    api::located(
-                        &local_path(client.local_root(), &hit.path),
-                        Some(hit.anchor())
-                    ),
+                    api::located(&hit.path, Some(hit.anchor())),
                     hit.qualified_name,
                     hit.kind,
                     hit.language,
@@ -338,7 +334,7 @@ pub async fn type_hierarchy(
     match client.get::<api::TypeHierarchy>(&url).await {
         Ok(hierarchy) => Ok(super::graph_output(
             client,
-            render_type_hierarchy(client, &hierarchy),
+            render_type_hierarchy(&hierarchy),
             super::display::GraphInput::Types {
                 symbol,
                 hierarchy: &hierarchy,
@@ -370,7 +366,7 @@ pub async fn call_graph(
         )),
         Ok(graph) => {
             let mut out = format!("## Nodes ({})\n\n", graph.nodes.len());
-            out.push_str(&render_hits(&graph.nodes, "", client.local_root(), false));
+            out.push_str(&render_hits(&graph.nodes, "", client.codebase_raw(), false));
             writeln!(out, "## Edges ({})\n", graph.edges.len())
                 .expect("writing to a String cannot fail");
             if !graph.edges.is_empty() {
@@ -437,7 +433,7 @@ pub async fn unused(
                 writeln!(
                     out,
                     "{}\n  reason: {}\n  caveat: {}",
-                    super::hit_location(&item.definition, client.local_root()),
+                    super::hit_location(&item.definition),
                     item.reason,
                     item.completeness_caveat
                 )
@@ -547,7 +543,7 @@ fn enum_label(value: &serde_json::Value, numeric: &[&str]) -> String {
         .unwrap_or_else(|| value.to_string())
 }
 
-fn render_type_hierarchy(client: &Client, hierarchy: &api::TypeHierarchy) -> String {
+fn render_type_hierarchy(hierarchy: &api::TypeHierarchy) -> String {
     let mut out = format!(
         "roots: {}\ncomplete: {}{}\n",
         hierarchy.roots.join(", "),
@@ -561,7 +557,7 @@ fn render_type_hierarchy(client: &Client, hierarchy: &api::TypeHierarchy) -> Str
     for node in &hierarchy.nodes {
         let location = node.path.as_deref().map_or_else(
             || "external".into(),
-            |path| api::located(&local_path(client.local_root(), path), node.anchor()),
+            |path| api::located(path, node.anchor()),
         );
         writeln!(out, "  {}  {}  {}", node.identity, node.kind, location)
             .expect("writing to a String cannot fail");
@@ -616,7 +612,7 @@ async fn graph_clusters(
                     writeln!(
                         out,
                         "  {}  {}",
-                        super::hit_location(hit, client.local_root()),
+                        super::hit_location(hit),
                         hit.qualified_symbol
                             .as_deref()
                             .or(hit.symbol.as_deref())
@@ -769,7 +765,7 @@ mod tests {
                 }]
             }))
             .unwrap();
-            let text = render_outline(&outline, None);
+            let text = render_outline(&outline);
             assert!(text.contains(&format!("\n````{language}\n\r\n    ```\r\n````\n")));
         }
         for invalid in [None, Some(""), Some("rust\n```")] {
