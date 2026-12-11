@@ -1,3 +1,1 @@
-Return grammar-resolved call cycles grouped by strongly connected component.
-Each location carries its stable qualified identity. Dynamic calls outside the
-resolved graph are not inferred.
+Find call cycles. Returns groups of definitions that call each other (strongly connected components), each with its qualified identity. Dynamic calls outside the resolved graph are not included.

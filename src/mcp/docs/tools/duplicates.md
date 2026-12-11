@@ -1,2 +1,1 @@
-Return byte-identical chunks grouped by stable content hash with every source
-location. This is exact duplicate content, not semantic similarity.
+Find byte-identical chunks. Returns groups of locations that share one content hash. This is exact duplicate content, not semantic similarity.

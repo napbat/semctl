@@ -18,6 +18,7 @@ fit current bytes at a known path or a narrow file-scoped check.
 | fuzzy / conceptual — "how does X work" | `search_codebase` — start with snippets; `expand: true` only for the most relevant hits, then reason from those bodies; `prefer: "docs"` or `"code"`; `scope` / `codebase_ids` for a multi-codebase lens |
 | declaration-name discovery | `search_symbols` — exact/prefix/substring/glob/fuzzy qualified-name search with kind/path/project/language filters |
 | where is X defined / where is every resolved use | `find_definition` / `find_references` (exact, case-sensitive names; references include exact occurrences, read/write, namespace, kind, and resolved identity) |
+| before you edit or explain a file or symbol | `file_context` — outline, callers of the top declarations with counts, imports, and imported-by for up to 10 targets in one call; add `external_links` to `include` for cross-codebase links |
 | who calls X / what implements Y | `who_calls` / `implementations_of` |
 | how does A reach B | `call_path`; compact neighbourhood → `trace`; complete bounded caller/callee graph → `call_graph` |
 | super/subtype relations | `type_hierarchy` — declared/structural origin, external targets, bounded direction/depth |
@@ -36,7 +37,14 @@ fit current bytes at a known path or a narrow file-scoped check.
 | perform a symbolic edit | `rename_symbol`, `safe_delete_symbol`, `replace_symbol_body`, `insert_before_symbol`, or `insert_after_symbol` — immediate local actions that internally consume the server's grammar-validated plan and use the normal approval path |
 | reverse a symbolic edit | `undo_edit` — restore hash-guarded private preimages using the returned edit id |
 
-Parameters and details live in each tool's own description — read them, don't guess.
+Each tool description says what the tool returns; the routing above and the
+server instructions say when to use it. Read the parameters in the tool
+schema, don't guess.
+
+The host lists one tool profile: core (search, exact lookup, `file_context`,
+lifecycle, and edits), standard (core plus navigation and structure tools), or
+full. A tool in this table that the host does not list is outside its profile.
+Use a listed tool for the same question; do not call the missing one.
 
 Every codebase-scoped tool accepts an optional codebase selector. Omit it for
 the launch/current repo; pass either an immutable codebase id or an indexed local

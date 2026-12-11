@@ -1,6 +1,1 @@
-Delete one symbol from the bound local checkout only when resolved references,
-callers, type relations, overrides/exports, durable cross-codebase consumers,
-and configured dynamic-use patterns permit it. The server validates an internal
-plan and semctl immediately applies it with lease, generation, path, and hash
-checks. Unsafe or incomplete cases refuse before any write. This mutating tool
-uses the host's normal approval path.
+Delete one symbol from the local checkout only when no resolved reference, caller, type relation, export, known consumer, or configured dynamic-use pattern needs it. An unsafe or incomplete case is refused before any write. Returns the changed files and an `edit_id`. Changes files.

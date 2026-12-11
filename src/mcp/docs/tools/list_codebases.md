@@ -1,4 +1,1 @@
-List every codebase visible in the active tenant, including id, slug, source
-kind, access scope, indexed revision, graph generation/freshness, and local
-checkout binding. Use this to discover a codebase selector; it never widens
-authorization and never exposes credentials.
+List the codebases visible in the active tenant. Returns id, slug, source kind, access scope, indexed revision, graph state, and local checkout binding of each. Use an id as the `codebase` argument of another tool.

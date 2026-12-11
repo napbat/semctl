@@ -1,4 +1,1 @@
-Search grammar-owned declaration names and qualified name paths. Supports
-exact, prefix, substring, glob, and fuzzy modes plus kind/path/project/language
-filters. Use this between exact `find_definition` and conceptual
-`search_codebase`; it does not search source text.
+Find declarations by name or qualified name path. Returns matching declarations with path, line range, kind, project, and language. `mode` is Exact, Prefix, Substring (default), Glob, or Fuzzy. Filter with `kinds`, `path_prefix`, `project`, and `language`. Does not search source text.
