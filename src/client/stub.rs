@@ -55,6 +55,28 @@ impl Reply {
         }
     }
 
+    /// The server's `404` envelope for a resource it does not hold.
+    pub(crate) fn not_found() -> Self {
+        Self::Answer {
+            status: "404 Not Found",
+            headers: Vec::new(),
+            body: r#"{"success":false,"errors":[{"code":"NotFound","message":"not found"}]}"#
+                .to_string(),
+        }
+    }
+
+    /// `200 OK` with a flat page envelope around `rows`, as a paginated graph
+    /// list answers.
+    pub(crate) fn page(rows: &str, total: u32) -> Self {
+        Self::Answer {
+            status: "200 OK",
+            headers: Vec::new(),
+            body: format!(
+                r#"{{"success":true,"data":{rows},"total":{total},"page":0,"pageSize":500}}"#
+            ),
+        }
+    }
+
     /// `200 OK` with `data` and the headers of a partial graph answer.
     pub(crate) fn partial(reason: &'static str, repair: &'static str, data: &str) -> Self {
         Self::Answer {
@@ -91,6 +113,22 @@ impl Stub {
     /// Like [`Self::serve`], on a listener the test already holds.
     pub(crate) fn serve_on(listener: TcpListener, script: Vec<Reply>) -> Self {
         assert!(!script.is_empty(), "a stub needs at least one reply");
+        Self::start(listener, Script::Sequence(script))
+    }
+
+    /// Serve replies chosen by request, for a test whose requests run
+    /// concurrently and so arrive in no fixed order. Each route is a prefix of
+    /// `METHOD /path?query`, such as `GET /v1/codebases/c/graph/outline`. The
+    /// first route that matches answers. A request that no route matches gets
+    /// [`Reply::not_found`].
+    pub(crate) async fn routes(routes: Vec<(&'static str, Reply)>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a loopback port");
+        Self::start(listener, Script::Routes(Arc::new(routes)))
+    }
+
+    fn start(listener: TcpListener, script: Script) -> Self {
         let url = format!("http://{}", listener.local_addr().expect("local address"));
         let requests = Arc::new(AtomicUsize::new(0));
         let heads = Arc::new(Mutex::new(Vec::new()));
@@ -100,8 +138,13 @@ impl Stub {
             async move {
                 while let Ok((stream, _)) = listener.accept().await {
                     let index = requests.fetch_add(1, Ordering::SeqCst);
-                    let reply = script[index.min(script.len() - 1)].clone();
-                    tokio::spawn(answer(stream, reply, Arc::clone(&heads)));
+                    let pick = match &script {
+                        Script::Sequence(replies) => {
+                            Pick::Fixed(replies[index.min(replies.len() - 1)].clone())
+                        }
+                        Script::Routes(routes) => Pick::Route(Arc::clone(routes)),
+                    };
+                    tokio::spawn(answer(stream, pick, Arc::clone(&heads)));
                 }
             }
         });
@@ -124,13 +167,44 @@ impl Stub {
     }
 }
 
-async fn answer(mut stream: TcpStream, reply: Reply, heads: Arc<Mutex<Vec<String>>>) {
+/// How a stub chooses its replies.
+enum Script {
+    /// By arrival order.
+    Sequence(Vec<Reply>),
+    /// By request-line prefix.
+    Routes(Arc<Vec<(&'static str, Reply)>>),
+}
+
+/// The reply of one connection, or the routes that choose it once the
+/// request line is read.
+enum Pick {
+    Fixed(Reply),
+    Route(Arc<Vec<(&'static str, Reply)>>),
+}
+
+impl Pick {
+    fn reply(self, line: &str) -> Reply {
+        match self {
+            Self::Fixed(reply) => reply,
+            Self::Route(routes) => {
+                let target = line.strip_suffix(" HTTP/1.1").unwrap_or(line);
+                routes
+                    .iter()
+                    .find(|(prefix, _)| target.starts_with(prefix))
+                    .map_or_else(Reply::not_found, |(_, reply)| reply.clone())
+            }
+        }
+    }
+}
+
+async fn answer(mut stream: TcpStream, pick: Pick, heads: Arc<Mutex<Vec<String>>>) {
     let mut request = Vec::new();
     let Some(head_end) = read_request(&mut stream, &mut request).await else {
         return;
     };
     let head = String::from_utf8_lossy(&request[..head_end]).into_owned();
     let line = head.lines().next().unwrap_or_default().to_string();
+    let reply = pick.reply(&line);
     heads.lock().expect("the stub log").push(line);
 
     let Reply::Answer {
