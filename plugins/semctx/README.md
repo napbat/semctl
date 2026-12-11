@@ -806,12 +806,32 @@ when startup was missed or a `PostCompact` event could not return context.
 Delivery requires a session id and writable session state. The manual is local
 and does not require a server connection.
 
-The MCP server leaves `ServerInfo.instructions` unset because hosts can prepend
-that field to every tool description. Each tool retains its own documentation,
-schema, and annotations. MCP-only clients do not receive the session manual
-automatically. Keep selection advice and required caveats in each tool's
-documentation so those clients can still use the tools. The retrieval skill
-remains available to hosts that support Agent Skills.
+Most hosts get no `ServerInfo.instructions`, because hosts can prepend that
+field to every tool description. Claude Code shows the field once per session,
+up to 2 KB. When the launch checkout has a known index (a pinned codebase or a
+`semctl index` cache entry), a Claude Code session gets:
+
+- short instructions from `src/mcp/steering.rs`: which tool answers which
+  repository question, and what one call returns;
+- the `anthropic/alwaysLoad` tool metadata on `search_codebase`,
+  `find_definition`, `find_references`, and `who_calls`, so Claude Code sends
+  their schemas with the session instead of behind ToolSearch.
+
+Claude Code defers every other MCP schema behind ToolSearch. A model that sees
+only tool names picks the names that match its own tools (`grep`,
+`read_source`) and does not learn what the graph tools return. A session
+without a known index gets neither, so an unindexed repository costs no schema.
+
+Each tool retains its own documentation, schema, and annotations. Other
+MCP-only clients do not receive the session manual automatically. Keep
+selection advice and required caveats in each tool's documentation so those
+clients can still use the tools. The retrieval skill remains available to hosts
+that support Agent Skills.
+
+Results name files relative to the root of their codebase, never as host paths.
+A search, definition, or source result names the graph tools that answer the
+next question about its subject in a `next:` line, once per session for each
+kind of subject.
 
 The MCP server exposes symbolic edits as immediate, approved checkout actions.
 Each action consumes the server-generated plan internally at semctl's verified

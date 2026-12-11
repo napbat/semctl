@@ -42,6 +42,7 @@ mod pre_initialize;
 pub(crate) mod profile;
 pub(crate) mod readiness;
 pub(crate) mod registry;
+pub(crate) mod steering;
 mod sync_notifications;
 mod tool_types;
 mod tools;
@@ -111,6 +112,13 @@ struct Shared {
     /// The tools of this session, decided once when `initialize` names the
     /// client. See [`profile`].
     selection: OnceLock<ToolSelection>,
+    /// Whether `tools/list` marks the preloaded tools for Claude Code. Set
+    /// once by `initialize`: only for Claude Code, and only when the launch
+    /// checkout has a known index, so an unindexed repository costs the
+    /// session no schema.
+    preload: OnceLock<bool>,
+    /// The follow-up kinds that this session's results have named.
+    follow_ups: steering::FollowUpsNamed,
 }
 
 impl McpServer {
@@ -176,6 +184,8 @@ impl McpServer {
                 freshness: Arc::new(Mutex::new(None)),
                 sync_notifications: Arc::new(SyncNotifications::default()),
                 selection: OnceLock::new(),
+                preload: OnceLock::new(),
+                follow_ups: steering::FollowUpsNamed::default(),
             }),
             tool_router: tools::router(),
         }

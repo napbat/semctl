@@ -290,19 +290,20 @@ async fn search_keeps_old_evidence_visible_when_source_is_pending_despite_curren
         .await;
     assert!(output.status.success(), "{:?}", output.stderr);
     let text = String::from_utf8(output.stdout).unwrap();
-    let local_location = format!("{}:1-1", checkout.root.join("src/lib.rs").display());
-    let local_location = local_location
-        .strip_prefix(r"\\?\")
-        .unwrap_or(&local_location);
+    let root = checkout.root.display().to_string();
+    let root = root.strip_prefix(r"\\?\").unwrap_or(&root);
     assert!(
         text.contains("FileNotIndexed") && text.contains("Pending"),
         "{text}"
     );
     assert!(
-        text.contains(local_location) && text.contains("fn old_name() {}"),
+        text.contains("`src/lib.rs:1-1`") && text.contains("fn old_name() {}"),
         "{text}"
     );
-    assert!(!text.contains(current.trim()), "{text}");
+    assert!(
+        !text.contains(root),
+        "the location is codebase-relative: {text}"
+    );
 }
 
 #[tokio::test]

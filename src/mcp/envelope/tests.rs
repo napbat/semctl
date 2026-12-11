@@ -20,7 +20,29 @@ fn texts(result: &Value) -> Vec<String> {
 
 fn render(record: &CallRecord, freshness: Option<&Freshness>) -> Value {
     let result = CallToolResult::success(vec![Content::text("answer")]);
-    serde_json::to_value(finish(result, record, &[], freshness)).unwrap()
+    serde_json::to_value(finish(result, record, &[], None, freshness)).unwrap()
+}
+
+#[test]
+fn a_follow_up_line_comes_after_the_answer_and_before_the_freshness_footer() {
+    let failed = Freshness {
+        state: IndexState::SyncFailed,
+        indexed_revision: None,
+        graph_fresh: None,
+    };
+    let result = CallToolResult::success(vec![Content::text("answer")]);
+    let next = "next: for symbol `run`, `who_calls` returns its callers, in one call each.";
+    let result = serde_json::to_value(finish(
+        result,
+        &CallRecord::default(),
+        &[],
+        Some(next),
+        Some(&failed),
+    ))
+    .unwrap();
+    let texts = texts(&result);
+    assert_eq!(texts[..2], ["answer", next]);
+    assert!(texts[2].contains("the last sync FAILED"), "{texts:?}");
 }
 
 #[test]
@@ -110,7 +132,7 @@ fn an_error_result_passes_unchanged() {
         }],
         ..CallRecord::default()
     };
-    let result = serde_json::to_value(finish(error, &record, &[], None)).unwrap();
+    let result = serde_json::to_value(finish(error, &record, &[], Some("next: x"), None)).unwrap();
     assert_eq!(texts(&result), ["failed"]);
     assert!(result.get("_meta").is_none());
 }

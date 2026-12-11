@@ -6,7 +6,9 @@
 //! 1. one `note:` line for each partial graph answer;
 //! 2. one `note: ignored_arguments …` line when the call dropped invalid
 //!    enumerated values, naming the valid values;
-//! 3. the freshness footer when the index is not current.
+//! 3. the `next:` line that names the graph tools for the subject of the
+//!    result, when the caller gives one;
+//! 4. the freshness footer when the index is not current.
 //!
 //! It also writes the same facts as structured metadata, so a host can read
 //! them without parsing text:
@@ -35,6 +37,7 @@ pub(super) fn finish(
     mut result: CallToolResult,
     record: &CallRecord,
     partial: &[PartialAnswer],
+    follow_up: Option<&str>,
     freshness: Option<&Freshness>,
 ) -> CallToolResult {
     if result.is_error == Some(true) {
@@ -70,6 +73,10 @@ pub(super) fn finish(
             })
             .collect();
         meta.insert("semctlIgnoredArguments".into(), Value::Array(structured));
+    }
+
+    if let Some(follow_up) = follow_up {
+        result.content.push(Content::text(follow_up));
     }
 
     let state = freshness.map(|freshness| freshness.state);

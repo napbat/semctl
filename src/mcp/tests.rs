@@ -827,7 +827,7 @@ fn skill_covers_every_tool() {
 fn every_tool_has_explicit_safety_annotations() {
     for tool in super::tools::router().list_all() {
         let spec = registry::spec(&tool.name).expect("every routed tool is registered");
-        let tool = spec.describe(tool);
+        let tool = spec.describe(tool, false);
         let annotations = tool
             .annotations
             .unwrap_or_else(|| panic!("{} has no annotations", tool.name));

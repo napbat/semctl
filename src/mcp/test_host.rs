@@ -49,6 +49,8 @@ pub(crate) struct Host {
     write: WriteHalf<DuplexStream>,
     read: Lines<BufReader<ReadHalf<DuplexStream>>>,
     next_id: u64,
+    /// The `initialize` result of the server.
+    pub(crate) info: Value,
 }
 
 impl Host {
@@ -69,6 +71,7 @@ impl Host {
             write,
             read: BufReader::new(read).lines(),
             next_id: 0,
+            info: Value::Null,
         };
         let id = host
             .start(
@@ -80,7 +83,7 @@ impl Host {
                 }),
             )
             .await;
-        host.response(id).await;
+        host.info = host.response(id).await;
         host.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
             .await;
         host

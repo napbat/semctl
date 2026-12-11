@@ -3,15 +3,20 @@
 //! call.
 
 use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::sync::Arc;
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::client::Client;
 use crate::client::stub::{Reply, Stub};
 use crate::config::McpToolConfig;
+use crate::engine::Engine;
+use crate::engine::coordinator::IdleReconciler;
+use crate::mcp::McpServer;
 use crate::mcp::profile::{McpClient, McpToolFlags, ToolSelection};
 use crate::mcp::registry;
-use crate::mcp::test_host::{Host, server_for, text_of};
+use crate::mcp::test_host::{Host, server_for, text_of, texts_of};
 use crate::session::{SessionContext, ToolConfigSource};
 
 /// A session context that has no `[mcp]` table and no flags, so the client
@@ -123,5 +128,101 @@ async fn an_invalid_enumerated_value_is_dropped_and_reported_on_a_real_call() {
             .any(|line| line.starts_with("POST /v1/search")),
         "the call still reaches the server: {:?}",
         stub.request_lines()
+    );
+}
+
+/// The `anthropic/alwaysLoad` value of each listed tool that carries one.
+async fn always_loaded(host: &mut Host) -> BTreeSet<String> {
+    let id = host.start("tools/list", json!({})).await;
+    let listed = host.response(id).await;
+    listed["tools"]
+        .as_array()
+        .expect("tools/list answers a tool array")
+        .iter()
+        .filter(|tool| tool["_meta"][registry::ALWAYS_LOAD] == Value::Bool(true))
+        .map(|tool| tool["name"].as_str().expect("a tool name").to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn an_indexed_claude_code_session_gets_instructions_and_preloaded_lookups() {
+    let server = server_for(client_default_context(), Client::for_test("c", None));
+    let mut host = Host::connect_as(server, "claude-code").await;
+
+    let instructions = host.info["instructions"]
+        .as_str()
+        .expect("an indexed Claude Code session gets instructions");
+    assert!(
+        instructions.contains("relative to the repository root"),
+        "{instructions}"
+    );
+    assert!(
+        instructions.contains("`call_path` returns"),
+        "{instructions}"
+    );
+    let preloaded: BTreeSet<String> = registry::TOOLS
+        .iter()
+        .filter(|spec| spec.preload)
+        .map(|spec| spec.name.to_string())
+        .collect();
+    assert_eq!(always_loaded(&mut host).await, preloaded);
+}
+
+#[tokio::test]
+async fn other_hosts_and_an_unindexed_checkout_keep_every_schema_deferred() {
+    let server = server_for(client_default_context(), Client::for_test("c", None));
+    let mut codex = Host::connect_as(server, "codex-mcp-client").await;
+    assert!(codex.info.get("instructions").is_none(), "{}", codex.info);
+    assert!(always_loaded(&mut codex).await.is_empty());
+
+    // No pinned codebase, and no cache entry for the launch directory.
+    let unindexed = McpServer::with_parts(
+        client_default_context(),
+        Client::for_test_server("http://127.0.0.1:9"),
+        PathBuf::from("semctl-test-unindexed-launch"),
+        false,
+        Engine::for_test(Arc::new(IdleReconciler)),
+    );
+    let mut claude = Host::connect_as(unindexed, "claude-code").await;
+    assert!(claude.info.get("instructions").is_none(), "{}", claude.info);
+    assert!(always_loaded(&mut claude).await.is_empty());
+}
+
+#[tokio::test]
+async fn the_first_definition_result_names_the_graph_tools_for_its_symbol() {
+    let hit = r#"[{"domainId":"code","id":"d","score":0.0,"path":"src/run.rs",
+        "chunk":{"lineStart":3,"lineEnd":9,"byteStart":0,"byteEnd":1},
+        "kind":"function","snippet":"fn run() {}","symbol":"run"}]"#;
+    let stub = Stub::routes(vec![(
+        "GET /v1/codebases/c/graph/definitions",
+        Reply::ok(hit),
+    )])
+    .await;
+    let client = Client::for_test_server(&stub.url).with_codebase("c".into());
+    let server = server_for(client_default_context(), client);
+    let mut host = Host::connect_as(server, "claude-code").await;
+
+    let first = host
+        .call_tool("find_definition", json!({"symbol": "run"}))
+        .await;
+    assert_ne!(first["isError"], true, "{first}");
+    let texts = texts_of(&first);
+    assert!(texts[0].contains("`src/run.rs:3-9`"), "{texts:?}");
+    assert!(
+        texts.contains(
+            &"next: for symbol `run`, `find_references` returns its uses, `who_calls` returns \
+              its callers, and `trace` returns its callers and callees, in one call each."
+        ),
+        "{texts:?}"
+    );
+
+    let second = host
+        .call_tool("find_definition", json!({"symbol": "run"}))
+        .await;
+    assert!(
+        !texts_of(&second)
+            .iter()
+            .any(|text| text.starts_with("next:")),
+        "a session names the follow-up tools once: {second}"
     );
 }

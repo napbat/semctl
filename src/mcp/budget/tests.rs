@@ -418,11 +418,13 @@ async fn a_pending_partial_answer_notes_that_a_later_call_can_return_more() {
         &record,
         &partial,
         None,
+        None,
     );
     let noted = envelope::finish(
         CallToolResult::success(vec![Content::text("refs")]),
         &record,
         &partial,
+        None,
         None,
     );
 

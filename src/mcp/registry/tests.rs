@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use super::{TOOLS, ToolEffect, spec};
+use super::{ALWAYS_LOAD, TOOLS, ToolEffect, spec};
 use crate::mcp::profile::Profile;
 use crate::mcp::tools;
 
@@ -94,4 +94,48 @@ fn only_the_edit_tools_change_files_and_have_no_deadline() {
     }
     assert!(spec("index_codebase").is_some_and(|spec| spec.effect == ToolEffect::Index));
     assert!(spec("no_such_tool").is_none());
+}
+
+/// Claude Code sends a preloaded schema with every model request, so the
+/// preloaded set stays at the tools that answer the most common questions.
+#[test]
+fn the_preloaded_tools_are_the_four_read_only_core_lookups() {
+    let preloaded: Vec<&str> = TOOLS
+        .iter()
+        .filter(|spec| spec.preload)
+        .map(|spec| spec.name)
+        .collect();
+    assert_eq!(
+        preloaded,
+        [
+            "search_codebase",
+            "find_definition",
+            "find_references",
+            "who_calls"
+        ]
+    );
+    for spec in TOOLS.iter().filter(|spec| spec.preload) {
+        assert_eq!(spec.profile, Profile::Core, "{}", spec.name);
+        assert_eq!(spec.effect, ToolEffect::ReadOnly, "{}", spec.name);
+    }
+}
+
+#[test]
+fn only_a_preloaded_tool_of_a_preloading_session_carries_always_load() {
+    let always_load = |name: &str, preload: bool| {
+        let tool = tools::router()
+            .list_all()
+            .into_iter()
+            .find(|tool| tool.name == name)
+            .unwrap();
+        spec(name)
+            .unwrap()
+            .describe(tool, preload)
+            .meta
+            .and_then(|meta| meta.get(ALWAYS_LOAD).cloned())
+    };
+    assert_eq!(always_load("find_definition", true), Some(true.into()));
+    assert_eq!(always_load("find_definition", false), None);
+    assert_eq!(always_load("call_path", true), None);
+    assert_eq!(always_load("grep", true), None);
 }

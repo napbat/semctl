@@ -19,7 +19,7 @@ use tracing::{info, warn};
 
 use super::budget::{call_budget, deadline_result};
 use super::profile::{McpClient, ToolSelection};
-use super::{McpServer, envelope, registry};
+use super::{McpServer, envelope, registry, steering};
 use crate::query::{FailureKind, ToolError};
 
 impl McpServer {
@@ -62,14 +62,39 @@ impl McpServer {
         let _ = self.shared.selection.set(selection);
     }
 
+    /// Whether `tools/list` marks the preloaded tools. See `Shared::preload`.
+    fn preload(&self) -> bool {
+        self.shared.preload.get().copied().unwrap_or(false)
+    }
+
+    /// Whether the launch checkout has a known index: a pinned codebase, or
+    /// the codebase cache entry that `semctl index` recorded. It reads local
+    /// state only, so `initialize` never waits on the server.
+    async fn index_known(&self) -> bool {
+        if self.shared.pinned {
+            return true;
+        }
+        let dir = self.dir().await.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::config::load().is_ok_and(|config| config.cached_codebase_for(&dir).is_some())
+        })
+        .await
+        // An unknown index state keeps every schema deferred, which is the
+        // behavior of a session without an index.
+        .unwrap_or(false)
+    }
+
     fn listed(&self) -> impl Iterator<Item = Tool> + '_ {
         let selection = self.selection();
+        let preload = self.preload();
         self.tool_router
             .list_all()
             .into_iter()
             .filter_map(move |tool| {
                 let spec = registry::spec(&tool.name)?;
-                selection.enables(spec.name).then(|| spec.describe(tool))
+                selection
+                    .enables(spec.name)
+                    .then(|| spec.describe(tool, preload))
             })
     }
 }
@@ -80,9 +105,21 @@ impl ServerHandler for McpServer {
         request: InitializeRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<InitializeResult, ErrorData> {
+        let client = McpClient::from_client_name(&request.client_info.name);
         self.select_tools(&request.client_info.name).await;
+        let preload = client == McpClient::ClaudeCode && self.index_known().await;
+        // A second `initialize` on one session is a host error; the first
+        // decision stays, as for the selection.
+        let _ = self.shared.preload.set(preload);
         context.peer.set_peer_info(request);
-        Ok(self.get_info())
+        let mut info = self.get_info();
+        // Claude Code shows server instructions once per session. Other hosts
+        // can prepend them to every tool description, so they get none, and
+        // the session hook delivers the manual instead.
+        if preload {
+            info.instructions = steering::instructions(self.selection());
+        }
+        Ok(info)
     }
 
     async fn on_initialized(&self, context: NotificationContext<RoleServer>) {
@@ -142,10 +179,20 @@ impl ServerHandler for McpServer {
             }
             _ => None,
         };
+        // A result names the graph tools for its subject once per session.
+        let follow_up = record
+            .follow_up
+            .as_ref()
+            .filter(|_| result.is_error != Some(true))
+            .and_then(|follow_up| {
+                let line = steering::follow_up_line(follow_up, self.selection())?;
+                self.shared.follow_ups.claim(follow_up).then_some(line)
+            });
         Ok(envelope::finish(
             result,
             &record,
             &partial,
+            follow_up.as_deref(),
             freshness.as_ref(),
         ))
     }
@@ -170,7 +217,7 @@ impl ServerHandler for McpServer {
         self.tool_router
             .get(name)
             .cloned()
-            .map(|tool| spec.describe(tool))
+            .map(|tool| spec.describe(tool, self.preload()))
     }
 
     fn get_info(&self) -> ServerInfo {
