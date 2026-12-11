@@ -141,16 +141,16 @@ impl ServerHandler for McpServer {
         ))
     }
 
-    async fn list_tools(
+    fn list_tools(
         &self,
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
-    ) -> Result<ListToolsResult, ErrorData> {
-        Ok(ListToolsResult {
+    ) -> impl Future<Output = Result<ListToolsResult, ErrorData>> + Send + '_ {
+        std::future::ready(Ok(ListToolsResult {
             tools: self.listed().collect(),
             meta: None,
             next_cursor: None,
-        })
+        }))
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
@@ -178,3 +178,6 @@ impl ServerHandler for McpServer {
         info
     }
 }
+
+#[cfg(test)]
+mod tests;

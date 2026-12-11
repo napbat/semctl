@@ -55,6 +55,8 @@ use readiness::{
 use sync_notifications::{SyncNotifications, SyncStatusSession};
 
 #[cfg(test)]
+mod test_host;
+#[cfg(test)]
 mod tests;
 
 #[derive(Clone)]
