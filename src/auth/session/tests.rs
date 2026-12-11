@@ -182,10 +182,13 @@ fn delayed_tenant_selection_and_clear_cannot_change_a_newer_login() {
     );
 }
 
+/// Identity spends the old refresh token when it answers. A caller that stops
+/// waiting must not lose the rotated token: its next use of the old one would
+/// revoke the login as a replay.
 #[tokio::test]
-async fn canceled_refresh_releases_the_state_lock() {
+async fn a_canceled_caller_still_saves_the_rotated_refresh_token() {
     let (_directory, store) = store();
-    let (url, received, _release, server) = refresh_server().await;
+    let (url, received, release, server) = refresh_server().await;
     login(&store, &url, true);
     let store = Arc::new(store);
     let reader = store.clone();
@@ -194,21 +197,16 @@ async fn canceled_refresh_releases_the_state_lock() {
     received.await.unwrap();
     refreshing.abort();
     assert!(refreshing.await.err().unwrap().is_cancelled());
-    let _lock = tokio::time::timeout(Duration::from_secs(1), store.state.lock())
+    release.send(()).unwrap();
+
+    let _lock = tokio::time::timeout(Duration::from_secs(3), store.state.lock())
         .await
-        .unwrap()
+        .expect("the detached refresh must release the state lock")
         .unwrap();
-    assert_eq!(
-        store
-            .load()
-            .unwrap()
-            .unwrap()
-            .tokens
-            .refresh_token
-            .as_deref(),
-        Some("fake-refresh")
-    );
-    server.abort();
+    let saved = store.load().unwrap().unwrap().tokens;
+    assert_eq!(saved.refresh_token.as_deref(), Some("new-refresh"));
+    assert_eq!(saved.access_token, "new-access");
+    server.await.unwrap();
 }
 
 #[tokio::test]

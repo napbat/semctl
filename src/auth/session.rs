@@ -197,20 +197,31 @@ pub(super) async fn valid_stored_session(
         binding
     };
     if credentials.tokens.is_expired() {
-        let refresh_token = credentials.tokens.refresh_token.as_deref().ok_or_else(|| {
+        let refresh_token = credentials.tokens.refresh_token.clone().ok_or_else(|| {
             anyhow!("access token expired and no refresh token — run `semctl auth login`")
         })?;
+        // Identity rotates the refresh token when it answers. If the caller
+        // stops waiting (a tool deadline, a dropped request) after identity
+        // answered, the new token is lost and the old one is spent: its next
+        // use looks like a replay, and identity revokes the whole login. A
+        // detached task finishes the refresh and the save without the caller.
+        // It keeps the state lock, so no other process refreshes meanwhile.
+        let http = http.clone();
         // Refresh only at the authority recorded by login. Resource metadata
         // cannot redirect an existing refresh token to a different authority.
-        credentials.tokens = refresh(http, &binding.authority_url, refresh_token).await?;
+        let authority_url = binding.authority_url.clone();
         let store = store.clone();
-        let refreshed = credentials.clone();
-        tokio::task::spawn_blocking(move || {
-            let _lock = lock;
-            store.save(&refreshed)
+        credentials = tokio::spawn(async move {
+            credentials.tokens = refresh(&http, &authority_url, &refresh_token).await?;
+            tokio::task::spawn_blocking(move || {
+                let _lock = lock;
+                store.save(&credentials).map(|()| credentials)
+            })
+            .await
+            .context("wait for refreshed credentials")?
         })
         .await
-        .context("wait for refreshed credentials")??;
+        .context("wait for the token refresh")??;
     }
     Ok(snapshot(credentials.tokens, binding, cfg.active_tenant))
 }
