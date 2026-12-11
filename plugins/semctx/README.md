@@ -12,8 +12,9 @@ at their conventional root locations:
   context, `PreToolUse` routes broad searches, `PostToolUse` names the callers
   of edited declarations, `PostToolUseFailure` names the indexed file for a
   missing path, and `SubagentStart` steers a new subagent. The OMP adapter
-  maps the OMP events that have a counterpart: session start, prompt, and tool
-  call.
+  maps the OMP events that have a counterpart: session start, prompt, tool
+  call, and tool result. A task subagent session of OMP gets the
+  `SubagentStart` steer, not the server manual.
 
 Each coding agent keeps only the adapter material that cannot be shared:
 
@@ -28,7 +29,11 @@ adapter at `skills/` and the shared hooks wherever its plugin format allows. OMP
 instead loads `adapters/omp/index.ts`: its native events invoke `semctl hook` and
 inject the returned context without duplicating retrieval policy in TypeScript.
 The OMP `tool_call` event returns `PreToolUse` guidance as passive
-`additionalContext` for that tool call. The adapter maps OMP tool inputs to the
+`additionalContext` for that tool call. The OMP `tool_result` event of a
+successful `edit`, `write`, or `apply_patch` returns the `PostToolUse` caller
+note, and the event of a failed `read` returns the `PostToolUseFailure` path
+rescue. Every OMP edit form (hashline, `replace`, `patch`, and `apply_patch`)
+reaches `semctl hook` as one edit call. The adapter maps OMP tool inputs to the
 Claude-shaped wire contract: the `glob` pattern moves from `path` to `pattern`,
 a single-file `grep` line selector (`src/lib.rs:10-20`) is removed, and a `bash`
 `cwd` becomes the hook `cwd`. `ast_grep` (`pat`) and `find` (`query`) are
@@ -704,7 +709,8 @@ start with the Small popup. Loading an old file does not rewrite it.
 ### OMP layout sync indicator
 
 A persistent composer widget reports producer-backed coordinator snapshots
-from `notifications/semctl/sync_status`. The version-1 notification carries the
+from `notifications/semctl/sync_status`. `semctl mcp` sends this notification
+only to an OMP client. The version-1 notification carries the
 existing coordinator status, an initial reset, or a detached-root reset. It does
 not introduce another indexing state machine, polling timer, or progress owner.
 The deepest observed checkout containing the session directory supplies the

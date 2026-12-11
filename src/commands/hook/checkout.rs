@@ -5,7 +5,8 @@
 //! fits the tight budget of a tool event. `SessionStart` resolves through the
 //! server and fills the cache, so later events in the session find it.
 
-use std::path::{Component, Path, PathBuf};
+use std::ffi::OsString;
+use std::path::{Component, Path, PathBuf, Prefix, PrefixComponent};
 
 /// A checkout that semctl has indexed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,10 +52,16 @@ pub(super) fn local_checkout(cwd: &str) -> Option<LocalCheckout> {
 
 /// Resolve `.` and `..` without touching the filesystem: the file a failed
 /// tool call names may not exist, so `canonicalize` cannot be used.
+///
+/// The codebase cache records canonical roots, which on Windows carry the
+/// verbatim prefix (`\\?\C:\repo`), while a host names files in the plain
+/// form (`C:\repo\src\lib.rs`). Both forms of one prefix normalize to the
+/// plain form, so a file in the checkout matches its root.
 fn normalize(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
         match component {
+            Component::Prefix(prefix) => out.push(plain_prefix(prefix)),
             Component::CurDir => {}
             Component::ParentDir => {
                 out.pop();
@@ -63,6 +70,22 @@ fn normalize(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+/// The plain form of a Windows path prefix: `C:` for `\\?\C:`, and
+/// `\\server\share` for `\\?\UNC\server\share`. Other prefixes keep their form.
+fn plain_prefix(prefix: PrefixComponent<'_>) -> OsString {
+    match prefix.kind() {
+        Prefix::VerbatimDisk(drive) => OsString::from(format!("{}:", char::from(drive))),
+        Prefix::VerbatimUNC(server, share) => {
+            let mut plain = OsString::from(r"\\");
+            plain.push(server);
+            plain.push(r"\");
+            plain.push(share);
+            plain
+        }
+        _ => prefix.as_os_str().to_owned(),
+    }
 }
 
 #[cfg(test)]
@@ -107,5 +130,32 @@ mod tests {
 
         assert_eq!(checkout.relative(&root, Path::new("../other/x.rs")), None);
         assert_eq!(checkout.relative(&root, Path::new(".")), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_plain_path_matches_a_verbatim_root() {
+        let disk = checkout(r"\\?\C:\Users\dev\repo");
+        let cwd = Path::new(r"C:\Users\dev\repo");
+
+        assert_eq!(
+            disk.relative(cwd, Path::new(r"C:\Users\dev\repo\src\lib.rs"))
+                .as_deref(),
+            Some("src/lib.rs")
+        );
+        assert_eq!(
+            disk.relative(cwd, Path::new(r"src\ledgr.rs")).as_deref(),
+            Some("src/ledgr.rs")
+        );
+
+        let unc = checkout(r"\\?\UNC\server\share\repo");
+        assert_eq!(
+            unc.relative(
+                Path::new(r"\\server\share\repo"),
+                Path::new(r"\\server\share\repo\a.rs")
+            )
+            .as_deref(),
+            Some("a.rs")
+        );
     }
 }

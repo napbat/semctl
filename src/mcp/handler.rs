@@ -86,7 +86,16 @@ impl ServerHandler for McpServer {
     }
 
     async fn on_initialized(&self, context: NotificationContext<RoleServer>) {
-        self.shared.sync_notifications.start(context.peer).await;
+        // Only the OMP adapter reads `notifications/semctl/sync_status`. Another
+        // client gets no stream of custom notifications that it cannot use.
+        let omp = context.peer.peer_info().is_some_and(|info| {
+            McpClient::from_client_name(&info.client_info.name) == McpClient::Omp
+        });
+        if omp {
+            self.shared.sync_notifications.start(context.peer).await;
+        } else {
+            self.shared.sync_notifications.stop();
+        }
     }
 
     // `call_tool` gives every call its time budget and its record, refuses a

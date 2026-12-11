@@ -20,7 +20,7 @@ all = { level = "warn", priority = -1 }
 
 [package]
 name = "semctl"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 publish = false
 description = "semctl — command-line client for the semctx code-intelligence server. Speaks HTTP+JSON; authenticates to identity via OIDC device-code."
@@ -39,9 +39,12 @@ hook-debug = []
 anyhow = "1"
 base64 = "0.22"
 clap = { version = "4", features = ["derive", "env"] }
+# The platform trust store (with `SSL_CERT_FILE` and `SSL_CERT_DIR`) adds the
+# CA of a self-hosted semctx server to the public web PKI roots.
 reqwest = { version = "0.12", default-features = false, features = [
     "json",
     "rustls-tls",
+    "rustls-tls-native-roots",
 ] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

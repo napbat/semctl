@@ -558,11 +558,18 @@ fn fence_language(language: Option<&str>) -> Cow<'_, str> {
 /// contains it when the server reports one (`dispatch in run_until`). Without
 /// the qualifier a references list reads as the same symbol repeated at
 /// unrelated lines — indistinguishable from a stale index.
+///
+/// A declaration hit (a definition or a caller) names itself as its own
+/// enclosing declaration, so `charge in charge` adds nothing and reads like a
+/// call site. Only a reference carries a read or write mark, so a recursive
+/// reference keeps its qualifier.
 fn hit_symbol(h: &api::SearchHit) -> String {
     let sym = h.symbol.as_deref().unwrap_or("-");
     match h.enclosing_symbol.as_deref() {
-        Some(enclosing) => format!("{sym} in {enclosing}"),
-        None => sym.to_string(),
+        Some(enclosing) if enclosing != sym || h.is_write.is_some() => {
+            format!("{sym} in {enclosing}")
+        }
+        _ => sym.to_string(),
     }
 }
 
@@ -873,6 +880,28 @@ mod tests {
             !out.contains("hybrid score"),
             "graph hits have no relevance score: {out}"
         );
+    }
+
+    #[test]
+    fn render_names_a_declaration_once_and_keeps_a_recursive_reference_qualified() {
+        let mut caller = node("charge", "billing.rs");
+        caller.enclosing_symbol = Some("charge".into());
+        let mut recursive = node("walk", "tree.rs");
+        recursive.enclosing_symbol = Some("walk".into());
+        recursive.is_write = Some(false);
+
+        let out = render_hits_inner(
+            &[caller, recursive],
+            "none",
+            HitContext::local(None),
+            false,
+            &[],
+            false,
+        );
+
+        assert!(out.contains("`charge`"), "{out}");
+        assert!(!out.contains("charge in charge"), "{out}");
+        assert!(out.contains("walk in walk"), "{out}");
     }
 
     /// `fn 😀é() { é😀(); }` on line 3 after `// ü\n// 日本\n`: the emoji is one

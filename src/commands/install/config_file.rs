@@ -51,10 +51,13 @@ impl ConfigFileHost {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Map::new()),
             Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
         };
+        // Windows editors and PowerShell can write a UTF-8 byte order mark.
+        // JSON parsers reject it, and the host reads the file with it.
+        let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
         if text.trim().is_empty() {
             return Ok(Map::new());
         }
-        match serde_json::from_str::<Value>(&text) {
+        match serde_json::from_str::<Value>(text) {
             Ok(Value::Object(root)) => Ok(root),
             Ok(_) => bail!("{} is not a JSON object", path.display()),
             Err(error) => bail!(
@@ -216,6 +219,24 @@ mod tests {
         assert_eq!(file["theme"], "dark");
         assert_eq!(file["servers"]["other"]["command"], "other");
         assert_eq!(file["servers"]["semctx"], ConfigShape::VsCode.entry());
+        assert!(matches!(host.status().unwrap(), HostStatus::Installed));
+    }
+
+    #[test]
+    fn install_reads_a_file_that_starts_with_a_byte_order_mark() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("mcp.json"),
+            "\u{feff}{\"servers\":{\"other\":{\"command\":\"other\"}}}",
+        )
+        .unwrap();
+        let host = host(dir.path(), ConfigShape::VsCode);
+        assert!(matches!(host.status().unwrap(), HostStatus::NotInstalled));
+
+        host.install().unwrap();
+
+        let file = read(dir.path());
+        assert_eq!(file["servers"]["other"]["command"], "other");
         assert!(matches!(host.status().unwrap(), HostStatus::Installed));
     }
 

@@ -60,7 +60,12 @@ pub async fn run(args: LoginArgs, cli: &Cli) -> Result<()> {
     let session = auth::finish_login(attempt, &identity_url, tokens).await?;
 
     println!();
-    println!("Logged in to {server_url}. Tokens stored in ~/.config/semctl/credentials.json.");
+    println!(
+        "Logged in to {server_url}. Tokens stored in {}.",
+        crate::config::config_dir()?
+            .join("credentials.json")
+            .display()
+    );
 
     // Resolve an active tenant so the user is ready to `index` / `search`
     // without a separate `semctl auth tenants --switch`. Best-effort — never fail
