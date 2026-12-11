@@ -20,7 +20,10 @@ fn delivery_action(input: &HookInput) -> Option<Action> {
         "SessionStart" | "UserPromptSubmit" => Action::Ensure,
         _ => return None,
     };
-    match (action, input.has_semctx_tools()) {
+    // A subagent gets the steer of `SubagentStart`; its prompt and a reset of
+    // its context do not bring the manual into it.
+    let ensures = input.has_semctx_tools() && !input.is_subagent();
+    match (action, ensures) {
         (Action::Ensure, false) => None,
         (Action::ResetAndEnsure, false) => Some(Action::Reset),
         _ => Some(action),
@@ -122,6 +125,27 @@ mod tests {
             );
             assert!(take(&store, &input.session_id, delivery_action(&input).unwrap()).is_none());
         }
+    }
+
+    #[test]
+    fn a_subagent_gets_no_manual_but_keeps_its_resets() {
+        let input = |event: &str, source: &str, kind: &str| -> HookInput {
+            serde_json::from_value(serde_json::json!({
+                "host": "omp",
+                "omp_mcp_tools": "marketplace",
+                "agent_kind": kind,
+                "hook_event_name": event,
+                "source": source,
+                "session_id": "session",
+            }))
+            .unwrap()
+        };
+
+        assert!(delivery_action(&input("UserPromptSubmit", "", "sub")).is_none());
+        assert!(delivery_action(&input("SessionStart", "startup", "sub")).is_none());
+        assert!(delivery_action(&input("SessionStart", "compact", "sub")) == Some(Action::Reset));
+        assert!(delivery_action(&input("UserPromptSubmit", "", "main")) == Some(Action::Ensure));
+        assert!(delivery_action(&input("UserPromptSubmit", "", "advisor")) == Some(Action::Ensure));
     }
 
     #[test]

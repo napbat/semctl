@@ -102,6 +102,17 @@ enum OmpMcpTools {
     Unavailable,
 }
 
+/// The agent that a hook event comes from. OMP reports it for each event.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum AgentKind {
+    Main,
+    Sub,
+    /// A kind that a later OMP adds. It must not fail the parse of the event.
+    #[serde(other)]
+    Other,
+}
+
 /// The subset of the hook stdin payload we use. Every field defaults, so the
 /// varying event shapes never fail the parse.
 ///
@@ -123,6 +134,10 @@ pub(super) struct HookInput {
     host: String,
     #[serde(default)]
     omp_mcp_tools: Option<OmpMcpTools>,
+    // OMP: `sub` in a task subagent session. Claude Code and Codex report a
+    // subagent through `SubagentStart` only.
+    #[serde(default)]
+    agent_kind: Option<AgentKind>,
     // PreToolUse: the tool being called and its arguments.
     #[serde(default, alias = "toolName")]
     tool_name: String,
@@ -168,6 +183,12 @@ impl HookInput {
     fn has_semctx_tools(&self) -> bool {
         !self.host.eq_ignore_ascii_case("omp")
             || self.omp_mcp_tools != Some(OmpMcpTools::Unavailable)
+    }
+
+    /// Whether the event comes from a subagent session. A subagent gets the
+    /// short steer of `SubagentStart`, not the server manual.
+    fn is_subagent(&self) -> bool {
+        self.agent_kind == Some(AgentKind::Sub)
     }
 
     /// The tools of this host's semctx MCP session. The packaged MCP config

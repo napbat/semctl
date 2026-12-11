@@ -23,7 +23,8 @@ struct Connection {
 }
 
 impl Connection {
-    async fn connect(server: McpServer) -> Self {
+    /// Start a session and finish `initialize` for the client `name`.
+    async fn initialize(server: McpServer, name: &str) -> Self {
         let (client, transport) = tokio::io::duplex(64 * 1024);
         let serving = tokio::spawn(async move {
             let _status = server.sync_status_session();
@@ -38,38 +39,46 @@ impl Connection {
         });
         let (reader, mut writer) = tokio::io::split(client);
         let mut lines = BufReader::new(reader).lines();
-        writer.write_all(concat!(
-            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"status-test","version":"0"}}}"#,
-            "\n",
-        ).as_bytes()).await.expect("send initialize");
-        let response = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+        let initialize = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {"name": name, "version": "0"},
+            },
+        });
+        writer
+            .write_all(format!("{initialize}\n").as_bytes())
             .await
-            .expect("initialize must finish")
-            .expect("read initialize")
-            .expect("initialize response");
-        let response: Value = serde_json::from_str(&response).expect("JSON initialize response");
+            .expect("send initialize");
+        let response: Value =
+            serde_json::from_str(&next_line(&mut lines).await).expect("JSON initialize response");
         assert_eq!(response["id"], 1);
         assert!(response.get("result").is_some(), "{response}");
         writer
             .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
             .await
             .expect("send initialized");
-        let reset = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
-            .await
-            .expect("initialized must reset the session status")
-            .expect("read reset")
-            .expect("reset notification");
-        let reset: Value = serde_json::from_str(&reset).expect("JSON reset notification");
-        assert_eq!(reset["method"], METHOD);
-        assert_eq!(
-            reset["params"],
-            serde_json::json!({"version": 1, "status": null})
-        );
         Self {
             lines,
             writer,
             serving,
         }
+    }
+
+    /// An OMP session, which receives the status notifications.
+    async fn connect(server: McpServer) -> Self {
+        let mut connection = Self::initialize(server, "omp").await;
+        let reset: Value = serde_json::from_str(&next_line(&mut connection.lines).await)
+            .expect("JSON reset notification");
+        assert_eq!(reset["method"], METHOD);
+        assert_eq!(
+            reset["params"],
+            serde_json::json!({"version": 1, "status": null})
+        );
+        connection
     }
 
     async fn status(&mut self, root: &std::path::Path, phase: Value) -> Value {
@@ -112,6 +121,14 @@ impl Connection {
             .expect("disconnect must end the service")
             .expect("service task");
     }
+}
+
+async fn next_line(lines: &mut Lines<BufReader<ReadHalf<DuplexStream>>>) -> String {
+    tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+        .await
+        .expect("the server must answer")
+        .expect("read a line")
+        .expect("an open stream")
 }
 
 fn session(engine: &Arc<Engine>, root: &str, codebase: &str) -> (McpServer, Client, PathBuf) {
@@ -235,5 +252,44 @@ async fn late_leases_emit_initial_status_and_gate_transitions_without_polling() 
         .await;
     gate.finish(Ok(())).await;
     connection.status(&root, Value::from("ready")).await;
+    connection.close().await;
+}
+
+#[tokio::test]
+async fn a_client_other_than_omp_gets_no_status_notifications() {
+    async fn ping(connection: &mut Connection, id: u32) {
+        let request = serde_json::json!({"jsonrpc": "2.0", "id": id, "method": "ping"});
+        connection
+            .writer
+            .write_all(format!("{request}\n").as_bytes())
+            .await
+            .expect("send ping");
+        let answer: Value = serde_json::from_str(&next_line(&mut connection.lines).await)
+            .expect("JSON ping answer");
+        assert_eq!(
+            answer["id"], id,
+            "the next message must answer the ping: {answer}"
+        );
+    }
+
+    let engine = Engine::for_test(Arc::new(IdleReconciler));
+    let (server, client, root) = session(&engine, "/status-claude-checkout", "claude");
+    let mut connection = Connection::initialize(server.clone(), "claude-code").await;
+    // The answer comes after the server has seen `initialized`.
+    ping(&mut connection, 2).await;
+    let gate = first_index(&server, client, &root).await;
+    gate.register_codebase("claude".into()).await;
+    assert!(
+        server
+            .shared
+            .sync_notifications
+            .state
+            .lock()
+            .unwrap()
+            .checkouts
+            .is_empty(),
+        "a stopped session must not observe a checkout"
+    );
+    ping(&mut connection, 3).await;
     connection.close().await;
 }

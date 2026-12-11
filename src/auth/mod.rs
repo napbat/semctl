@@ -207,19 +207,48 @@ pub async fn poll_for_token(
         }
 
         // Not yet ready — RFC 8628 says inspect the error field.
-        let err: TokenErrorResponse = resp.json().await.context("parse token error")?;
-        match err.error.as_str() {
-            "authorization_pending" => {
-                // Keep polling at the current interval.
-            }
-            "slow_down" => {
-                // Bump interval by 5s (spec recommendation).
-                interval += Duration::from_secs(5);
-            }
-            "access_denied" => bail!("user denied the request at identity"),
-            "expired_token" => bail!("device code expired — re-run `semctl auth login`"),
-            other => bail!("device flow error: {other}"),
+        let status = resp.status();
+        let body = resp
+            .text()
+            .await
+            .with_context(|| format!("read the answer of POST {url}"))?;
+        match poll_failure(status, &body)? {
+            PollWait::Pending => {}
+            // RFC 8628 §3.5: add 5 seconds to the interval.
+            PollWait::SlowDown => interval += Duration::from_secs(5),
         }
+    }
+}
+
+/// How the device flow waits after a token poll that returned no token.
+#[derive(Debug, PartialEq, Eq)]
+enum PollWait {
+    /// Poll again at the current interval.
+    Pending,
+    /// Poll again at a longer interval.
+    SlowDown,
+}
+
+/// Decide what a failed token poll means (RFC 8628 §3.5). A gateway or server
+/// failure without an OAuth error body, such as a proxy page while identity
+/// restarts, is transient: the flow polls again more slowly until the code
+/// expires. Any other failure ends the flow with a message for the user.
+fn poll_failure(status: reqwest::StatusCode, body: &str) -> Result<PollWait> {
+    let Ok(error) = serde_json::from_str::<TokenErrorResponse>(body) else {
+        if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return Ok(PollWait::SlowDown);
+        }
+        bail!("identity answered the device-code poll with HTTP {status} and no OAuth error");
+    };
+    match error.error.as_str() {
+        "authorization_pending" => Ok(PollWait::Pending),
+        "slow_down" => Ok(PollWait::SlowDown),
+        "access_denied" => bail!("user denied the request at identity"),
+        // OpenIddict answers `invalid_grant` for a code that expired and was removed.
+        "expired_token" | "invalid_grant" => {
+            bail!("device code expired or is no longer valid — re-run `semctl auth login`")
+        }
+        other => bail!("device flow error: {other}"),
     }
 }
 

@@ -4,7 +4,7 @@ use std::fmt::Write;
 
 use super::render::{
     hit_location, local_path, markdown_cell, markdown_code, render_fenced, render_files,
-    render_projects, render_tree, truncation_note,
+    render_projects, render_tree, strip_verbatim_prefix, truncation_note,
 };
 use super::{Client, ToolError, api, bound_codebase, urlencode};
 use crate::engine::CoordinatorStatus;
@@ -272,7 +272,7 @@ pub async fn sync_status(
         writeln!(
             out,
             "Local root: {}  ",
-            markdown_code(&root.display().to_string())
+            markdown_code(&strip_verbatim_prefix(root.display().to_string()))
         )
         .expect("writing to a String cannot fail");
     }
@@ -543,7 +543,7 @@ fn render_job_counts(out: &mut String, job: &api::JobStatus) {
         write!(out, "; stage {}", markdown_code(stage)).expect("writing to a String cannot fail");
     }
     if let Some(rate) = job.operations_per_second {
-        write!(out, "; {rate} files/s").expect("writing to a String cannot fail");
+        write!(out, "; {rate:.2} files/s").expect("writing to a String cannot fail");
     }
 }
 

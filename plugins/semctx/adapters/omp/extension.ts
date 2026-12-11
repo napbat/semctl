@@ -1,6 +1,8 @@
 import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import { createSemctlHookInvoker } from "./hook-process";
+import { type OmpToolResult, type PostToolEventName, postToolCall } from "./post-tool";
+import { type HookToolCall, isObject, LINE_SELECTOR, URL_PATH } from "./tool-input";
 import { readDisplay, SemctlInspector } from "./inspector";
 import { createGraphOverview } from "./overview";
 import { installSyncStatus, readStatusUpdate } from "./status";
@@ -16,30 +18,28 @@ const OMP_MARKETPLACE_TOOL_PREFIX = "mcp__semctx_semctx_";
 const SESSION_TIMEOUT_MS = 8_000;
 const PROMPT_TIMEOUT_MS = 12_000;
 const TOOL_TIMEOUT_MS = 6_000;
+const SUBAGENT_TIMEOUT_MS = 2_000;
 
 const ORIENTATION_MESSAGE = "ca.napbat.semctx.orientation";
 const PROMPT_CONTEXT_MESSAGE = "ca.napbat.semctx.prompt-context";
 
-// OMP internal URLs (`omp://`, `local://`, `skill://`, `artifact://`, ...) and
-// web URLs name harness or remote resources, not repository files. OMP also
-// accepts the single-slash alias (`omp:/tools`). The scheme has two or more
-// characters, so a Windows drive path (`C:/repo`) never matches.
-const URL_PATH = /^[a-z][a-z0-9+.-]+:\//i;
-// OMP accepts a trailing line selector on one file (`src/lib.rs:10-20`).
-const LINE_SELECTOR = /:(?=[^:]*\d)[\d,+-]+$/;
 // OMP `glob` treats a slash-only path as the session cwd.
 const ROOT_ALIAS = /^[\\/]+$/;
 
 type SessionSource = "startup" | "resume" | "clear" | "compact";
-type HookEventName = "SessionStart" | "UserPromptSubmit" | "PreToolUse";
+type HookEventName = "SessionStart" | "UserPromptSubmit" | "PreToolUse" | "SubagentStart" | PostToolEventName;
+type AgentKind = "main" | "sub";
 type HookContext = Pick<ExtensionContext, "cwd"> & {
 	sessionManager: Pick<ExtensionContext["sessionManager"], "getSessionId">;
+	agent?: { kind: AgentKind };
 };
 type OmpMcpTools = "native" | "marketplace" | "unavailable";
 
 export interface SemctlHookInput {
 	host: typeof HOST;
 	omp_mcp_tools?: OmpMcpTools;
+	/** `sub` in a task subagent session. Rust then gives a steer, not the manual. */
+	agent_kind?: AgentKind;
 	hook_event_name: HookEventName;
 	cwd: string;
 	session_id: string;
@@ -48,6 +48,7 @@ export interface SemctlHookInput {
 	source?: SessionSource;
 	tool_name?: string;
 	tool_input?: Record<string, unknown>;
+	error?: string;
 }
 
 export interface HookInvoker {
@@ -62,13 +63,6 @@ function hiddenMessage(customType: string, content: string) {
 		display: false,
 		attribution: "agent" as const,
 	};
-}
-
-/** A `PreToolUse` call in the Claude-shaped wire contract that `semctl hook` reads. */
-interface HookToolCall {
-	tool_name: string;
-	tool_input: Record<string, unknown>;
-	cwd: string;
 }
 
 /** The non-empty entries of an OMP semicolon-delimited `path` list. */
@@ -91,9 +85,6 @@ const CONTENT_SEARCH_PATTERN: Record<string, string> = {
 	ast_grep: "pat",
 	find: "query",
 };
-
-const isObject = (input: unknown): input is Record<string, unknown> =>
-	input !== null && typeof input === "object" && !Array.isArray(input);
 
 /**
  * Map an OMP tool call onto the wire contract. OMP input shapes differ from
@@ -170,7 +161,11 @@ export function createSemctxExtension(host: NativeHost, invoker: HookInvoker = c
 		};
 		const safeInvoke = async (input: SemctlHookInput, ctx: HookContext, timeoutMs: number) => {
 			try {
-				return await invoker.invoke({ ...input, omp_mcp_tools: ompMcpTools(pi) }, ctx, timeoutMs);
+				return await invoker.invoke(
+					{ ...input, omp_mcp_tools: ompMcpTools(pi), agent_kind: ctx.agent?.kind },
+					ctx,
+					timeoutMs,
+				);
 			} catch {
 				return undefined;
 			}
@@ -184,16 +179,19 @@ export function createSemctxExtension(host: NativeHost, invoker: HookInvoker = c
 			if (source !== "compact") overview.reset();
 			resetTurnState();
 			const generation = sessionGeneration;
+			// A task subagent starts with a fresh context, like a Claude Code
+			// subagent, and gets the same short steer instead of the manual.
+			const subagentStart = source === "startup" && ctx.agent?.kind === "sub";
 			const context = await safeInvoke(
 				{
 					host: HOST,
-					hook_event_name: "SessionStart",
+					hook_event_name: subagentStart ? "SubagentStart" : "SessionStart",
 					cwd: ctx.cwd,
 					session_id: ctx.sessionManager.getSessionId(),
 					source,
 				},
 				ctx,
-				SESSION_TIMEOUT_MS,
+				subagentStart ? SUBAGENT_TIMEOUT_MS : SESSION_TIMEOUT_MS,
 			);
 			if (generation === sessionGeneration && context !== undefined) {
 				pi.sendMessage(hiddenMessage(ORIENTATION_MESSAGE, context), {
@@ -264,7 +262,25 @@ export function createSemctxExtension(host: NativeHost, invoker: HookInvoker = c
 			invoker.shutdown();
 			await appearance?.flush();
 		});
-		pi.on("tool_result", (event, ctx) => overview.observe(event, ctx));
+		pi.on("tool_result", async (event, ctx) => {
+			overview.observe(event, ctx);
+			const generation = sessionGeneration;
+			const call = postToolCall(event as OmpToolResult, ctx.cwd);
+			if (call === undefined) return undefined;
+			const context = await safeInvoke(
+				{
+					host: HOST,
+					session_id: ctx.sessionManager.getSessionId(),
+					prompt_id: activePromptId || undefined,
+					...call,
+				},
+				ctx,
+				TOOL_TIMEOUT_MS,
+			);
+			return generation !== sessionGeneration || context === undefined
+				? undefined
+				: { additionalContext: context };
+		});
 		pi.on("mcp_notification", (event, ctx) => overview.observe(event, ctx));
 		installSyncStatus(pi, host, (ctx, mode) => mode === "live" ? overview.togglePopup(ctx) : overview.open(ctx), overview.readiness);
 	};

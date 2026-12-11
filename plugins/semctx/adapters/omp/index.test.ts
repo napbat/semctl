@@ -15,6 +15,7 @@ type Handler = (event: Record<string, unknown>, ctx: TestContext) => unknown | P
 interface TestContext {
 	cwd: string;
 	sessionManager: { getSessionId(): string };
+	agent?: { kind: "main" | "sub" };
 	setTimeout(callback: () => void, ms?: number): number;
 	clearTimer(timer: number): void;
 }
@@ -91,6 +92,9 @@ function makeHarness(invoker: HookInvoker, tools = ["mcp__semctx_semctx_search_c
 		label,
 		setTools(names: string[]) {
 			tools = names;
+		},
+		setAgent(kind: "main" | "sub") {
+			ctx.agent = { kind };
 		},
 	};
 }
@@ -329,6 +333,90 @@ describe("semctx OMP extension", () => {
 			cwd: path.resolve("/repo", "crates/core"),
 		});
 		expect((await sent("bash", { command: "rg needle" })).cwd).toBe("/repo");
+	});
+
+	test("maps OMP edits and failed reads to post-tool events", async () => {
+		const invoker = new FakeInvoker(input => `${input.hook_event_name} note`);
+		const harness = makeHarness(invoker);
+		const sent = async (toolName: string, input: Record<string, unknown>, isError = false, text = "") => {
+			const before = invoker.calls.length;
+			const result = await harness.emit("tool_result", {
+				toolCallId: "call-1",
+				toolName,
+				input,
+				isError,
+				content: [{ type: "text", text }],
+			});
+			if (invoker.calls.length === before) return undefined;
+			const { hook_event_name, tool_name, tool_input, error } = invoker.calls.at(-1)!.input;
+			return { hook_event_name, tool_name, tool_input, error, result };
+		};
+
+		expect(await sent("read", { path: "lib/ledger.rs:10-20:raw" }, true, "Path 'lib/ledger.rs' not found")).toEqual({
+			hook_event_name: "PostToolUseFailure",
+			tool_name: "Read",
+			tool_input: { file_path: "lib/ledger.rs" },
+			error: "Path 'lib/ledger.rs' not found",
+			result: { additionalContext: "PostToolUseFailure note" },
+		});
+		expect(await sent("write", { path: "src/new.rs", content: "fn a() {}" })).toMatchObject({
+			hook_event_name: "PostToolUse",
+			tool_name: "Write",
+			tool_input: { file_path: "src/new.rs" },
+			result: { additionalContext: "PostToolUse note" },
+		});
+		expect(
+			await sent("edit", {
+				input: "[src/a.rs#1A2B]\nPUT 4.=4:\n+fn a() {}\n[src/b.rs#3C4D]\nPUT >2:\n+fn b() {}\nMV \"src/c d.rs\"",
+			}),
+		).toMatchObject({
+			tool_name: "apply_patch",
+			tool_input: {
+				command:
+					"*** Update File: src/a.rs\nPUT 4.=4:\n+fn a() {}\n*** Update File: src/b.rs\nPUT >2:\n+fn b() {}\n*** Move to: src/c d.rs",
+			},
+		});
+		expect(await sent("edit", { path: "src/a.rs", old_string: "x", new_string: "y" })).toMatchObject({
+			tool_name: "Edit",
+			tool_input: { file_path: "src/a.rs", new_string: "y" },
+		});
+		expect(
+			await sent("edit", {
+				path: "src/a.rs",
+				edits: [{ diff: "@@\n-old\n+new" }, { op: "create", diff: "+x" }, { op: "delete" }],
+			}),
+		).toMatchObject({
+			tool_name: "apply_patch",
+			tool_input: { command: "*** Update File: src/a.rs\n@@\n-old\n+new\n*** Add File: src/a.rs" },
+		});
+		expect(await sent("apply_patch", { input: "*** Begin Patch\n*** Add File: x.rs\n+fn x() {}\n*** End Patch" }))
+			.toMatchObject({ tool_name: "apply_patch", tool_input: { command: expect.stringContaining("*** Add File: x.rs") } });
+
+		expect(await sent("read", { path: "src/a.rs" })).toBeUndefined();
+		expect(await sent("edit", { input: "[src/a.rs#1A2B]\nPUT 1.=1:\n+x" }, true, "stale tag")).toBeUndefined();
+		expect(await sent("read", { path: "omp://tools" }, true, "not found")).toBeUndefined();
+		expect(await sent("write", { path: "local://notes.md", content: "" })).toBeUndefined();
+		expect(await sent("bash", { command: "ls" })).toBeUndefined();
+	});
+
+	test("steers a task subagent instead of sending the manual", async () => {
+		const invoker = new FakeInvoker(input => `${input.hook_event_name} for ${input.agent_kind}`);
+		const harness = makeHarness(invoker);
+
+		harness.setAgent("sub");
+		await harness.emit("session_start");
+		await harness.emit("session_compact");
+		await harness.emit("before_agent_start", { prompt: "list the public functions" });
+		harness.setAgent("main");
+		await harness.emit("session_start");
+
+		expect(invoker.calls.map(call => [call.input.hook_event_name, call.input.agent_kind, call.timeoutMs])).toEqual([
+			["SubagentStart", "sub", 2_000],
+			["SessionStart", "sub", 8_000],
+			["UserPromptSubmit", "sub", 12_000],
+			["SessionStart", "main", 8_000],
+		]);
+		expect(harness.sent[0].message.content).toBe("SubagentStart for sub");
 	});
 
 	test("skips searches of OMP internal and web URLs", async () => {

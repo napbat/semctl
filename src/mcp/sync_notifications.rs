@@ -110,7 +110,7 @@ impl SyncNotifications {
         }
     }
 
-    fn stop(&self) {
+    pub(super) fn stop(&self) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.connection = Connection::Stopped;
         // Dropping each observer aborts its task, including a blocked send.

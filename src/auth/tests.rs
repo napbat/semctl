@@ -133,3 +133,36 @@ async fn refresh_reports_other_token_errors_verbatim() {
     assert!(error.contains("invalid_client"), "{error}");
     server.await.unwrap();
 }
+
+#[test]
+fn a_device_poll_waits_through_a_gateway_page_and_reports_an_expired_code() {
+    use reqwest::StatusCode;
+
+    use super::{PollWait, poll_failure};
+
+    let pending = r#"{"error":"authorization_pending"}"#;
+    assert_eq!(
+        poll_failure(StatusCode::BAD_REQUEST, pending).unwrap(),
+        PollWait::Pending
+    );
+    assert_eq!(
+        poll_failure(StatusCode::BAD_GATEWAY, "no healthy upstream").unwrap(),
+        PollWait::SlowDown
+    );
+    assert_eq!(
+        poll_failure(StatusCode::TOO_MANY_REQUESTS, "").unwrap(),
+        PollWait::SlowDown
+    );
+
+    for error in ["expired_token", "invalid_grant"] {
+        let body = format!(r#"{{"error":"{error}","error_description":"x"}}"#);
+        let message = poll_failure(StatusCode::BAD_REQUEST, &body)
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("re-run `semctl auth login`"), "{message}");
+    }
+    let message = poll_failure(StatusCode::NOT_FOUND, "not found")
+        .unwrap_err()
+        .to_string();
+    assert!(message.contains("HTTP 404"), "{message}");
+}
