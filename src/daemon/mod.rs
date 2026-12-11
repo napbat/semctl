@@ -57,7 +57,7 @@ fn select(command: &Command) -> Role {
         Command::Daemon(DaemonCommand::Run { require_detached }) => {
             Role::Daemon(serve::Launch::from_require_detached(*require_detached))
         }
-        Command::Mcp => match DaemonMode::from_environment() {
+        Command::Mcp(_) => match DaemonMode::from_environment() {
             DaemonMode::Off => Role::Standalone,
             mode => Role::Client(mode),
         },

@@ -100,6 +100,10 @@ pub async fn run(args: IndexArgs, cli: &Cli) -> Result<()> {
     } else {
         wait_for_job(&client, &outcome.job_id).await
     };
+    if waited.is_ok() {
+        let client = client.clone().with_codebase(outcome.codebase_id.clone());
+        refresh_context_block(&client, &dir).await;
+    }
     let Some(failures) = upload_failures else {
         return waited;
     };
@@ -114,6 +118,20 @@ pub async fn run(args: IndexArgs, cli: &Cli) -> Result<()> {
 
 fn report_sync_progress(progress: &SyncProgress) {
     info!("{progress}");
+}
+
+/// Refresh the agent-context block when the repository holds one. Best
+/// effort: the index is already synced, and a block that stays as it was
+/// costs one stale fact, so a failure is a warning, not a failed command.
+async fn refresh_context_block(client: &Client, dir: &std::path::Path) {
+    match super::context::refresh_if_present(client, dir).await {
+        Ok(Some(outcome)) => info!("{outcome}"),
+        Ok(None) => {}
+        Err(error) => warn!(
+            error = format!("{error:#}"),
+            "could not refresh the semctx block"
+        ),
+    }
 }
 
 fn poll_interval(elapsed: std::time::Duration) -> std::time::Duration {

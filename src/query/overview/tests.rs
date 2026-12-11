@@ -40,6 +40,13 @@ fn node<'a>(display: &'a serde_json::Value, path: &str) -> &'a serde_json::Value
         .unwrap()
 }
 
+/// A one-line definition on `line`.
+fn definition(line: u32) -> serde_json::Value {
+    let at =
+        |column: u32| json!({"line": line, "column": column, "columnUtf16": column, "byte": 0});
+    json!({"start": at(1), "end": at(6)})
+}
+
 #[tokio::test]
 async fn pending_and_failed_embeddings_preserve_all_available_structure_and_exact_bindings() {
     let stub = Stub::serve(vec![
@@ -58,12 +65,14 @@ async fn pending_and_failed_embeddings_preserve_all_available_structure_and_exac
             1,
         ),
         page(
-            &json!([{"fromFile":"a.rs","toFile":"b.rs","name":"First","moniker":"b.rs#10"}]),
+            &json!([{"fromFile":"a.rs","toFile":"b.rs","name":"First","moniker":"b.rs#10",
+                     "nameRange":definition(10),"range":definition(10)}]),
             2,
             0,
         ),
         page(
-            &json!([{"fromFile":"b.rs","toFile":"a.rs","name":"Back","moniker":"a.rs#20"}]),
+            &json!([{"fromFile":"b.rs","toFile":"a.rs","name":"Back","moniker":"a.rs#20",
+                     "nameRange":definition(20),"range":definition(20)}]),
             2,
             1,
         ),

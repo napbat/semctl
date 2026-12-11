@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use super::freshness::{Freshness, IndexState, ServerFreshness};
 use super::readiness::wait_for_gates;
 use super::tool_types::{
     AnalysisPageArgs, BatchArgs, CallGraphArgs, CallPathArgs, ExpandArgs, FlowBetweenArgs,
@@ -19,8 +20,8 @@ use super::tool_types::{
     UndoEditArgs, render_edit_action_outcome,
 };
 use super::{
-    CallBudget, DIRECT_EDIT_TOOLS, InitialIndexGate, McpServer, client, initial_gate_for_path,
-    ready_for_codebases, selector_is_path_like,
+    CallBudget, InitialIndexGate, McpServer, client, initial_gate_for_path, ready_for_codebases,
+    registry, selector_is_path_like,
 };
 use crate::engine::Engine;
 use crate::engine::coordinator::{CheckoutCoordinator, IdleReconciler};
@@ -419,24 +420,39 @@ async fn a_plain_watch_joins_the_first_index_coordinator() {
     assert_eq!(server.shared.leases.read().await.len(), 2);
 }
 
+fn current_server_state() -> ServerFreshness {
+    ServerFreshness {
+        state: IndexState::Current,
+        indexed_revision: Some("rev-1".into()),
+        graph_fresh: Some(true),
+    }
+}
+
 #[tokio::test]
 async fn canonical_search_omits_cached_checkout_freshness() {
     let base = client::Client::for_test("codebase", Some("checkout".into()));
     let server = server(base.clone(), "launch", true);
     let coordinator = attach(&server, &base, Path::new("checkout")).await;
     coordinator.set_last_job("job").await;
-    *server.shared.freshness.lock().await =
-        Some(("job".into(), Some("checkout sync failed".into())));
+    *server.shared.freshness.lock().await = Some((
+        "job".into(),
+        ServerFreshness {
+            state: IndexState::SyncFailed,
+            ..current_server_state()
+        },
+    ));
 
     assert_eq!(
-        server
-            .index_freshness(&base, &CallBudget::unbounded())
-            .await,
-        Some("checkout sync failed".into())
+        server.freshness(&base, &CallBudget::unbounded()).await,
+        Some(Freshness {
+            state: IndexState::SyncFailed,
+            indexed_revision: Some("rev-1".into()),
+            graph_fresh: Some(true),
+        })
     );
     assert_eq!(
         server
-            .index_freshness(&base.for_canonical(), &CallBudget::unbounded())
+            .freshness(&base.for_canonical(), &CallBudget::unbounded())
             .await,
         None
     );
@@ -471,7 +487,7 @@ async fn a_local_sync_failure_overrides_cached_successful_job_freshness() {
     );
     let coordinator = attach(&server, &base, Path::new("checkout")).await;
     coordinator.set_last_job("old-job").await;
-    *server.shared.freshness.lock().await = Some(("old-job".into(), None));
+    *server.shared.freshness.lock().await = Some(("old-job".into(), current_server_state()));
     tokio::time::timeout(Duration::from_secs(2), async {
         while coordinator.status().await.last_error.is_none() {
             tokio::task::yield_now().await;
@@ -480,15 +496,17 @@ async fn a_local_sync_failure_overrides_cached_successful_job_freshness() {
     .await
     .expect("the local sync reports its failure");
 
-    let warning = server
-        .index_freshness(&base, &CallBudget::unbounded())
+    let freshness = server
+        .freshness(&base, &CallBudget::unbounded())
         .await
         .expect("a failed local sync makes indexed results stale");
-    assert!(warning.contains("last local sync FAILED"));
-    assert!(warning.contains("run sync_status"));
+    assert_eq!(freshness.state, IndexState::LocalSyncFailed);
+    let footer = freshness.state.footer().expect("a failure has a footer");
+    assert!(footer.contains("last local sync FAILED"));
+    assert!(footer.contains("run sync_status"));
     assert_eq!(
         server
-            .index_freshness(&base.for_canonical(), &CallBudget::unbounded())
+            .freshness(&base.for_canonical(), &CallBudget::unbounded())
             .await,
         None,
         "a checkout failure must not mark canonical results stale"
@@ -715,6 +733,9 @@ fn phantom_tools(text: &str, tools: &[String]) -> Vec<String> {
         "semctl",
         "search",
         "stale",
+        "literal",
+        "complete",
+        "include",
     ];
     // Match longer host namespaces before native OMP's shared prefix.
     let is_registered_tool = |t: &str| -> bool {
@@ -747,16 +768,6 @@ fn missing_from(text: &str, tools: &[String]) -> Vec<String> {
         .collect()
 }
 
-#[test]
-fn every_tool_has_a_doc() {
-    for name in registered_tools() {
-        assert!(
-            McpServer::tool_doc(&name).is_some(),
-            "tool `{name}` has no docs/tools/{name}.md arm in tool_doc()"
-        );
-    }
-}
-
 /// Session history showed agents that sent `\(` in a JSON `pattern`, which is
 /// invalid JSON, and agents that sent a path or `code` as `scope`. The tool
 /// description and the argument schema both state the rule.
@@ -773,8 +784,9 @@ fn argument_docs_state_json_escaping_and_the_meaning_of_scope() {
             .unwrap_or_else(|| panic!("{field} of {} has a description", tool.name))
             .to_owned()
     };
-    let grep = McpServer::tool_doc("grep").expect("grep has a doc");
-    let search = McpServer::tool_doc("search_codebase").expect("search_codebase has a doc");
+    let doc = |name: &str| registry::spec(name).expect("registered").doc;
+    let grep = doc("grep");
+    let search = doc("search_codebase");
 
     for text in [grep, &property("grep", "pattern")] {
         assert!(
@@ -813,11 +825,9 @@ fn skill_covers_every_tool() {
 
 #[test]
 fn every_tool_has_explicit_safety_annotations() {
-    for tool in super::tools::router()
-        .list_all()
-        .into_iter()
-        .map(McpServer::with_doc)
-    {
+    for tool in super::tools::router().list_all() {
+        let spec = registry::spec(&tool.name).expect("every routed tool is registered");
+        let tool = spec.describe(tool);
         let annotations = tool
             .annotations
             .unwrap_or_else(|| panic!("{} has no annotations", tool.name));
@@ -831,16 +841,21 @@ fn every_tool_has_explicit_safety_annotations() {
             "{} must declare openWorldHint",
             tool.name
         );
-        if tool.name == "index_codebase" {
-            assert_eq!(annotations.read_only_hint, Some(false));
-            assert_eq!(annotations.destructive_hint, Some(false));
-            assert_eq!(annotations.idempotent_hint, Some(true));
-        } else if DIRECT_EDIT_TOOLS.contains(&tool.name.as_ref()) {
-            assert_eq!(annotations.read_only_hint, Some(false));
-            assert_eq!(annotations.destructive_hint, Some(true));
-            assert_eq!(annotations.idempotent_hint, Some(tool.name == "undo_edit"));
-        } else {
-            assert_eq!(annotations.read_only_hint, Some(true));
+        assert_eq!(annotations.title.as_deref(), Some(spec.title));
+        match spec.effect {
+            registry::ToolEffect::Index => {
+                assert_eq!(annotations.read_only_hint, Some(false));
+                assert_eq!(annotations.destructive_hint, Some(false));
+                assert_eq!(annotations.idempotent_hint, Some(true));
+            }
+            registry::ToolEffect::Edit { idempotent } => {
+                assert_eq!(annotations.read_only_hint, Some(false));
+                assert_eq!(annotations.destructive_hint, Some(true));
+                assert_eq!(annotations.idempotent_hint, Some(idempotent));
+            }
+            registry::ToolEffect::ReadOnly => {
+                assert_eq!(annotations.read_only_hint, Some(true));
+            }
         }
     }
 }
@@ -848,7 +863,23 @@ fn every_tool_has_explicit_safety_annotations() {
 #[test]
 fn symbolic_edits_are_direct_actions_not_plan_transport() {
     let tools = registered_tools();
-    for name in DIRECT_EDIT_TOOLS {
+    let edits: Vec<&str> = registry::TOOLS
+        .iter()
+        .filter(|spec| matches!(spec.effect, registry::ToolEffect::Edit { .. }))
+        .map(|spec| spec.name)
+        .collect();
+    assert_eq!(
+        edits,
+        [
+            "rename_symbol",
+            "safe_delete_symbol",
+            "replace_symbol_body",
+            "insert_before_symbol",
+            "insert_after_symbol",
+            "undo_edit"
+        ]
+    );
+    for name in edits {
         assert!(
             tools.iter().any(|tool| tool == name),
             "missing direct edit tool {name}"
@@ -962,7 +993,7 @@ fn phantom_guard_understands_host_mcp_prefixes() {
 
 #[test]
 fn nudge_copy_names_no_phantom_tools() {
-    use crate::commands::hook::message::{self, SearchKind, ToolNameStyle};
+    use crate::commands::hook::message::{self, SearchKind, Steer, ToolNameStyle};
     let tools = registered_tools();
     // Exercise EVERY message branch for all host naming styles — tier1 plus
     // all four tier2 tails (symbol, concept, literal, filename).
@@ -972,14 +1003,18 @@ fn nudge_copy_names_no_phantom_tools() {
         ToolNameStyle::OmpNative,
         ToolNameStyle::OmpMarketplace,
     ] {
-        let copy = format!(
-            "{} {} {} {} {}",
-            message::tier1(names),
-            message::tier2(names, SearchKind::Content, 5, Some("symbol")), // Symbol tail
-            message::tier2(names, SearchKind::Content, 5, Some("how retry works")), // Concept tail
-            message::tier2(names, SearchKind::Content, 5, Some("foo|bar")), // Literal tail
-            message::tier2(names, SearchKind::Filename, 5, None),          // Filename tail
-        );
+        let steer = Steer::full(names);
+        let copy = [
+            message::tier1(&steer),
+            message::tier2(&steer, SearchKind::Content, 5, Some("symbol")),
+            message::tier2(&steer, SearchKind::Content, 5, Some("how retry works")),
+            message::tier2(&steer, SearchKind::Content, 5, Some("foo|bar")),
+            message::tier2(&steer, SearchKind::Filename, 5, None),
+        ]
+        .into_iter()
+        .map(|message| message.expect("a full session lists every tool"))
+        .collect::<Vec<_>>()
+        .join(" ");
         let phantoms = phantom_tools(&copy, &tools);
         assert!(
             phantoms.is_empty(),

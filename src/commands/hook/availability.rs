@@ -20,7 +20,6 @@
 //!   timeout can actually preempt it. `SessionStart` caches the id, so it is
 //!   present by the time `PreToolUse` fires; if it isn't, we stay silent.
 
-use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::cli::Cli;
@@ -83,7 +82,7 @@ async fn probe(cli: &Cli, cwd: &str) -> bool {
     let Ok(cl) = client::from_cli(cli) else {
         return false;
     };
-    let Some(dir) = resolve_dir(cwd) else {
+    let Some(dir) = super::checkout::working_dir(cwd) else {
         return false;
     };
     let Some((id, _)) = crate::config::load()
@@ -97,14 +96,6 @@ async fn probe(cli: &Cli, cwd: &str) -> bool {
             .await,
         Ok(Some(_))
     )
-}
-
-fn resolve_dir(cwd: &str) -> Option<PathBuf> {
-    if cwd.is_empty() {
-        std::env::current_dir().ok()
-    } else {
-        Some(PathBuf::from(cwd))
-    }
 }
 
 #[cfg(test)]

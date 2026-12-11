@@ -465,3 +465,20 @@ pub struct IndexCodebaseArgs {
     /// background: the call returns at once, and `sync_status` reports progress.
     pub path: Option<String>,
 }
+
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct FileContextArgs {
+    /// Codebase id or indexed local directory path. Omit for the current codebase.
+    pub codebase: Option<String>,
+    /// Which copy to read: `"checkout"` (default) answers about the working
+    /// tree; `"canonical"` answers about the branch the server pulls.
+    pub copy: Option<String>,
+    /// Files (codebase-relative paths) or exact symbol names, up to 10. A
+    /// target with `/` or `\` is a path. A bare name with an extension, such as
+    /// `Cargo.toml`, is tried as a root file first, then as a symbol.
+    pub targets: Vec<String>,
+    /// Parts to return: `outline`, `callers`, `imports`, `external_links`.
+    /// Omit for outline, callers, and imports. `external_links` reads the whole
+    /// cross-codebase link list, so it is opt-in.
+    pub include: Option<Vec<String>>,
+}

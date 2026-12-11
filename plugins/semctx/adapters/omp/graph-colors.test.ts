@@ -14,8 +14,8 @@ function file(path: string, extra: Partial<GraphNode> = {}): GraphNode {
 }
 function hit(path: string | null, codebaseId: string | null = null): Hit {
 	return { path, codebaseId, symbol: "Resolve", qualifiedName: "scope.Resolve", language: "typescript", kind: "function", score: null,
-		startLine: 1, endLine: 1, startByte: null, endByte: null, snippet: null, snippetStartLine: null, snippetEndLine: null,
-		snippetStartByte: null, snippetEndByte: null, focusLine: null, focusByte: null,
+		range: null, nameRange: null, chunk: { lineStart: 1, lineEnd: 1, byteStart: 0, byteEnd: 1 }, snippet: null, snippetStartLine: null, snippetEndLine: null,
+		snippetStartByte: null, snippetEndByte: null,
 		binding: { state: "unverified", reason: null } };
 }
 function overview(codebaseId: string): Extract<Display, { kind: "graph" }> {

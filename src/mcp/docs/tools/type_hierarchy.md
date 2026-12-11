@@ -1,4 +1,1 @@
-Traverse supertypes, subtypes, or both to a bounded depth. Returns stable
-qualified identities, external nodes, relation kind, and whether each edge is
-declared, structural, or unknown. Use `implementations_of` for only the direct
-reverse-implements result.
+Walk the supertypes, subtypes, or both of a type, to `depth` hops (1-16, default 4). Returns qualified identities, external nodes, relation kinds, and whether each edge is declared, structural, or unknown. `direction` is Supertypes, Subtypes, or Both (default).

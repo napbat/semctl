@@ -14,19 +14,24 @@ use crate::client::{Client, api};
 
 mod advanced;
 mod affinity;
+pub(crate) mod choices;
 mod completeness;
 mod display;
 mod error;
+mod file_context;
 mod inspection;
 mod overview;
 mod render;
 mod source;
 
 pub use affinity::affinity;
+pub(crate) use display::{Evidence, with_index_warning};
 pub use display::{QueryOutput, QueryPresentation};
 pub use error::{FailureKind, ToolError};
+pub(crate) use file_context::{FileContextRequest, file_context};
 pub use overview::overview;
 
+pub(crate) use inspection::catalog_paths_named;
 #[cfg(test)]
 use inspection::human_bytes;
 pub use inspection::{
@@ -39,64 +44,43 @@ pub use advanced::*;
 
 use completeness::{BudgetedResult, budget_note};
 pub use render::render_projects;
-pub(crate) use render::render_source_diagnostic;
 use render::{
-    HitContext, hit_location, local_path, markdown_code, render_boundaries, render_compact,
-    render_hits, render_hits_inner, render_outline,
+    HitContext, local_path, markdown_code, render_boundaries, render_compact, render_hits,
+    render_hits_inner, render_outline,
 };
-
-/// Map the user's `--prefer` value to the server's `SearchPreference` enum name
-/// (`"Code"` / `"Docs"`). `None` for an unrecognised value — a typo means "no
-/// preference" rather than a failed search.
-fn normalize_prefer(s: &str) -> Option<&'static str> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "code" => Some("Code"),
-        "docs" | "doc" => Some("Docs"),
-        _ => None,
-    }
-}
+pub(crate) use render::{hit_location, render_source_diagnostic};
 
 /// Options that shape a `search` beyond the query — passed straight to the
 /// server, which owns the shaping (ranking bias, kind filter, symbol
 /// granularity) so every client behaves identically. All-default reproduces a
-/// plain search.
+/// plain search. Enumerated values arrive already resolved through
+/// [`choices`], in the spelling of the server.
 #[derive(Debug, Default, Clone)]
 pub struct SearchOpts {
-    /// Ranking bias (`"code"` / `"docs"`); unrecognised = unbiased.
-    pub prefer: Option<String>,
-    /// Restrict to these chunk kinds (`function` / `container` / `block`).
-    pub kinds: Vec<String>,
+    /// Ranking bias, from [`choices::PREFER`]. `None` is unbiased.
+    pub prefer: Option<&'static str>,
+    /// Restrict to these chunk kinds, from [`choices::CHUNK_KIND`].
+    pub kinds: Vec<&'static str>,
     /// Ask the server for full enclosing-symbol bodies, and render them in full.
     pub expand: bool,
-    /// Server scope lens (`local`, `personal`, `organization`, `global`).
-    pub scope: Option<String>,
+    /// Server scope lens, from [`choices::SCOPE`].
+    pub scope: Option<&'static str>,
     /// Explicit authorized codebase ids. Suppresses the current-codebase lens.
     pub codebase_ids: Vec<String>,
 }
 
 impl SearchOpts {
-    pub(crate) fn normalized_scope(&self) -> Result<Option<&'static str>, ToolError> {
-        let scope = self
-            .scope
-            .as_deref()
-            .map(|scope| {
-                normalize_scope(scope).ok_or_else(|| {
-                    ToolError::new(
-                        "search_codebase",
-                        FailureKind::InvalidArgument,
-                        "scope must be local, personal, organization, or global",
-                    )
-                })
-            })
-            .transpose()?;
-        if scope.is_some() && !self.codebase_ids.is_empty() {
+    /// Refuse a scope together with explicit codebase ids: the two select
+    /// codebases in different ways, and the server accepts one.
+    pub(crate) fn check_lens(&self) -> Result<(), ToolError> {
+        if self.scope.is_some() && !self.codebase_ids.is_empty() {
             return Err(ToolError::new(
                 "search_codebase",
                 FailureKind::InvalidArgument,
                 "scope and codebase_ids are mutually exclusive",
             ));
         }
-        Ok(scope)
+        Ok(())
     }
 }
 
@@ -135,7 +119,7 @@ pub async fn search(
     presentation: QueryPresentation,
 ) -> Result<QueryOutput, ToolError> {
     let top_k = result_limit("search_codebase", "top_k", top_k)?;
-    let scope = opts.normalized_scope()?;
+    opts.check_lens()?;
     let body = api::SearchRequestBody {
         query,
         top_k,
@@ -143,19 +127,16 @@ pub async fn search(
             .then(|| client.codebase().ok())
             .flatten(),
         codebase_ids: (!opts.codebase_ids.is_empty()).then(|| opts.codebase_ids.clone()),
-        scope: scope.map(str::to_string),
+        scope: opts.scope.map(str::to_string),
         domains: if domains.is_empty() {
             None
         } else {
             Some(domains.to_vec())
         },
         filters: None,
-        kinds: (!opts.kinds.is_empty()).then(|| opts.kinds.clone()),
-        prefer: opts
-            .prefer
-            .as_deref()
-            .and_then(normalize_prefer)
-            .map(str::to_string),
+        kinds: (!opts.kinds.is_empty())
+            .then(|| opts.kinds.iter().map(ToString::to_string).collect()),
+        prefer: opts.prefer.map(str::to_string),
         granularity: opts.expand.then(|| "Symbol".to_string()),
     };
     let (hits, truncation) = client
@@ -194,17 +175,18 @@ pub async fn search(
         &sources,
         opts.expand,
     ));
-    Ok(QueryOutput::new(text, display))
-}
-
-fn normalize_scope(scope: &str) -> Option<&'static str> {
-    match scope.trim().to_ascii_lowercase().as_str() {
-        "local" => Some("Local"),
-        "personal" => Some("Personal"),
-        "organization" | "organisation" | "org" => Some("Organization"),
-        "global" => Some("Global"),
-        _ => None,
-    }
+    let stale_paths = sources
+        .iter()
+        .zip(hits.iter())
+        .filter(|(source, _)| source.warning().is_some())
+        .filter_map(|(_, hit)| hit.path.as_deref())
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
+    let evidence = Evidence {
+        stale_paths: (!sources.is_empty()).then_some(stale_paths),
+        truncated: truncation.is_some(),
+    };
+    Ok(QueryOutput::new(text, display).with_evidence(evidence))
 }
 
 /// The codebase of `client`, or the `op` failure that says why none is bound.
@@ -498,7 +480,7 @@ pub async fn grep(
     ignore_case: bool,
     path: Option<&str>,
     max: u32,
-) -> Result<String, ToolError> {
+) -> Result<QueryOutput, ToolError> {
     let max = result_limit("grep", "max", max)?;
     let cb = bound_codebase(client, "grep")?;
     let mut url = format!(
@@ -512,11 +494,15 @@ pub async fn grep(
         .get_budgeted::<Vec<api::GrepMatch>>(&url)
         .await
         .map_err(|e| ToolError::from_client("grep", &e))?;
+    let evidence = Evidence {
+        stale_paths: None,
+        truncated: truncation.is_some(),
+    };
     let mut out =
         truncation.map_or_default(|truncation| budget_note(BudgetedResult::Grep, &truncation));
     if matches.is_empty() {
         write!(out, "no matches for `{pattern}`").expect("writing to a String cannot fail");
-        return Ok(out);
+        return Ok(QueryOutput::new(out, None).with_evidence(evidence));
     }
     let root = client.local_root();
     if let Some(file) = single_file_target(path, &matches)
@@ -543,7 +529,7 @@ pub async fn grep(
         if matches.len() == 1 { "" } else { "es" }
     )
     .expect("writing to a String cannot fail");
-    Ok(out)
+    Ok(QueryOutput::new(out, None).with_evidence(evidence))
 }
 
 /// The one file a grep targeted: `path` names a file (not a directory), and
@@ -706,7 +692,7 @@ async fn near_miss(client: &Client, symbol: &str, what: &str) -> String {
 
 /// Minimal percent-encoding for path segments. Avoids pulling a urlencoding
 /// crate for the handful of chars that actually break a URL path segment.
-fn urlencode(s: &str) -> String {
+pub(crate) fn urlencode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         match b {
@@ -722,7 +708,7 @@ fn urlencode(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        QueryPresentation, SearchOpts, bound_codebase, grep, human_bytes, normalize_prefer, search,
+        QueryPresentation, SearchOpts, bound_codebase, grep, human_bytes, search,
         single_file_target,
     };
     use crate::client::stub::{Reply, Stub};
@@ -757,24 +743,13 @@ mod tests {
     const CORRECT_THE_ARGUMENT: &str = "next: correct the argument and call again.";
 
     #[test]
-    fn an_unknown_search_scope_is_an_invalid_argument() {
-        let opts = SearchOpts {
-            scope: Some("typo".into()),
-            ..SearchOpts::default()
-        };
-        let message = opts.normalized_scope().unwrap_err().to_string();
-        assert!(message.starts_with("search_codebase failed: scope must be"));
-        assert!(message.ends_with(CORRECT_THE_ARGUMENT));
-    }
-
-    #[test]
     fn a_scope_with_explicit_codebase_ids_is_an_invalid_argument() {
         let opts = SearchOpts {
-            scope: Some("local".into()),
+            scope: Some("Local"),
             codebase_ids: vec!["A".into()],
             ..SearchOpts::default()
         };
-        let message = opts.normalized_scope().unwrap_err().to_string();
+        let message = opts.check_lens().unwrap_err().to_string();
         assert!(message.contains("mutually exclusive"));
         assert!(message.ends_with(CORRECT_THE_ARGUMENT));
     }
@@ -865,7 +840,7 @@ mod tests {
     }
 
     const ONE_HIT: &str = r#"[{"domainId":"code","id":"x","score":1.0,"path":"a.rs",
-        "lineStart":1,"lineEnd":2,"kind":"block","snippet":"s"}]"#;
+        "chunk":{"lineStart":1,"lineEnd":2,"byteStart":0,"byteEnd":1},"kind":"block","snippet":"s"}]"#;
     const ONE_MATCH: &str = r#"[{"path":"a.rs","lineNumber":1,"line":"needle"}]"#;
 
     /// A stub whose every answer is `data` with `X-Semctx-Result-Truncated:
@@ -966,9 +941,11 @@ mod tests {
     async fn a_grep_that_the_server_cut_names_the_budget_and_the_next_step() {
         let next = "next: narrow path or the pattern, or lower max.";
         let (_stub, client) = truncated_stub(Some("content-budget"), ONE_MATCH).await;
-        let out = grep(&client, "needle", false, false, None, 100)
+        let output = grep(&client, "needle", false, false, None, 100)
             .await
             .expect("a cut result is a success");
+        assert!(output.evidence.truncated, "a cut result is not complete");
+        let out = output.text;
         assert!(
             out.starts_with(&format!(
                 "note: the server cut this result to its content budget (32 KiB of path and \
@@ -982,7 +959,8 @@ mod tests {
         let (_stub, client) = truncated_stub(Some("other-budget"), ONE_MATCH).await;
         let out = grep(&client, "needle", false, false, None, 100)
             .await
-            .expect("a cut result is a success");
+            .expect("a cut result is a success")
+            .text;
         assert!(
             out.starts_with(&format!(
                 "note: the server shortened this result \
@@ -992,9 +970,11 @@ mod tests {
         );
 
         let (_stub, client) = truncated_stub(None, ONE_MATCH).await;
-        let out = grep(&client, "needle", false, false, None, 100)
+        let output = grep(&client, "needle", false, false, None, 100)
             .await
             .expect("a complete result is a success");
+        assert!(!output.evidence.truncated);
+        let out = output.text;
         assert!(!out.contains("note:"), "{out}");
     }
 
@@ -1003,14 +983,5 @@ mod tests {
         assert_eq!(human_bytes(0), "0 B");
         assert_eq!(human_bytes(1536), "1.5 KiB");
         assert_eq!(human_bytes(2 * 1024 * 1024), "2.0 MiB");
-    }
-
-    #[test]
-    fn normalize_prefer_maps_to_server_enum_names() {
-        assert_eq!(normalize_prefer("code"), Some("Code"));
-        assert_eq!(normalize_prefer("  CODE "), Some("Code"));
-        assert_eq!(normalize_prefer("docs"), Some("Docs"));
-        assert_eq!(normalize_prefer("doc"), Some("Docs"));
-        assert_eq!(normalize_prefer("nonsense"), None);
     }
 }

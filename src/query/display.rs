@@ -33,27 +33,59 @@ pub enum QueryPresentation {
 pub struct QueryOutput {
     pub text: String,
     pub(crate) display: Option<Value>,
+    /// What the query learned about the completeness of its own answer.
+    #[serde(skip)]
+    pub(crate) evidence: Evidence,
+}
+
+/// Completeness facts that only the query knows. The MCP result renderer
+/// reports them with the index freshness of the call.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Evidence {
+    /// Distinct paths of the result whose local bytes or ranges differ from the
+    /// index, or could not be verified. `None` when the query does not verify
+    /// sources.
+    pub(crate) stale_paths: Option<usize>,
+    /// The server or the query cut the result to a budget or a bound.
+    pub(crate) truncated: bool,
 }
 
 impl QueryOutput {
-    pub(super) fn new(text: String, display: Option<Value>) -> Self {
-        Self { text, display }
+    pub(crate) fn new(text: String, display: Option<Value>) -> Self {
+        Self {
+            text,
+            display,
+            evidence: Evidence::default(),
+        }
+    }
+
+    pub(crate) fn with_evidence(mut self, evidence: Evidence) -> Self {
+        self.evidence = evidence;
+        self
     }
 
     /// Finalize search freshness after the query without bypassing the display cap.
-    pub(crate) fn set_index_warning(&mut self, warning: Option<String>) {
-        if let Some(mut display) = self.display.take() {
-            display["indexWarning"] = warning.map_or(Value::Null, Value::String);
-            let mut limit = BoundedWriter {
-                inner: io::sink(),
-                written: 0,
-                max: MAX_DISPLAY_BYTES,
-            };
-            if serde_json::to_writer(&mut limit, &display).is_ok() {
-                self.display = Some(display);
-            }
-        }
+    #[cfg(test)]
+    pub(crate) fn set_index_warning(&mut self, warning: Option<&str>) {
+        self.display = self
+            .display
+            .take()
+            .and_then(|display| with_index_warning(display, warning));
     }
+}
+
+/// `display` with its `indexWarning` set, or `None` when the warning would put
+/// the display over its encoded cap. The native text never depends on it.
+pub(crate) fn with_index_warning(mut display: Value, warning: Option<&str>) -> Option<Value> {
+    display["indexWarning"] = warning.map_or(Value::Null, |warning| Value::String(warning.into()));
+    let mut limit = BoundedWriter {
+        inner: io::sink(),
+        written: 0,
+        max: MAX_DISPLAY_BYTES,
+    };
+    serde_json::to_writer(&mut limit, &display)
+        .is_ok()
+        .then_some(display)
 }
 
 #[derive(Serialize)]
@@ -161,10 +193,9 @@ struct Hit<'a> {
     language: Option<&'a str>,
     kind: Option<&'a str>,
     score: Option<f64>,
-    start_line: Option<u32>,
-    end_line: Option<u32>,
-    start_byte: Option<u32>,
-    end_byte: Option<u32>,
+    range: Option<&'a api::SourceRange>,
+    name_range: Option<&'a api::SourceRange>,
+    chunk: Option<&'a api::ChunkSpan>,
     snippet: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     expanded: Option<bool>,
@@ -174,8 +205,6 @@ struct Hit<'a> {
     snippet_end_line: Option<u32>,
     snippet_start_byte: Option<u32>,
     snippet_end_byte: Option<u32>,
-    focus_line: Option<u32>,
-    focus_byte: Option<u32>,
     codebase_id: Option<&'a str>,
     binding: Binding<'a>,
 }
@@ -223,10 +252,9 @@ impl<'a> Hit<'a> {
             language: hit.language.as_deref(),
             kind: (!hit.kind.is_empty()).then_some(hit.kind.as_str()),
             score: hit.score.is_finite().then_some(hit.score),
-            start_line: hit.line_start,
-            end_line: hit.line_end,
-            start_byte: hit.byte_start,
-            end_byte: hit.byte_end,
+            range: hit.range.as_ref(),
+            name_range: hit.name_range.as_ref(),
+            chunk: hit.chunk.as_ref(),
             snippet: Some(&hit.snippet),
             expanded: hit.expanded,
             expansion_reason: hit
@@ -236,8 +264,6 @@ impl<'a> Hit<'a> {
             snippet_end_line: hit.snippet_line_end,
             snippet_start_byte: hit.snippet_byte_start,
             snippet_end_byte: hit.snippet_byte_end,
-            focus_line: hit.focus_line,
-            focus_byte: hit.focus_byte,
             codebase_id: hit.codebase_id.as_deref(),
             binding,
         }
@@ -264,10 +290,9 @@ impl<'a> Hit<'a> {
             language: Some(&hit.language),
             kind: Some(&hit.kind),
             score: Some(f64::from(hit.score)),
-            start_line: Some(hit.line_start),
-            end_line: Some(hit.line_end),
-            start_byte: Some(hit.byte_start),
-            end_byte: Some(hit.byte_end),
+            range: Some(&hit.range),
+            name_range: Some(&hit.name_range),
+            chunk: None,
             snippet: None,
             expanded: None,
             expansion_reason: None,
@@ -275,8 +300,6 @@ impl<'a> Hit<'a> {
             snippet_end_line: None,
             snippet_start_byte: None,
             snippet_end_byte: None,
-            focus_line: None,
-            focus_byte: None,
             codebase_id: Some(&hit.codebase_id),
             binding: Binding {
                 state: "not-probed",

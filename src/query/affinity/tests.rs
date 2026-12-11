@@ -72,13 +72,27 @@ fn heading_query_keeps_sixteen_terms_and_caps_characters() {
 
 #[test]
 fn outline_names_drop_qualifiers_and_duplicates() {
+    // This test reads only the names. Each entry covers one line.
+    let at = |line: u32, column: u32| json!({"line": line, "column": column, "columnUtf16": column, "byte": 0});
+    let entry = |id: &str, line: u32, kind: &str, names: serde_json::Value| {
+        let mut entry = json!({
+            "chunkId": id, "kind": kind,
+            "nameRange": {"start": at(line, 1), "end": at(line, 2)},
+            "range": {"start": at(line, 1), "end": at(line + 1, 1)},
+        });
+        entry
+            .as_object_mut()
+            .unwrap()
+            .extend(names.as_object().unwrap().clone());
+        entry
+    };
     let outline: api::FileOutline = serde_json::from_value(json!({
         "path": "src/vmx.cpp",
         "entries": [
-            {"chunkId":"1","lineStart":1,"lineEnd":2,"kind":"function","symbol":"hv::vmx::launch"},
-            {"chunkId":"2","lineStart":3,"lineEnd":4,"kind":"block","symbol":null},
-            {"chunkId":"3","lineStart":5,"lineEnd":6,"kind":"function","symbol":"launch"},
-            {"chunkId":"4","lineStart":7,"lineEnd":8,"kind":"container","qualifiedSymbol":"hv::Vmcs"}
+            entry("1", 1, "function", json!({"symbol": "hv::vmx::launch"})),
+            entry("2", 3, "block", json!({"symbol": null})),
+            entry("3", 5, "function", json!({"symbol": "launch"})),
+            entry("4", 7, "container", json!({"qualifiedSymbol": "hv::Vmcs"})),
         ]
     }))
     .unwrap();

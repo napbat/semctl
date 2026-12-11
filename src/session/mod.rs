@@ -16,8 +16,10 @@ use std::{path::PathBuf, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 
-use crate::cli::Cli;
+use crate::cli::{Cli, Command};
+use crate::config::McpToolConfig;
 use crate::ipc::handshake::{SessionRequest, Token};
+use crate::mcp::profile::McpToolFlags;
 
 pub(crate) use credentials::{CredentialScope, CredentialSource};
 
@@ -94,6 +96,10 @@ pub(crate) struct SessionContext {
     pub(crate) tool_deadline: Duration,
     /// Whether this session wants the startup update check.
     pub(crate) update_check: bool,
+    /// The `semctl mcp --profile` and `--tools` flags.
+    pub(crate) tool_flags: McpToolFlags,
+    /// Where the session reads the `[mcp]` table of `config.toml`.
+    pub(crate) tool_config: ToolConfigSource,
 }
 
 /// One reading of the per-session environment variables.
@@ -151,6 +157,8 @@ impl SessionContext {
             resync_secs: clamp_resync_secs(request.resync_secs),
             tool_deadline: tool_deadline_from_secs(request.tool_deadline_secs),
             update_check: request.update_check,
+            tool_flags: request.tool_flags,
+            tool_config: ToolConfigSource::ConfigFile,
         })
     }
 
@@ -168,6 +176,13 @@ impl SessionContext {
             resync_secs: None,
             tool_deadline: Duration::from_secs(DEFAULT_TOOL_DEADLINE_SECS),
             update_check: false,
+            tool_flags: McpToolFlags::default(),
+            // A test session serves every tool unless the test selects a
+            // profile itself.
+            tool_config: ToolConfigSource::Fixed(McpToolConfig {
+                profile: Some("full".into()),
+                tools: None,
+            }),
         }
     }
 
@@ -190,7 +205,19 @@ impl SessionContext {
                 environment.tool_deadline_secs.as_deref(),
             )),
             update_check: update_check_enabled(environment.update_check.as_deref()),
+            tool_flags: match &cli.command {
+                Command::Mcp(flags) => flags.clone(),
+                _ => McpToolFlags::default(),
+            },
+            tool_config: ToolConfigSource::ConfigFile,
         }
+    }
+
+    /// This context with the tool flags of `semctl mcp`. The command runner
+    /// takes the flags out of the command line before the session starts.
+    pub(crate) fn with_tool_flags(mut self, flags: McpToolFlags) -> Self {
+        self.tool_flags = flags;
+        self
     }
 }
 
@@ -218,6 +245,34 @@ impl SessionRequest {
             resync_secs: context.resync_secs,
             tool_deadline_secs: Some(context.tool_deadline.as_secs()),
             update_check: context.update_check,
+            tool_flags: context.tool_flags.clone(),
+        }
+    }
+}
+
+/// Where a session reads the `[mcp]` table of `config.toml`.
+#[derive(Debug, Clone)]
+pub(crate) enum ToolConfigSource {
+    /// The config file of this configuration directory. The daemon shares
+    /// that directory with its clients, so a session reads the same file
+    /// whether it runs in a daemon or alone.
+    ConfigFile,
+    /// A fixed table, so that a test never reads the config file of the
+    /// person who runs it.
+    #[cfg(test)]
+    Fixed(McpToolConfig),
+}
+
+impl ToolConfigSource {
+    /// Read the `[mcp]` table. The file read runs on a blocking thread.
+    pub(crate) async fn load(&self) -> Result<McpToolConfig> {
+        match self {
+            Self::ConfigFile => tokio::task::spawn_blocking(crate::config::load)
+                .await
+                .context("wait for the config read")?
+                .map(|config| config.mcp),
+            #[cfg(test)]
+            Self::Fixed(config) => Ok(config.clone()),
         }
     }
 }
@@ -269,13 +324,14 @@ mod tests {
         tool_deadline_from_secs, update_check_enabled,
     };
     use crate::cli::{Cli, Command};
+    use crate::mcp::profile::McpToolFlags;
 
     fn cli(server: Option<&str>, tenant: Option<&str>, codebase: Option<&str>) -> Cli {
         Cli {
             server: server.map(str::to_string),
             tenant: tenant.map(str::to_string),
             codebase: codebase.map(str::to_string),
-            command: Command::Mcp,
+            command: Command::Mcp(McpToolFlags::default()),
         }
     }
 
@@ -468,6 +524,10 @@ mod tests {
             resync_secs: Some(15),
             tool_deadline_secs: Some(40),
             update_check: false,
+            tool_flags: McpToolFlags {
+                profile: Some("standard".into()),
+                tools: vec!["-grep".into()],
+            },
         }
     }
 
@@ -483,6 +543,11 @@ mod tests {
         assert_eq!(context.resync_secs, Some(15));
         assert_eq!(context.tool_deadline, Duration::from_secs(40));
         assert!(!context.update_check);
+        assert_eq!(context.tool_flags.profile.as_deref(), Some("standard"));
+        assert_eq!(context.tool_flags.tools, ["-grep"]);
+        // The flags cross the wire unchanged in both directions.
+        let round_trip = SessionRequest::from_context(&context);
+        assert_eq!(round_trip.tool_flags, context.tool_flags);
         match context.credentials {
             CredentialSource::Invocation(secret) => assert_eq!(secret.expose(), "wire-token"),
             CredentialSource::Stored => panic!("the attach token must authorize this session"),

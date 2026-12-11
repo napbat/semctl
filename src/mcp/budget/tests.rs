@@ -6,25 +6,17 @@
 //! `call_tool` together. A test that needs a socket uses the real clock. The
 //! others run on a paused clock and take no real time.
 
-use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::Duration;
 
-use rmcp::ServiceExt;
 use rmcp::model::{CallToolResult, Content};
 use serde_json::{Value, json};
-use tokio::io::{
-    AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines, ReadHalf, WriteHalf,
-};
 use tokio::time::Instant;
 
-use super::{CallBudget, call_budget, deadline_result, tool_op};
+use super::{CallBudget, call_budget, deadline_result};
 use crate::client::Client;
 use crate::client::stub::{Reply, Stub};
-use crate::engine::Engine;
-use crate::engine::coordinator::IdleReconciler;
-use crate::mcp::{DIRECT_EDIT_TOOLS, McpServer, tools};
-use crate::session::SessionContext;
+use crate::mcp::test_host::{Host, server_with, text_of, texts_of};
+use crate::mcp::{envelope, registry, tools};
 
 /// The clock rounds a timer up to the next millisecond.
 const TIMER_SLACK: Duration = Duration::from_millis(50);
@@ -35,8 +27,18 @@ const DEADLINE: Duration = Duration::from_secs(25);
 fn every_edit_tool_gets_an_unbounded_budget() {
     let now = Instant::now();
 
-    for tool in DIRECT_EDIT_TOOLS {
-        assert_eq!(call_budget(tool, now, DEADLINE).deadline(), None, "{tool}");
+    for spec in registry::TOOLS {
+        let expected = if spec.unbounded() {
+            None
+        } else {
+            Some(now + DEADLINE)
+        };
+        assert_eq!(
+            call_budget(spec.name, now, DEADLINE).deadline(),
+            expected,
+            "{}",
+            spec.name
+        );
     }
 }
 
@@ -47,7 +49,8 @@ fn every_other_registered_tool_gets_the_call_deadline() {
 
     let mut bounded = 0;
     for tool in router.list_all() {
-        if DIRECT_EDIT_TOOLS.contains(&tool.name.as_ref()) {
+        let spec = registry::spec(&tool.name).expect("every routed tool is registered");
+        if spec.unbounded() {
             continue;
         }
         let budget = call_budget(&tool.name, now, DEADLINE);
@@ -58,36 +61,16 @@ fn every_other_registered_tool_gets_the_call_deadline() {
 }
 
 #[test]
-fn the_indexing_tool_is_bounded_like_a_read_tool() {
+fn the_indexing_tool_and_an_unknown_name_are_bounded_like_a_read_tool() {
     let now = Instant::now();
 
-    assert_eq!(
-        call_budget("index_codebase", now, DEADLINE).deadline(),
-        Some(now + DEADLINE)
-    );
-}
-
-/// A misspelled name in the edit list would give an edit tool a deadline.
-#[test]
-fn the_edit_list_names_only_registered_tools() {
-    let router = tools::router();
-
-    for tool in DIRECT_EDIT_TOOLS {
-        assert!(
-            router.get(tool).is_some(),
-            "{tool} is not a registered tool"
+    for name in ["index_codebase", "no_such_tool"] {
+        assert_eq!(
+            call_budget(name, now, DEADLINE).deadline(),
+            Some(now + DEADLINE),
+            "{name}"
         );
     }
-}
-
-#[test]
-fn every_registered_tool_resolves_to_its_own_static_name() {
-    let router = tools::router();
-
-    for tool in router.list_all() {
-        assert_eq!(tool_op(&router, &tool.name), tool.name.as_ref());
-    }
-    assert_eq!(tool_op(&router, "no_such_tool"), "tool call");
 }
 
 #[tokio::test(start_paused = true)]
@@ -163,107 +146,6 @@ fn the_deadline_result_is_an_error_result_that_names_the_deadline() {
         "find_definition failed: no answer within the 25 s call deadline\n\
          next: use local Read/Grep for this request."
     );
-}
-
-/// The text of the first content block of a `CallToolResult`.
-fn text_of(result: &Value) -> &str {
-    result["content"][0]["text"]
-        .as_str()
-        .expect("the result carries text")
-}
-
-/// A server with no codebase binding, for one session whose call deadline is
-/// `tool_deadline`.
-fn server_with(base: Client, tool_deadline: Duration) -> McpServer {
-    let mut context = SessionContext::for_test();
-    context.tool_deadline = tool_deadline;
-    McpServer::with_parts(
-        context,
-        base,
-        PathBuf::from("launch"),
-        true,
-        Engine::for_test(Arc::new(IdleReconciler)),
-    )
-}
-
-/// An MCP host over an in-memory pipe, speaking JSON-RPC lines to a server.
-struct Host {
-    write: WriteHalf<DuplexStream>,
-    read: Lines<BufReader<ReadHalf<DuplexStream>>>,
-    next_id: u64,
-}
-
-impl Host {
-    /// Start `server` and complete the MCP handshake.
-    async fn connect(server: McpServer) -> Self {
-        let (host_end, server_end) = tokio::io::duplex(1 << 16);
-        tokio::spawn(async move {
-            let running = server.serve(server_end).await.expect("serve the session");
-            let _ = running.waiting().await;
-        });
-        let (read, write) = tokio::io::split(host_end);
-        let mut host = Self {
-            write,
-            read: BufReader::new(read).lines(),
-            next_id: 0,
-        };
-        let id = host
-            .start(
-                "initialize",
-                json!({
-                    "protocolVersion": "2025-03-26",
-                    "capabilities": {},
-                    "clientInfo": {"name": "test-host", "version": "0"},
-                }),
-            )
-            .await;
-        host.response(id).await;
-        host.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
-            .await;
-        host
-    }
-
-    async fn send(&mut self, message: &Value) {
-        let mut line = message.to_string();
-        line.push('\n');
-        self.write
-            .write_all(line.as_bytes())
-            .await
-            .expect("write to the server");
-    }
-
-    /// Send a request and return its id without waiting for the answer.
-    async fn start(&mut self, method: &str, params: Value) -> u64 {
-        self.next_id += 1;
-        let id = self.next_id;
-        self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
-            .await;
-        id
-    }
-
-    /// Read until the answer to request `id` arrives. Return its `result`.
-    async fn response(&mut self, id: u64) -> Value {
-        loop {
-            let line = self
-                .read
-                .next_line()
-                .await
-                .expect("read from the server")
-                .expect("the server closed before it answered");
-            let message: Value = serde_json::from_str(&line).expect("a JSON-RPC line");
-            if message["id"] == id {
-                assert!(message.get("error").is_none(), "{message}");
-                return message["result"].clone();
-            }
-        }
-    }
-
-    async fn call_tool(&mut self, name: &str, arguments: Value) -> Value {
-        let id = self
-            .start("tools/call", json!({"name": name, "arguments": arguments}))
-            .await;
-        self.response(id).await
-    }
 }
 
 #[tokio::test]
@@ -454,16 +336,6 @@ async fn the_binding_a_server_keeps_never_carries_a_call_deadline_or_record() {
     );
 }
 
-/// The texts of all content blocks of a `CallToolResult`.
-fn texts_of(result: &Value) -> Vec<&str> {
-    result["content"]
-        .as_array()
-        .expect("the result carries content")
-        .iter()
-        .map(|block| block["text"].as_str().expect("a text block"))
-        .collect()
-}
-
 /// The daemon serves a session through the same `serve` call as this test, so
 /// the note reaches an agent of the shared daemon too.
 #[tokio::test]
@@ -497,7 +369,11 @@ async fn a_tool_result_notes_the_partial_graph_answers_of_its_own_call_only() {
 #[tokio::test]
 async fn graph_warnings_preserve_the_original_model_content_and_native_display() {
     let graph = r#"{"nodes":[{"domainId":"code","id":"a","score":1.0,"path":"src/lib.rs",
-        "lineStart":1,"lineEnd":1,"kind":"function","symbol":"a","snippet":"fn a() {}"}],"edges":[]}"#;
+        "range":{"start":{"line":1,"column":1,"columnUtf16":1,"byte":0},
+                 "end":{"line":1,"column":10,"columnUtf16":10,"byte":9}},
+        "nameRange":{"start":{"line":1,"column":4,"columnUtf16":4,"byte":3},
+                     "end":{"line":1,"column":5,"columnUtf16":5,"byte":4}},
+        "kind":"function","symbol":"a","snippet":"fn a() {}"}],"edges":[]}"#;
     let stub = Stub::serve(vec![
         Reply::partial("providers-unavailable", "none", graph),
         Reply::ok(graph),
@@ -535,8 +411,20 @@ async fn a_pending_partial_answer_notes_that_a_later_call_can_return_more() {
         .await
         .expect("the partial answer is a success");
 
-    let failed = budget.with_partial_notes(CallToolResult::error(vec![Content::text("failed")]));
-    let noted = budget.with_partial_notes(CallToolResult::success(vec![Content::text("refs")]));
+    let record = budget.take_record();
+    let partial = budget.take_partial_answers();
+    let failed = envelope::finish(
+        CallToolResult::error(vec![Content::text("failed")]),
+        &record,
+        &partial,
+        None,
+    );
+    let noted = envelope::finish(
+        CallToolResult::success(vec![Content::text("refs")]),
+        &record,
+        &partial,
+        None,
+    );
 
     let noted = serde_json::to_value(noted).expect("serialize the result");
     assert_eq!(
@@ -547,6 +435,7 @@ async fn a_pending_partial_answer_notes_that_a_later_call_can_return_more() {
              missing part, so a later call can return more"
         ]
     );
+    assert_eq!(noted["_meta"]["semctlFreshness"]["complete"], false);
     let failed = serde_json::to_value(failed).expect("serialize the result");
     assert_eq!(
         texts_of(&failed),

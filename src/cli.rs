@@ -75,12 +75,27 @@ pub enum Command {
     #[command(subcommand)]
     Inspect(commands::inspect::InspectCommand),
 
-    /// Wire semctl into your AI coding tools (Claude Code, Codex CLI, Oh My Pi).
-    /// Interactive by default — the checklist shows the current wiring; check a
-    /// tool to install it, uncheck to remove it. Scriptable:
-    /// `semctl install claude`, `semctl install omp`, `--all`, or `--none`.
+    /// Wire semctl into your AI coding tools (Claude Code, Codex CLI, Oh My Pi,
+    /// Cursor, VS Code, `OpenCode`, GitHub Copilot CLI). Interactive by default —
+    /// the checklist shows the current wiring; check a tool to install it,
+    /// uncheck to remove it. Scriptable: `semctl install claude`,
+    /// `semctl install cursor`, `--all`, or `--none`.
     #[command(alias = "setup")]
     Install(commands::install::InstallArgs),
+
+    /// Agent host helpers: `print-config <host>` prints the MCP server entry for
+    /// any MCP host.
+    #[command(subcommand)]
+    Agents(commands::agents::AgentsCommand),
+
+    /// Check this installation: the login, and for each agent host its
+    /// integration state, tool profile, and tool count.
+    Doctor,
+
+    /// The agent-context block of AGENTS.md or CLAUDE.md: `write` renders it
+    /// from the index.
+    #[command(subcommand)]
+    Context(commands::context::ContextCommand),
 
     /// Update the `semctl` binary and refresh each installed agent integration.
     /// Cross-platform (Windows / macOS / Linux). This does not add or remove an
@@ -95,8 +110,10 @@ pub enum Command {
     /// Run as an MCP stdio server — exposes the code-retrieval tools to an
     /// editor / agent (Claude Code, etc.). Launched by the host, not run
     /// interactively; reads auth from the credentials file (`semctl auth login`
-    /// first). Speaks JSON-RPC over stdin/stdout — don't redirect them.
-    Mcp,
+    /// first). Speaks JSON-RPC over stdin/stdout — don't redirect them. The
+    /// tool set follows the client unless `--profile`, `--tools`, or the
+    /// `[mcp]` table of config.toml selects one.
+    Mcp(crate::mcp::profile::McpToolFlags),
 
     /// The shared local daemon: `status`, `stop`. One daemon serves every
     /// `semctl mcp` session of this user and configuration directory.
@@ -105,7 +122,8 @@ pub enum Command {
 
     /// Claude Code / Codex hook and OMP extension entry point: reads a hook event
     /// as JSON on stdin and emits prompt/session context when the repo is indexed.
-    /// Invoked by the packaged integration, not run by hand.
+    /// Invoked by the packaged integration, not run by hand. `semctl hook stats`
+    /// summarizes a `SEMCTX_HOOK_TRACE` file.
     #[command(hide = true)]
     Hook(commands::hook::HookArgs),
 }
@@ -115,7 +133,7 @@ impl Cli {
         // Take the subcommand out so the remaining `Cli` (which carries
         // the global flags every subcommand reads) can be borrowed
         // immutably alongside the moved subcommand args.
-        let command = std::mem::replace(&mut self.command, Command::Mcp);
+        let command = std::mem::replace(&mut self.command, Command::Upgrade);
 
         match command {
             Command::Auth(cmd) => commands::auth::run(cmd, &self).await,
@@ -130,6 +148,11 @@ impl Cli {
                     .await
                     .context("installation task failed")?
             }
+            Command::Agents(cmd) => commands::agents::run(&cmd),
+            Command::Doctor => tokio::task::spawn_blocking(commands::doctor::run)
+                .await
+                .context("doctor task failed")?,
+            Command::Context(cmd) => commands::context::run(cmd, &self).await,
             Command::Upgrade => commands::upgrade::run(&self).await,
             Command::Uninstall(args) => {
                 tokio::task::spawn_blocking(move || commands::install::run_uninstall(&args))
@@ -137,7 +160,7 @@ impl Cli {
                     .context("uninstallation task failed")?;
                 Ok(())
             }
-            Command::Mcp => crate::mcp::run(&self).await,
+            Command::Mcp(flags) => crate::mcp::run(&self, flags).await,
             Command::Daemon(cmd) => commands::daemon::run(cmd).await,
             Command::Hook(args) => commands::hook::run(args, &self).await,
         }

@@ -3,17 +3,24 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { DescribeContext, NativeNode } from "./native-node";
 import type { NativeHost } from "./native-host";
-import { InspectorCard, SemctlInspector, createInspectorRenderer, identityBadge, readDisplay, snippetWindow, type Display, type Hit, type InspectorResult } from "./inspector";
+import { InspectorCard, SemctlInspector, createInspectorRenderer, identityBadge, readDisplay, snippetWindow, type ChunkSpan, type Display, type Hit, type InspectorResult, type SourceRange } from "./inspector";
+import { anchor } from "./source-location";
 import { strengths } from "./graph-data/matches.js";
 import { GraphInspector } from "./graph";
 import { resultGraph } from "./result-graph";
 import { matchScoreIndicator } from "./match-indicators";
 import { asNativeElement } from "./native-elements";
 
+const at = (line: number, column: number, byte: number) => ({ line, column, columnUtf16: column, byte });
+/** The name `main` on `line`, at character column 10. */
+const name = (line: number, byte = 109): SourceRange => ({ start: at(line, 10, byte), end: at(line, 14, byte + 4) });
+/** A chunk match without columns. */
+const chunkOnly = (lineStart: number, lineEnd: number): { range: null; nameRange: null; chunk: ChunkSpan } =>
+	({ range: null, nameRange: null, chunk: { lineStart, lineEnd, byteStart: 100, byteEnd: 120 } });
 function match(overrides: Partial<Hit> = {}): Hit {
 	return { path: "src/main.ts", symbol: "main", qualifiedName: "app.main", language: "typescript", kind: "function", score: 2,
-		startLine: 10, endLine: 11, startByte: 100, endByte: 120, snippet: "function main() {\n}",
-		snippetStartLine: 10, snippetEndLine: 11, snippetStartByte: 100, snippetEndByte: 120, focusLine: 10, focusByte: 100,
+		range: { start: at(10, 1, 100), end: at(11, 2, 120) }, nameRange: name(10), chunk: null, snippet: "function main() {\n}",
+		snippetStartLine: 10, snippetEndLine: 11, snippetStartByte: 100, snippetEndByte: 120,
 		codebaseId: "cb", binding: { state: "bound", reason: null }, ...overrides };
 }
 function search(rows: Hit[] = [match()], query = "find main"): Extract<Display, { kind: "search" }> {
@@ -82,7 +89,10 @@ describe("bounded semctl display carrier", () => {
 		for (const payload of [undefined, {}, { ...search(), version: 2 }, { ...search(), identity: null },
 			{ ...search(), hits: [{ ...match(), binding: { state: "wrong", reason: null } }] },
 			search([match({ snippet: "x".repeat(32 * 1024) })]), search(Array.from({ length: 33 }, () => match())),
-			search([match({ score: Number.NaN })]), search([match({ startByte: -1 })]),
+			search([match({ score: Number.NaN })]), search([match({ range: { start: at(10, 1, -1), end: at(11, 2, 120) } })]),
+			search([match({ nameRange: { start: at(0, 10, 109), end: at(10, 14, 113) } })]),
+			search([match({ range: { start: at(10, 1, 120), end: at(10, 1, 100) } })]),
+			search([match({ chunk: { lineStart: 12, lineEnd: 11, byteStart: 0, byteEnd: 1 } })]),
 			search([match({ snippet: "中".repeat(12_000) })])]) expect(readDisplay(payload, "search_codebase")).toBeUndefined();
 		expect(readDisplay(search(), "read_source")).toBeUndefined();
 		expect(readDisplay(search(), "find_definition")).toBeUndefined();
@@ -90,13 +100,21 @@ describe("bounded semctl display carrier", () => {
 		expect(readDisplay(cyclic, "search_codebase")).toBeUndefined();
 	});
 	test("retains raw nullable and zero line coordinates but never invents numbering or focus", () => {
-		expect(readDisplay(search([match({ path: null, codebaseId: null, startLine: 0 })]), "search_codebase")).toBeDefined();
+		expect(readDisplay(search([match({ path: null, codebaseId: null, range: null, nameRange: null })]), "search_codebase")).toBeDefined();
 		expect(snippetWindow(match())).toMatchObject({ start: 10, end: 11, focus: 10 });
 		expect(snippetWindow(match({ snippetStartLine: 0 }))).toBeUndefined();
 		expect(snippetWindow(match({ snippetEndLine: null }))).toBeUndefined();
 		expect(snippetWindow(match({ snippet: "one line" }))).toBeUndefined();
-		expect(snippetWindow(match({ focusLine: 999 }))?.focus).toBeUndefined();
-		expect(snippetWindow(match({ focusByte: 999 }))?.focus).toBeUndefined();
+		expect(snippetWindow(match({ nameRange: name(999) }))?.focus).toBeUndefined();
+		expect(snippetWindow(match({ nameRange: name(10, 999) }))?.focus).toBeUndefined();
+	});
+	test("locations print the character column of the name or the occurrence, and chunk lines otherwise", () => {
+		// `fn 😀é()`: the emoji is one character but two UTF-16 units, so column 5 is UTF-16 column 6.
+		const emoji: SourceRange = { start: { line: 3, column: 5, columnUtf16: 6, byte: 7 }, end: { line: 3, column: 6, columnUtf16: 7, byte: 9 } };
+		expect(anchor(match({ nameRange: emoji }))).toBe(":3:5");
+		expect(anchor(match({ nameRange: null, range: emoji }))).toBe(":3:5");
+		expect(anchor(match(chunkOnly(11, 12)))).toBe(":11-12");
+		expect(anchor(match({ nameRange: null, range: null }))).toBe("");
 	});
 	test("normalizes nonnegative sets by ratio and signed sets by range, preserving ties and raw scores", () => {
 		const values = (scores: (number | null)[]) => strengths(scores.map(score => match({ score })));
@@ -145,10 +163,10 @@ describe("returned match graph", () => {
 		for (const hits of [[], [match()], [match(), match()], [match({ path: null }), match({ path: null, symbol: "other" })]]) {
 			expect(resultGraph(search(hits))).toBeUndefined();
 		}
-		expect(resultGraph(search([match(), match({ startLine: 20, startByte: 200 })]))?.edges).toHaveLength(2);
+		expect(resultGraph(search([match(), match({ nameRange: name(20, 200) })]))?.edges).toHaveLength(2);
 	});
 	test("keeps identical paths from different codebases separate and connects only file membership", () => {
-		const hits = [match(), match({ startLine: 20, startByte: 200 }), match({ codebaseId: "other" }), match({ path: null })];
+		const hits = [match(), match({ nameRange: name(20, 200) }), match({ codebaseId: "other" }), match({ path: null })];
 		const graph = resultGraph({ version: 1, identity: search().identity, kind: "batch", symbols: [{ symbol: "main", hits }] })!;
 		expect(graph.roots).toHaveLength(3);
 		expect(graph.edges).toHaveLength(3);
@@ -561,7 +579,7 @@ describe("standalone analysis results", () => {
 
 	test("renders full selected source in native code and plain native text without changing the feed preview", () => {
 		const snippet = Array.from({ length: 30 }, (_, i) => `returned line ${i + 1}`).join("\n");
-		const payload = search([match({ snippet, snippetStartLine: 100, snippetEndLine: 129, focusLine: 120 })]);
+		const payload = search([match({ snippet, snippetStartLine: 100, snippetEndLine: 129, nameRange: name(120) })]);
 		const view = new SemctlInspector(payload, () => {}, undefined, "", "body", "overview");
 		expect(nodes(view.describe(native)).some(n => n.k === "code")).toBe(false);
 		view.handlePageKey("confirm");
@@ -629,7 +647,7 @@ describe("native provenance presentation", () => {
 	});
 	test("bounds search around verified focus and read_source from its first line without changing raw results", () => {
 		const lines = Array.from({ length: 40 }, (_, i) => `line ${i + 1}\n`), sourceText = lines.join("");
-		const payload = search([match({ snippet: sourceText, snippetStartLine: 100, snippetEndLine: 139, focusLine: 129 })]);
+		const payload = search([match({ snippet: sourceText, snippetStartLine: 100, snippetEndLine: 139, nameRange: name(129) })]);
 		const before = JSON.stringify(payload), view = new SemctlInspector(payload, () => {});
 		activate(view, "hit-0");
 		expect(nodes(view.describe(native)).find(n => n.k === "code")?.p).toMatchObject({
@@ -644,7 +662,7 @@ describe("native provenance presentation", () => {
 		expect(JSON.stringify(source)).toBe(sourceBefore);
 	});
 	test.each(["first\nlast\n", "first\r\nlast\r\n", "first\n\n"])("a terminating line break does not invent another numbered line: %j", snippet => {
-		const view = new SemctlInspector(search([match({ snippet, snippetStartLine: 10, snippetEndLine: 11, focusLine: 10 })]), () => {});
+		const view = new SemctlInspector(search([match({ snippet, snippetStartLine: 10, snippetEndLine: 11, nameRange: name(10) })]), () => {});
 		activate(view, "hit-0");
 		const code = nodes(view.describe(native)).find(n => n.k === "code");
 		expect((code?.p?.text as string).split(/\r?\n/)).toEqual(snippet.startsWith("first\n\n") ? ["first", ""] : ["first", "last"]);
@@ -781,7 +799,7 @@ describe("native provenance presentation", () => {
 			const view = new SemctlInspector(payload, () => {});
 			const described = view.describe(native);
 			const filenames = nodes(described).filter(node => node.p?.role === "semctl.match.path");
-			expect(filenames.map(textContent)).toEqual(paths.map(path => `${path}:10–11`));
+			expect(filenames.map(textContent)).toEqual(paths.map(path => `${path}:10:10`));
 			expect(hrefs(described)).toHaveLength(paths.length);
 			for (const [index, href] of hrefs(described).entries()) {
 				expect(fileURLToPath(href)).toBe(resolve(payload.identity.localRoot!, paths[index]));
@@ -823,7 +841,7 @@ describe("native provenance presentation", () => {
 	test("source range highlighting clips to the returned snippet and preserves context", () => {
 		const snippet = "before\nfirst match\nsecond match\nafter\nlast";
 		const view = new SemctlInspector(search([match({ snippet, snippetStartLine: 10, snippetEndLine: 14,
-			startLine: 11, endLine: 12, focusLine: null, focusByte: null,
+			...chunkOnly(11, 12),
 			binding: { state: "not-probed", reason: null } })]), () => {});
 		activate(view, "hit-0");
 		expect(nodes(view.describe(native)).find(node => node.k === "code")?.p).toMatchObject({
@@ -831,15 +849,15 @@ describe("native provenance presentation", () => {
 		});
 		for (const range of [[5, 11], [13, 20]] as const) {
 			const hit = match({ snippet, snippetStartLine: 10, snippetEndLine: 14,
-				startLine: range[0], endLine: range[1], focusLine: null, focusByte: null });
+				...chunkOnly(range[0], range[1]) });
 			expect(snippetWindow(hit)?.mark).toEqual([Math.max(10, range[0]), Math.min(14, range[1])]);
 		}
 	});
 	test("invalid or absent match coordinates never create source highlights", () => {
 		for (const overrides of [
-			{ focusLine: 99 }, { focusByte: 999 }, { snippetStartLine: 0 },
-			{ snippetEndLine: 99 }, { focusLine: null, startLine: null },
-			{ focusLine: null, startLine: 99, endLine: 100 },
+			{ nameRange: name(99) }, { nameRange: name(10, 999) }, { snippetStartLine: 0 },
+			{ snippetEndLine: 99 }, { range: null, nameRange: null, chunk: null },
+			chunkOnly(99, 100),
 		]) {
 			const view = new SemctlInspector(search([match(overrides)]), () => {});
 			activate(view, "hit-0");
@@ -861,7 +879,7 @@ describe("native provenance presentation", () => {
 	});
 	test("whole-tool expansion reveals complete open-match snippets without opening other matches", () => {
 		const snippet = Array.from({ length: 40 }, (_, index) => `snippet line ${index + 1}`).join("\n");
-		const value = result(search([match({ snippet, snippetStartLine: 100, snippetEndLine: 139, focusLine: 129 }),
+		const value = result(search([match({ snippet, snippetStartLine: 100, snippetEndLine: 139, nameRange: name(129) }),
 			match({ path: "src/other.ts" })]));
 		const r = renderer(), view = component(r, value);
 		activate(view, "hit-0");

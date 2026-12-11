@@ -4,6 +4,7 @@
 //! never elect and never spawn: asking a daemon that is not there is an
 //! answer, not a reason to start one.
 
+use std::path::Path;
 use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow};
@@ -46,6 +47,23 @@ pub(crate) async fn stop() -> Result<()> {
         ack.pid, ack.version
     );
     Ok(())
+}
+
+/// The indexable files of the checkout at `root` named `file_name`, from the
+/// scan cache of the running daemon. `None` when no daemon runs, when it does
+/// not keep that checkout, or when it has not scanned it yet. The caller then
+/// asks the server instead. A failure here is an absent answer, never an
+/// error: the only caller is an advisory hook.
+pub(crate) async fn indexed_paths(root: &Path, file_name: &str) -> Option<Vec<String>> {
+    let mut stream = open().await.ok()?;
+    let request = Request::indexed_paths(root.to_path_buf(), file_name);
+    let line = exchange(&mut stream, &request, "indexed-path")
+        .await
+        .map_err(|error| debug!(error = format!("{error:#}"), "no indexed-path answer"))
+        .ok()?;
+    serde_json::from_slice::<handshake::IndexedPaths>(&line)
+        .ok()?
+        .paths
 }
 
 /// Connect to this configuration's endpoint, without starting a daemon.

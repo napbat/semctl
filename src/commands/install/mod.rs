@@ -7,6 +7,8 @@
 //!
 //! Host-agnostic: add a host by implementing [`Host`] and registering it in
 //! [`hosts()`]. The picker and reconcile loop don't care which host they drive.
+//! A host that installs a marketplace plugin drives its own CLI; a host that
+//! reads one MCP file uses the shared config-file driver.
 
 use std::collections::HashSet;
 use std::io::IsTerminal;
@@ -19,10 +21,16 @@ use inquire::{InquireError, MultiSelect};
 use crate::config;
 use crate::term::{ok, print_hint, say, warn};
 
+mod config_file;
+mod host_cli;
 mod hosts;
+pub(crate) mod mcp_config;
 mod selfpath;
 
+use crate::mcp::profile::McpClient;
+use host_cli::is_on_path;
 use hosts::{ClaudeCode, Codex, Omp};
+use mcp_config::ConfigShape;
 use selfpath::BinaryRemoval;
 
 /// How this `semctl` binary got onto the machine — decides whether `upgrade`
@@ -96,6 +104,13 @@ pub trait Host {
     fn id(&self) -> &'static str;
     /// Human label for the checklist.
     fn label(&self) -> &'static str;
+    /// The MCP client that this host presents in `initialize`. It decides the
+    /// default tool profile (see [`crate::mcp::profile`]).
+    fn client(&self) -> McpClient;
+    /// The format of the host's MCP server configuration.
+    fn config_shape(&self) -> ConfigShape;
+    /// Where the host reads the MCP server configuration, for a person.
+    fn config_location(&self) -> String;
     /// Current wiring state. `Unavailable` means we can't manage it on this
     /// machine (e.g. the host's own CLI isn't installed); the picker greys it out
     /// and reconcile falls back to printing [`Host::manual_install_hint`].
@@ -134,9 +149,18 @@ pub enum HostStatus {
     Unavailable(String),
 }
 
-/// The registry. Append a host here and the rest of the command picks it up.
-fn hosts() -> Vec<Box<dyn Host>> {
-    vec![Box::new(ClaudeCode), Box::new(Codex), Box::new(Omp)]
+/// The registry. Append a host here and the rest of the command picks it up:
+/// install, uninstall, `semctl agents print-config`, and `semctl doctor`.
+pub(crate) fn hosts() -> Vec<Box<dyn Host>> {
+    vec![
+        Box::new(ClaudeCode),
+        Box::new(Codex),
+        Box::new(Omp),
+        Box::new(hosts::cursor()),
+        Box::new(hosts::vscode()),
+        Box::new(hosts::opencode()),
+        Box::new(hosts::copilot_cli()),
+    ]
 }
 
 /// Refresh every integration that is already installed.
@@ -573,6 +597,18 @@ mod tests {
 
         fn label(&self) -> &'static str {
             self.id
+        }
+
+        fn client(&self) -> McpClient {
+            McpClient::Other
+        }
+
+        fn config_shape(&self) -> ConfigShape {
+            ConfigShape::McpServers
+        }
+
+        fn config_location(&self) -> String {
+            "test".into()
         }
 
         fn status(&self) -> Result<HostStatus> {

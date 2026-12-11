@@ -363,6 +363,7 @@ mod tests {
                 resync_secs: None,
                 tool_deadline_secs: None,
                 update_check: true,
+                tool_flags: crate::mcp::profile::McpToolFlags::default(),
             },
         )
     }

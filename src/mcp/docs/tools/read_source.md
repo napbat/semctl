@@ -1,6 +1,1 @@
-Read a revision-pinned source line or byte range from the content plane. A
-supplied revision is a strong content hash and stale hashes are rejected. When
-the bound local file has the same verified hash, the returned window is read
-locally; otherwise the server copy is authoritative. Use this for indexed
-codebases that are not checked out locally or for revision-pinned evidence.
-Use host Read for current working-tree bytes at a known local path.
+Read a line or byte range of an indexed file from the server, optionally pinned to a content `revision`. Returns the text and its content hash. A stale revision fails. When the local file has the same hash, the text comes from disk. Use host Read for current bytes of a local file.

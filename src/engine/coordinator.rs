@@ -323,6 +323,16 @@ impl CheckoutCoordinator {
         &self.root
     }
 
+    /// The indexable files of the last scan named `file_name`. See
+    /// [`SyncCache::indexable_named`]. A reconcile in progress holds the
+    /// cache, so the answer is `None` instead of a wait.
+    pub(crate) fn indexable_named(&self, file_name: &str, limit: usize) -> Option<Vec<String>> {
+        self.cache
+            .try_lock()
+            .ok()?
+            .indexable_named(file_name, limit)
+    }
+
     /// The codebase this checkout is filed under.
     pub(crate) async fn codebase_id(&self) -> Option<String> {
         self.codebase_id.lock().await.clone()

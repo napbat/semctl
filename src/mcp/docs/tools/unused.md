@@ -1,3 +1,1 @@
-Return definitions with no resolved incoming references, the exact reason, and
-the graph-completeness caveat. Treat results conservatively when reflection,
-generated code, or unsupported languages may call the symbol.
+List definitions with no resolved incoming reference, one page at a time. Returns each definition with the reason and the graph-completeness caveat. Reflection, generated code, and other languages can still use a listed symbol.

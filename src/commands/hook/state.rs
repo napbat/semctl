@@ -61,6 +61,74 @@ pub struct NudgeState {
     /// Whether the current context segment already received the server manual.
     #[serde(default)]
     pub server_instructions_emitted: bool,
+    /// Caller counts of edited declarations, and the declarations that this
+    /// segment already heard about.
+    #[serde(default)]
+    pub edit_callers: EditCallers,
+}
+
+/// The caller count of one declaration, as `who-calls` answered it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CallerCount {
+    /// `codebase` and lookup name, joined by a NUL byte.
+    pub key: String,
+    /// Calls from other files.
+    pub callers: u32,
+    /// The other files that hold those calls.
+    pub files: u32,
+    /// A few call locations, as `path:line`.
+    pub sample: Vec<String>,
+    pub checked_at: u64,
+}
+
+/// Bounded caches of the `PostToolUse` edit notice.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EditCallers {
+    pub counts: Vec<CallerCount>,
+    /// `path#lookup` of each declaration whose callers this segment saw.
+    pub noted: Vec<String>,
+}
+
+/// How long a caller count stays usable. An edit rarely changes the callers
+/// in other files, and the index catches up within this time.
+const CALLER_COUNT_TTL_SECS: u64 = 300;
+const MAX_CALLER_COUNTS: usize = 32;
+const MAX_NOTED: usize = 64;
+
+impl EditCallers {
+    /// The cached count of `key`, if it is fresh at `now`.
+    pub fn count(&self, key: &str, now: u64) -> Option<&CallerCount> {
+        self.counts.iter().find(|count| {
+            count.key == key
+                && count.checked_at <= now
+                && now - count.checked_at < CALLER_COUNT_TTL_SECS
+        })
+    }
+
+    /// Store `count`, replacing an older count of its key. The oldest count
+    /// leaves first when the cache is full.
+    pub fn store(&mut self, count: CallerCount) {
+        self.counts.retain(|old| old.key != count.key);
+        self.counts.push(count);
+        if self.counts.len() > MAX_CALLER_COUNTS {
+            let excess = self.counts.len() - MAX_CALLER_COUNTS;
+            self.counts.drain(..excess);
+        }
+    }
+
+    /// Record that the session heard about `noted`. Returns `false` when it
+    /// already had.
+    pub fn note(&mut self, noted: &str) -> bool {
+        if self.noted.iter().any(|seen| seen == noted) {
+            return false;
+        }
+        self.noted.push(noted.to_string());
+        if self.noted.len() > MAX_NOTED {
+            let excess = self.noted.len() - MAX_NOTED;
+            self.noted.drain(..excess);
+        }
+        true
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -423,6 +491,56 @@ mod tests {
         assert_eq!(st.update_latest_version, "0.2.0");
         assert!(st.update_notice_emitted);
         assert!(!st.server_instructions_emitted);
+    }
+
+    #[test]
+    fn a_caller_count_expires_and_the_cache_stays_bounded() {
+        let mut cache = EditCallers::default();
+        cache.store(CallerCount {
+            key: "c\0run".into(),
+            callers: 3,
+            files: 2,
+            sample: vec!["src/main.rs:4".into()],
+            checked_at: 1_000,
+        });
+        assert_eq!(
+            cache.count("c\0run", 1_100).map(|count| count.callers),
+            Some(3)
+        );
+        assert!(
+            cache
+                .count("c\0run", 1_000 + CALLER_COUNT_TTL_SECS)
+                .is_none()
+        );
+        assert!(
+            cache.count("c\0run", 999).is_none(),
+            "a future stamp is stale"
+        );
+
+        for index in 0..(MAX_CALLER_COUNTS + 5) {
+            cache.store(CallerCount {
+                key: format!("c\0f{index}"),
+                checked_at: 1_000,
+                ..CallerCount::default()
+            });
+        }
+        assert_eq!(cache.counts.len(), MAX_CALLER_COUNTS);
+        assert!(
+            cache.count("c\0run", 1_100).is_none(),
+            "the oldest count left first"
+        );
+    }
+
+    #[test]
+    fn a_declaration_is_noted_once_per_segment() {
+        let mut state = NudgeState::default();
+        assert!(state.edit_callers.note("src/lib.rs#run"));
+        assert!(!state.edit_callers.note("src/lib.rs#run"));
+        state.reset_segment();
+        assert!(
+            state.edit_callers.note("src/lib.rs#run"),
+            "a new segment hears it again"
+        );
     }
 
     #[test]

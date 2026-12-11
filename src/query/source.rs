@@ -289,7 +289,28 @@ pub(super) fn verified_local_window(
     }
 }
 
-fn hit_coordinates(hit: &api::SearchHit) -> [(Option<usize>, Option<u32>); 5] {
+/// Every (byte, line) pair that a hit reports. An exclusive range end is the
+/// position of the byte after the range, so it can equal the file length.
+fn hit_coordinates(hit: &api::SearchHit) -> [(Option<usize>, Option<u32>); 8] {
+    let point =
+        |position: &api::SourcePosition| (Some(position.byte as usize), Some(position.line));
+    let none = (None, None);
+    let range = |range: Option<&api::SourceRange>| {
+        range.map_or([none, none], |range| {
+            [point(&range.start), point(&range.end)]
+        })
+    };
+    let [range_start, range_end] = range(hit.range.as_ref());
+    let [name_start, name_end] = range(hit.name_range.as_ref());
+    let [chunk_start, chunk_last] = hit.chunk.as_ref().map_or([none, none], |chunk| {
+        [
+            (Some(chunk.byte_start as usize), Some(chunk.line_start)),
+            (
+                chunk.byte_end.checked_sub(1).map(|n| n as usize),
+                Some(chunk.line_end),
+            ),
+        ]
+    });
     [
         (
             hit.snippet_byte_start.map(|n| n as usize),
@@ -301,22 +322,21 @@ fn hit_coordinates(hit: &api::SearchHit) -> [(Option<usize>, Option<u32>); 5] {
                 .map(|n| n as usize),
             hit.snippet_line_end,
         ),
-        (hit.byte_start.map(|n| n as usize), hit.line_start),
-        (
-            hit.byte_end
-                .and_then(|n| n.checked_sub(1))
-                .map(|n| n as usize),
-            hit.line_end,
-        ),
-        (hit.focus_byte.map(|n| n as usize), hit.focus_line),
+        range_start,
+        range_end,
+        name_start,
+        name_end,
+        chunk_start,
+        chunk_last,
     ]
 }
 
 /// Store only requested byte offsets, not every newline in a potentially large
 /// file. Sorted offsets share one forward pass; newline bytes belong to the
 /// preceding line, and the byte immediately after a newline starts the next.
+/// The file length is a valid offset: the end of a range that ends the file.
 fn requested_lines(bytes: &[u8], mut offsets: Vec<usize>) -> Vec<(usize, u32)> {
-    offsets.retain(|&offset| offset < bytes.len());
+    offsets.retain(|&offset| offset <= bytes.len());
     offsets.sort_unstable();
     offsets.dedup();
     let mut cursor = 0;
@@ -343,10 +363,12 @@ fn bind_hit_at_lines(hit: &api::SearchHit, bytes: &[u8], lines: &[(usize, u32)])
     if start >= end || bytes.get(start..end) != Some(hit.snippet.as_bytes()) {
         return HitSource::IndexedRangeMismatch;
     }
-    let (Some(location_start), Some(location_end)) = (hit.byte_start, hit.byte_end) else {
-        return HitSource::Unverified(
-            "snippet matches source but reported location has no byte range".into(),
-        );
+    let location = hit
+        .range
+        .map(|range| (range.start.byte, range.end.byte))
+        .or_else(|| hit.chunk.map(|chunk| (chunk.byte_start, chunk.byte_end)));
+    let Some((location_start, location_end)) = location else {
+        return HitSource::Unverified("snippet matches source but the hit reports no range".into());
     };
     if location_start >= location_end || (location_end as usize) > bytes.len() {
         return HitSource::IndexedRangeMismatch;
@@ -354,7 +376,7 @@ fn bind_hit_at_lines(hit: &api::SearchHit, bytes: &[u8], lines: &[(usize, u32)])
     for (offset, line) in hit_coordinates(hit) {
         match (offset, line) {
             (Some(offset), line) => {
-                if offset >= bytes.len()
+                if offset > bytes.len()
                     || line.is_some_and(|line| {
                         lines
                             .binary_search_by_key(&offset, |&(offset, _)| offset)
@@ -373,11 +395,6 @@ fn bind_hit_at_lines(hit: &api::SearchHit, bytes: &[u8], lines: &[(usize, u32)])
             }
             (None, None) => {}
         }
-    }
-    if hit.line_start.is_none() || hit.line_end.is_none() {
-        return HitSource::Unverified(
-            "snippet matches source but reported location has no line range".into(),
-        );
     }
     HitSource::Bound
 }
@@ -412,39 +429,52 @@ mod tests {
                 (4, 3),
                 (5, 3),
                 (6, 3),
-                (7, 4)
+                (7, 4),
+                (8, 4)
             ],
         );
-        assert_eq!(requested_lines(b"", vec![0, 1]), [] as [(usize, u32); 0]);
+        assert_eq!(requested_lines(b"", vec![0, 1]), [(0, 1)]);
+    }
+
+    /// A position whose column is the byte column plus 1. Binding reads only
+    /// lines and bytes, so the column does not need to count characters.
+    fn at(line: u32, byte: usize) -> api::SourcePosition {
+        let byte = u32::try_from(byte).unwrap();
+        api::SourcePosition {
+            line,
+            column: byte + 1,
+            column_utf16: byte + 1,
+            byte,
+        }
+    }
+
+    fn span(start: api::SourcePosition, end: api::SourcePosition) -> api::SourceRange {
+        api::SourceRange { start, end }
     }
 
     #[test]
     fn same_file_hits_share_correct_coordinates_across_distinct_newline_boundaries() {
         let source = "a\r\n\nβ\nz";
+        // The range end is exclusive: its line is the line of the byte after
+        // the range, which is the next line after a newline.
         let specifications = [
-            ("a\r\n", 0, 3, 1, 1, 0, 3, 1, 1, 2, 1),
-            ("\nβ\n", 3, 7, 2, 3, 4, 6, 3, 3, 5, 3),
-            ("z", 7, 8, 4, 4, 7, 8, 4, 4, 7, 4),
-            ("z", 7, 8, 4, 4, 7, 8, 4, 4, 7, 3),
+            ("a\r\n", 0, 3, 1, 1, (0, 1), (3, 2), (2, 1)),
+            ("\nβ\n", 3, 7, 2, 3, (4, 3), (6, 3), (5, 3)),
+            ("z", 7, 8, 4, 4, (7, 4), (8, 4), (7, 4)),
+            ("z", 7, 8, 4, 4, (7, 4), (8, 4), (7, 3)),
         ];
         let hits: Vec<_> = specifications
             .into_iter()
-            .map(
-                |(snippet, ss, se, sls, sle, start, end, ls, le, focus, fl)| {
-                    let mut indexed = hit(snippet);
-                    indexed.snippet_byte_start = Some(ss);
-                    indexed.snippet_byte_end = Some(se);
-                    indexed.snippet_line_start = Some(sls);
-                    indexed.snippet_line_end = Some(sle);
-                    indexed.byte_start = Some(start);
-                    indexed.byte_end = Some(end);
-                    indexed.line_start = Some(ls);
-                    indexed.line_end = Some(le);
-                    indexed.focus_byte = Some(focus);
-                    indexed.focus_line = Some(fl);
-                    indexed
-                },
-            )
+            .map(|(snippet, ss, se, sls, sle, start, end, name)| {
+                let mut indexed = hit(snippet);
+                indexed.snippet_byte_start = Some(ss);
+                indexed.snippet_byte_end = Some(se);
+                indexed.snippet_line_start = Some(sls);
+                indexed.snippet_line_end = Some(sle);
+                indexed.range = Some(span(at(start.1, start.0), at(end.1, end.0)));
+                indexed.name_range = Some(span(at(name.1, name.0), at(name.1, name.0)));
+                indexed
+            })
             .collect();
         let targets: Vec<_> = hits.iter().map(|_| HitTarget::File(0)).collect();
         let sources = [Some(Ok(source.as_bytes().to_vec()))];
@@ -463,8 +493,11 @@ mod tests {
         serde_json::from_value(serde_json::json!({
             "domainId": "code", "id": "old-index-hit", "score": 0.9,
             "codebaseId": "A", "path": "source.rs",
-            "lineStart": 1, "lineEnd": 1, "byteStart": 0, "byteEnd": snippet.len(),
-            "focusLine": 1, "focusByte": 3,
+            "range": {"start": {"line": 1, "column": 1, "columnUtf16": 1, "byte": 0},
+                      "end": {"line": 1, "column": snippet.len() + 1,
+                              "columnUtf16": snippet.len() + 1, "byte": snippet.len()}},
+            "nameRange": {"start": {"line": 1, "column": 4, "columnUtf16": 4, "byte": 3},
+                          "end": {"line": 1, "column": 5, "columnUtf16": 5, "byte": 4}},
             "snippetLineStart": 1, "snippetLineEnd": 1,
             "snippetByteStart": 0, "snippetByteEnd": snippet.len(),
             "snippet": snippet, "symbol": "old_name", "language": "rust"
@@ -522,7 +555,7 @@ mod tests {
             rendered.contains("FileNotIndexed") && rendered.contains("Pending"),
             "{rendered}"
         );
-        assert!(rendered.contains("source.rs:1-1") && rendered.contains("fn old_name() {}"));
+        assert!(rendered.contains("source.rs:1:4") && rendered.contains("fn old_name() {}"));
         assert!(!rendered.contains(current.trim()));
         assert_eq!(
             stub.requests(),
@@ -577,7 +610,7 @@ mod tests {
                 &states,
                 true,
             );
-            assert!(text.contains(indexed) && text.contains("source.rs:1-1"));
+            assert!(text.contains(indexed) && text.contains("source.rs:1:4"));
         }
     }
 
@@ -597,18 +630,26 @@ mod tests {
         let source = "fn old_name() {}";
         let mut indexed = hit(source);
         assert_eq!(bind_hit(&indexed, source.as_bytes()), HitSource::Bound);
-        indexed.line_start = Some(2);
+        let range = indexed.range;
+        indexed.range = Some(span(at(2, 0), at(2, source.len())));
         assert_eq!(
             bind_hit(&indexed, source.as_bytes()),
             HitSource::IndexedRangeMismatch
         );
-        indexed.line_start = Some(1);
-        indexed.focus_line = Some(2);
+        indexed.range = range;
+        let name = indexed.name_range;
+        indexed.name_range = Some(span(at(2, 3), at(2, 11)));
         assert_eq!(
             bind_hit(&indexed, source.as_bytes()),
             HitSource::IndexedRangeMismatch
         );
-        indexed.focus_line = Some(1);
+        indexed.name_range = name;
+        indexed.range = None;
+        assert!(matches!(
+            bind_hit(&indexed, source.as_bytes()),
+            HitSource::Unverified(_)
+        ));
+        indexed.range = range;
         indexed.snippet_byte_start = None;
         assert!(matches!(
             bind_hit(&indexed, source.as_bytes()),
@@ -617,16 +658,31 @@ mod tests {
     }
 
     #[test]
-    fn declaration_range_and_focus_can_extend_beyond_a_short_snippet() {
+    fn declaration_range_and_name_can_extend_beyond_a_short_snippet() {
         let source = "#[allow(dead_code)]\nfn example() {\n    work();\n}\n";
         let mut indexed = hit("#[allow(dead_code)]");
-        indexed.byte_end = Some(u32::try_from(source.len()).unwrap());
-        indexed.line_end = Some(4);
-        indexed.focus_byte = Some(u32::try_from(source.find("example").unwrap()).unwrap());
-        indexed.focus_line = Some(2);
+        // The declaration ends with a newline, so its end is line 5, column 1.
+        indexed.range = Some(span(at(1, 0), at(5, source.len())));
+        let name = source.find("example").unwrap();
+        indexed.name_range = Some(span(at(2, name), at(2, name + 7)));
         assert_eq!(bind_hit(&indexed, source.as_bytes()), HitSource::Bound);
-        indexed.focus_byte = Some(u32::try_from(source.len()).unwrap());
-        indexed.focus_line = Some(5);
+        indexed.name_range = Some(span(at(4, source.len()), at(4, source.len())));
+        assert_eq!(
+            bind_hit(&indexed, source.as_bytes()),
+            HitSource::IndexedRangeMismatch
+        );
+    }
+
+    #[test]
+    fn non_ascii_ranges_bind_by_byte_and_line() {
+        let source = "// ü\nfn 😀é() {}\n";
+        let mut indexed = hit("// ü\n");
+        indexed.snippet_line_end = Some(1);
+        let name = source.find('😀').unwrap();
+        indexed.range = Some(span(at(2, 6), at(3, source.len())));
+        indexed.name_range = Some(span(at(2, name), at(2, name + "😀é".len())));
+        assert_eq!(bind_hit(&indexed, source.as_bytes()), HitSource::Bound);
+        indexed.name_range = Some(span(at(1, name), at(2, name + "😀é".len())));
         assert_eq!(
             bind_hit(&indexed, source.as_bytes()),
             HitSource::IndexedRangeMismatch
@@ -638,12 +694,9 @@ mod tests {
         let source = "fn example() {\n    work();\n}\n";
         let mut indexed = hit(source);
         indexed.snippet_line_end = Some(3);
-        indexed.byte_start = Some(u32::try_from(source.find("work").unwrap()).unwrap());
-        indexed.byte_end = indexed.byte_start.map(|start| start + 4);
-        indexed.line_start = Some(2);
-        indexed.line_end = Some(2);
-        indexed.focus_byte = indexed.byte_start;
-        indexed.focus_line = Some(2);
+        let work = source.find("work").unwrap();
+        indexed.range = Some(span(at(2, work), at(2, work + 4)));
+        indexed.name_range = None;
         assert_eq!(bind_hit(&indexed, source.as_bytes()), HitSource::Bound);
     }
 

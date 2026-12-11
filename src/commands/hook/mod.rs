@@ -25,6 +25,16 @@
 //!   semctx's discovery strengths and valid local-tool cases. Semctx MCP calls
 //!   silently record compliance; immediate reminders cool, then a new prompt,
 //!   context reset, or bounded consecutive broad-search streak re-arms them.
+//! - **`PostToolUse`** after a file edit — the callers of the edited
+//!   declarations in other files (see `edit_callers`).
+//! - **`PostToolUseFailure`** of a file tool on a missing path — the indexed
+//!   file with that name (see `rescue`).
+//! - **`SubagentStart`** — a short steer to semctx for the new subagent (see
+//!   `subagent`).
+//!
+//! Every copy names only the tools that the host's MCP session lists (see
+//! `message::Steer`). `runner` runs every event with its budget and kill
+//! switches. `semctl hook stats` summarizes a trace (see `stats`).
 //!
 //! Contract: **never break a session.** An unindexed repo produces an opt-in
 //! notice. Network failures suppress repository context. Shared instructions
@@ -37,27 +47,51 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use anyhow::Result;
-use clap::Args;
-use serde::{Deserialize, Serialize};
+use clap::{Args, Subcommand};
+use serde::Deserialize;
 
 use crate::cli::Cli;
 use crate::client::{self, Client, api};
 
 mod availability;
+mod checkout;
+mod edit_callers;
 mod escalation;
 mod instructions;
 // Reachable from the mcp steering-tests drift guard, which pins the nudge copy
 // to the live tool registry.
 pub(crate) mod message;
+mod nudge;
+mod rescue;
+mod runner;
 mod scope;
 mod sniffer;
 mod state;
+mod stats;
+mod subagent;
 mod trace;
 
-use scope::{SearchScope, search_scope};
+use message::Steer;
+#[cfg(test)]
+use nudge::{advance, compliance_suppresses, finalize};
+use nudge::{is_semctx_tool_name, pretooluse_nudge};
+use runner::Handled;
+#[cfg(test)]
+use runner::{HookOutput, HookSpecific, hook_output};
 
+/// `semctl hook` with no subcommand answers one hook event on stdin.
 #[derive(Debug, Args)]
-pub struct HookArgs {}
+pub struct HookArgs {
+    #[command(subcommand)]
+    command: Option<HookCommand>,
+}
+
+#[derive(Debug, Subcommand)]
+enum HookCommand {
+    /// Summarize a hook trace: how often each hook fired, and whether the
+    /// agent acted on it.
+    Stats(stats::StatsArgs),
+}
 
 /// OMP reports the mounted MCP identity. Missing fields retain legacy behavior.
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -77,7 +111,7 @@ enum OmpMcpTools {
 /// so dispatch saw `""` and the hook silently no-op'd. The `alias`es keep a
 /// camelCase host working too, belt-and-suspenders.
 #[derive(Debug, Default, Deserialize)]
-struct HookInput {
+pub(super) struct HookInput {
     #[serde(default, alias = "hookEventName")]
     hook_event_name: String,
     #[serde(default)]
@@ -110,6 +144,9 @@ struct HookInput {
     // `startup` | `resume` here and splits compaction into its own PostCompact.
     #[serde(default)]
     source: String,
+    // PostToolUseFailure: the error text of the failed tool call.
+    #[serde(default)]
+    error: String,
 }
 
 impl HookInput {
@@ -133,6 +170,25 @@ impl HookInput {
             || self.omp_mcp_tools != Some(OmpMcpTools::Unavailable)
     }
 
+    /// The tools of this host's semctx MCP session. The packaged MCP config
+    /// starts `semctl mcp` with no `--profile` or `--tools` flag, so the
+    /// config file and the host's client default decide, as in the server.
+    fn steer(&self) -> Steer {
+        let style = self.tool_name_style();
+        // An unreadable config file leaves the client default, as in the
+        // server (see `crate::mcp::handler`).
+        let config = crate::config::load().map_or_else(
+            |_| crate::config::McpToolConfig::default(),
+            |config| config.mcp,
+        );
+        let selection = crate::mcp::profile::ToolSelection::resolve(
+            &config,
+            &crate::mcp::profile::McpToolFlags::default(),
+            Steer::client(style),
+        );
+        Steer::new(style, selection)
+    }
+
     fn tool_name_style(&self) -> message::ToolNameStyle {
         if self.host.eq_ignore_ascii_case("omp") {
             match self.omp_mcp_tools {
@@ -147,52 +203,14 @@ impl HookInput {
     }
 }
 
-/// The hook's stdout. Its only field is the model-visible context.
-#[derive(Serialize)]
-struct HookOutput {
-    #[serde(rename = "hookSpecificOutput", skip_serializing_if = "Option::is_none")]
-    hook_specific_output: Option<HookSpecific>,
-}
-
-#[derive(Serialize)]
-struct HookSpecific {
-    #[serde(rename = "hookEventName")]
-    hook_event_name: String,
-    #[serde(rename = "additionalContext")]
-    additional_context: String,
-}
-
-pub async fn run(_args: HookArgs, cli: &Cli) -> Result<()> {
-    // Kill switch — keep the plugin installed but silence the hook.
-    if std::env::var_os("SEMCTX_HOOK_DISABLE").is_some() {
-        return Ok(());
-    }
-    let Some(input) = read_input() else {
-        return Ok(());
-    };
-    let mut tool_outcome = None;
-    let context = match input.hook_event_name.as_str() {
-        "UserPromptSubmit" => user_prompt_context(cli, &input).await,
-        "SessionStart" => {
-            let store = state::Store::default_store();
-            session_start_context(cli, &input, &store).await
+pub async fn run(args: HookArgs, cli: &Cli) -> Result<()> {
+    match args.command {
+        Some(HookCommand::Stats(args)) => stats::run(&args),
+        None => {
+            runner::run(cli).await;
+            Ok(())
         }
-        "PreToolUse" => {
-            let (context, outcome) = pretooluse_nudge(cli, &input).await;
-            tool_outcome = Some(outcome);
-            context
-        }
-        _ => None,
-    };
-    // Claim delivery after network work. Tool events cannot claim the manual.
-    // PostCompact only resets state because its output schema rejects context.
-    let shared = instructions::context(&input).await;
-    let text = combine_context(shared, context);
-    if let Some(text) = &text {
-        emit(&input, text);
     }
-    trace::record(&input, tool_outcome, text.is_some());
-    Ok(())
 }
 
 /// Whether an event starts a fresh nudge segment because the context genuinely
@@ -276,12 +294,7 @@ async fn user_prompt_context(cli: &Cli, input: &HookInput) -> Option<String> {
          when current working-tree bytes matter:\n",
     );
     for (h, source) in &hits {
-        let loc = match (h.line_start, h.line_end) {
-            (Some(s), Some(e)) => format!(":{s}-{e}"),
-            (Some(s), None) => format!(":{s}"),
-            _ => String::new(),
-        };
-        let path = h.path.as_deref().unwrap_or("(no path)");
+        let location = crate::query::hit_location(h, None);
         let freshness = source.warning().map_or_else(String::new, |warning| {
             format!("  [source verification: {warning}]")
         });
@@ -290,7 +303,7 @@ async fn user_prompt_context(cli: &Cli, input: &HookInput) -> Option<String> {
             .language
             .as_deref()
             .map_or_default(|l| format!("  ·  {l}"));
-        writeln!(out, "- {path}{loc}{sym}{lang}  ({:.3}){freshness}", h.score)
+        writeln!(out, "- {location}{sym}{lang}  ({:.3}){freshness}", h.score)
             .expect("writing to a String cannot fail");
     }
     for (h, source) in hits {
@@ -445,30 +458,56 @@ async fn session_start_context(
 /// One-shot orientation: advertise semctx's discovery domain and the accepted
 /// current/alternate checkout selectors, or require opt-in for an unindexed repo.
 async fn session_orientation_context(cli: &Cli, input: &HookInput) -> Option<String> {
+    let steer = input.steer();
     match resolve_connection(cli, &input.cwd).await? {
-        HookConnection::Indexed(_, _) => Some(indexed_orientation().to_string()),
-        HookConnection::Unindexed(dir) => Some(unindexed_notice(&dir)),
+        HookConnection::Indexed(_, _) => Some(indexed_orientation(&steer)),
+        HookConnection::Unindexed(dir) => Some(unindexed_notice(&dir, &steer)),
     }
 }
 
-fn indexed_orientation() -> &'static str {
-    "This repository is indexed by semctl. Use fresh evidence already in the \
-     conversation first. For missing evidence: concept or unknown location → \
-     `search_codebase`; definition or uses → `find_definition` / `find_references`; \
-     callers → `who_calls`; how A reaches B → `call_path`; implementations → \
-     `implementations_of`; file dependencies → `imports`; repo-wide literal → `grep`. \
-     Local file tools fit current bytes at a known path. Omit `codebase` for this \
-     checkout; for another, pass its immutable codebase ID or local directory path. \
-     See the codebase-retrieval skill."
+/// The routes of the orientation, each to the tools that serve it.
+const ORIENTATION_ROUTES: &[(&str, &[&str])] = &[
+    ("concept or unknown location", &["search_codebase"]),
+    (
+        "definition or uses",
+        &["find_definition", "find_references"],
+    ),
+    ("callers", &["who_calls"]),
+    ("how A reaches B", &["call_path"]),
+    ("implementations", &["implementations_of"]),
+    ("file dependencies", &["imports"]),
+    ("repo-wide literal", &["grep"]),
+];
+
+fn indexed_orientation(steer: &Steer) -> String {
+    let routes: Vec<String> = ORIENTATION_ROUTES
+        .iter()
+        .filter_map(|(need, tools)| steer.bare(tools).map(|names| format!("{need} → {names}")))
+        .collect();
+    let routing = if routes.is_empty() {
+        String::new()
+    } else {
+        format!("For missing evidence: {}. ", routes.join("; "))
+    };
+    format!(
+        "This repository is indexed by semctl. Use fresh evidence already in the \
+         conversation first. {routing}Local file tools fit current bytes at a known path. \
+         Omit `codebase` for this checkout; for another, pass its immutable codebase ID or \
+         local directory path. See the codebase-retrieval skill."
+    )
 }
 
-fn unindexed_notice(dir: &std::path::Path) -> String {
+fn unindexed_notice(dir: &std::path::Path, steer: &Steer) -> String {
+    let opt_in = if steer.enables("index_codebase") {
+        "call the semctl `index_codebase` MCP tool"
+    } else {
+        "run `semctl index` in the repository"
+    };
     format!(
         "This repository ({}) is not indexed by semctl. Do not index it automatically. Tell \
          the user it is unindexed and ask whether they want to opt in; only after they agree, \
-         call the semctl `index_codebase` MCP tool. All codebase-scoped tools can instead \
-         target another existing index by passing its codebase id or indexed directory path \
-         in `codebase`.",
+         {opt_in}. All codebase-scoped tools can instead target another existing index by \
+         passing its codebase id or indexed directory path in `codebase`.",
         dir.display()
     )
 }
@@ -635,277 +674,6 @@ async fn connect(cli: &Cli, cwd: &str) -> Option<(Client, String)> {
     match resolve_connection(cli, cwd).await? {
         HookConnection::Indexed(client, id) => Some((client, id)),
         HookConnection::Unindexed(_) => None,
-    }
-}
-
-/// `PreToolUse`: record semctx compliance silently, or emit balanced routing
-/// guidance when broad built-in searching resumes. Single-file and outside-repo
-/// searches stay silent; compliance cools immediate reminders and a bounded
-/// broad-search streak re-arms them. Emissions remain deduped and availability-gated.
-async fn pretooluse_nudge(cli: &Cli, input: &HookInput) -> (Option<String>, trace::ToolOutcome) {
-    use trace::ToolOutcome;
-
-    if std::env::var_os("SEMCTX_NUDGE_DISABLE").is_some() {
-        return (None, ToolOutcome::Disabled);
-    }
-    // Need both identity fields: `session_id` keys the per-session state, the
-    // per-turn key (`turn_key`) keys the dedup — without it, parallel searches in
-    // one turn could each nudge. Both are standard PreToolUse fields (Claude
-    // `prompt_id`, Codex `turn_id`); if a host omits either, stay silent
-    // (never-break, no half-working dedup). Gets its own debug line — the
-    // likeliest host-compatibility gap.
-    let turn = input.turn_key();
-    if input.session_id.is_empty() || turn.is_empty() {
-        debug(format_args!(
-            "PreToolUse: missing identity (session_id={}, turn_key={}) — silent",
-            !input.session_id.is_empty(),
-            !turn.is_empty()
-        ));
-        return (None, ToolOutcome::MissingIdentity);
-    }
-
-    // The compliance matcher has a state-only fast path: no availability probe,
-    // message, or recursive nudge. A later broad-search streak re-arms guidance.
-    if is_semctx_tool_name(&input.tool_name) {
-        record_semctx_compliance(&input.session_id, turn);
-        return (None, ToolOutcome::SemctxUse);
-    }
-    if !input.has_semctx_tools() {
-        return (None, ToolOutcome::Unavailable);
-    }
-
-    // Eligibility — local, no network. Non-search calls bail here cheaply.
-    let Some(call) = sniffer::eligible_search(&input.tool_name, &input.tool_input) else {
-        debug(format_args!(
-            "PreToolUse {}: not an eligible search",
-            input.tool_name
-        ));
-        return (None, ToolOutcome::NotSearch);
-    };
-    debug(format_args!(
-        "PreToolUse {}: eligible search",
-        input.tool_name
-    ));
-
-    // Scope needs cwd/repo awareness, so keep the sniffer pure and decide here.
-    // Known single-file work is a valid local operation and must not build drift
-    // pressure; provably outside-repo searches are unrelated to this index.
-    match search_scope(&input.tool_name, &input.tool_input, &input.cwd) {
-        SearchScope::SingleFile => {
-            debug(format_args!("nudge: single-file target — silent"));
-            return (None, ToolOutcome::SingleFile);
-        }
-        SearchScope::OutsideRepo => {
-            debug(format_args!("nudge: target outside repo — silent"));
-            return (None, ToolOutcome::OutsideRepo);
-        }
-        SearchScope::BroadOrUnknown => {}
-    }
-
-    // Critical section under the per-session lock: read → decide → write.
-    // Contended (parallel tool calls) → skip; the holder handles the nudge.
-    let store = state::Store::default_store();
-    let Some(_lock) = store.try_lock(&input.session_id) else {
-        debug(format_args!("nudge: session lock contended — skip"));
-        return (None, ToolOutcome::LockContended);
-    };
-
-    if compliance_suppresses(&store, &input.session_id, turn, load_compliance_rearm()) {
-        return (None, ToolOutcome::ComplianceCooled);
-    }
-    // advance() logs its own specific silence reason (dedup / grace / cooldown / cap).
-    let Some((mut st, tier)) = advance(&store, &input.session_id, turn, &load_thresholds()) else {
-        return (None, ToolOutcome::Counted);
-    };
-    debug(format_args!(
-        "nudge: {:?} at n={} — checking availability",
-        tier, st.eligible_count
-    ));
-
-    // Availability last (it may touch the network) — TTL-cached, strict:
-    // logged out / not indexed / server down → silent. Updates the cache fields
-    // on `st`, which `finalize` then persists regardless of the verdict.
-    let available = availability::is_available_cached(cli, &input.cwd, &mut st).await;
-    let (message, st) = finalize(
-        st,
-        tier,
-        input.tool_name_style(),
-        call.kind,
-        call.pattern,
-        turn,
-        available,
-    );
-    store.save(&input.session_id, &st);
-    match &message {
-        Some(_) => debug(format_args!("nudge: emitting {tier:?}")),
-        None => debug(format_args!(
-            "nudge: semctl unavailable (logged out / not indexed / down) — silent"
-        )),
-    }
-    let outcome = if message.is_some() {
-        ToolOutcome::Nudged
-    } else {
-        ToolOutcome::Unavailable
-    };
-    (message, outcome)
-}
-
-const SEMCTX_CODEX_TOOL_PREFIX: &str = "mcp__semctx__";
-const SEMCTX_CLAUDE_PLUGIN_TOOL_PREFIX: &str = "mcp__plugin_semctx_semctx__";
-const SEMCTX_OMP_TOOL_PREFIX: &str = "mcp__semctx_semctx_";
-const SEMCTX_OMP_NATIVE_TOOL_PREFIX: &str = "mcp__semctx_";
-
-fn is_semctx_tool_name(tool_name: &str) -> bool {
-    tool_name.starts_with(SEMCTX_CODEX_TOOL_PREFIX)
-        || tool_name.starts_with(SEMCTX_CLAUDE_PLUGIN_TOOL_PREFIX)
-        || tool_name.starts_with(SEMCTX_OMP_TOOL_PREFIX)
-        || tool_name.starts_with(SEMCTX_OMP_NATIVE_TOOL_PREFIX)
-}
-
-fn record_semctx_compliance(session_id: &str, prompt_id: &str) {
-    let store = state::Store::default_store();
-    let Some(_lock) = store.try_lock(session_id) else {
-        debug(format_args!("compliance: session lock contended — skip"));
-        return;
-    };
-    let mut st = store.load(session_id);
-    if st.record_semctx_use(prompt_id) {
-        store.save(session_id, &st);
-        debug(format_args!("compliance: recorded semctx use"));
-    } else {
-        debug(format_args!("compliance: already current"));
-    }
-}
-
-fn compliance_suppresses(
-    store: &state::Store,
-    session_id: &str,
-    prompt_id: &str,
-    rearm_after: u32,
-) -> bool {
-    let mut st = store.load(session_id);
-    match st.compliance_decision(prompt_id, rearm_after) {
-        state::ComplianceDecision::Inactive => false,
-        state::ComplianceDecision::Suppress => {
-            store.save(session_id, &st);
-            debug(format_args!(
-                "nudge: semctx used this prompt; cooling broad search {}",
-                st.broad_searches_after_semctx
-            ));
-            true
-        }
-        state::ComplianceDecision::Rearmed => {
-            store.save(session_id, &st);
-            debug(format_args!("nudge: compliance cooling re-armed"));
-            false
-        }
-    }
-}
-
-fn load_compliance_rearm() -> u32 {
-    env_parse("SEMCTX_NUDGE_REARM_BROAD").unwrap_or(3)
-}
-
-/// Finalize a fired decision against the availability verdict. Pure and
-/// testable: **unavailable** → persist the advanced count/cache but don't fire
-/// or remember the prompt (so the turn can re-evaluate once available);
-/// **available** → increment `nudges_fired`, stamp `last_nudge_at_count`,
-/// remember the prompt, and return the tailored message.
-fn finalize(
-    mut st: state::NudgeState,
-    tier: escalation::Tier,
-    tool_names: message::ToolNameStyle,
-    kind: message::SearchKind,
-    pattern: Option<&str>,
-    prompt_id: &str,
-    available: bool,
-) -> (Option<String>, state::NudgeState) {
-    if !available {
-        return (None, st);
-    }
-    let message = match tier {
-        escalation::Tier::One => message::tier1(tool_names),
-        escalation::Tier::Two => message::tier2(tool_names, kind, st.eligible_count, pattern),
-    };
-    st.nudges_fired = st.nudges_fired.saturating_add(1);
-    st.last_nudge_at_count = st.eligible_count;
-    st.remember_prompt(prompt_id);
-    (Some(message), st)
-}
-
-fn load_thresholds() -> escalation::Thresholds {
-    escalation::Thresholds {
-        grace: env_parse("SEMCTX_NUDGE_GRACE").unwrap_or(1),
-        cooldown: env_parse("SEMCTX_NUDGE_COOLDOWN").unwrap_or(3),
-        max: env_parse("SEMCTX_NUDGE_MAX").unwrap_or(4),
-    }
-}
-
-/// The lock-guarded counting step, factored out so its dedup + increment +
-/// escalation ordering is testable without a client or network. Assumes the
-/// caller holds the session lock. Returns the advanced state and the tier to
-/// fire, or `None` (already saving the advanced count) when we should stay
-/// silent — including the per-turn dedup case, which does not advance the count.
-fn advance(
-    store: &state::Store,
-    session_id: &str,
-    prompt_id: &str,
-    thresholds: &escalation::Thresholds,
-) -> Option<(state::NudgeState, escalation::Tier)> {
-    let mut st = store.load(session_id);
-
-    // One nudge per user turn, however many parallel searches it fires.
-    if st.already_nudged(prompt_id) {
-        debug(format_args!("nudge: per-turn dedup — silent"));
-        return None;
-    }
-
-    st.eligible_count = st.eligible_count.saturating_add(1);
-
-    match escalation::decide(
-        st.eligible_count,
-        st.nudges_fired,
-        st.last_nudge_at_count,
-        thresholds,
-    ) {
-        escalation::Decision::Silent(reason) => {
-            // Persist the advanced count so cooldown/tier progress next call.
-            store.save(session_id, &st);
-            debug(format_args!(
-                "nudge: {} — silent at n={}",
-                reason.label(),
-                st.eligible_count
-            ));
-            None
-        }
-        escalation::Decision::Fire(tier) => Some((st, tier)),
-    }
-}
-
-fn read_input() -> Option<HookInput> {
-    use std::io::Read;
-    let mut buf = String::new();
-    std::io::stdin().read_to_string(&mut buf).ok()?;
-    serde_json::from_str(&buf).ok()
-}
-
-fn emit(input: &HookInput, context: &str) {
-    use std::io::Write;
-    let out = hook_output(input, context);
-    if let Ok(s) = serde_json::to_string(&out) {
-        // Ignore a broken pipe (Claude closing the hook's stdout early): a
-        // `println!` would panic and exit nonzero, breaking the never-break
-        // contract. A failed write just means no context this call.
-        let _ = writeln!(std::io::stdout().lock(), "{s}");
-    }
-}
-
-fn hook_output(input: &HookInput, context: &str) -> HookOutput {
-    HookOutput {
-        hook_specific_output: Some(HookSpecific {
-            hook_event_name: input.hook_event_name.clone(),
-            additional_context: context.to_string(),
-        }),
     }
 }
 

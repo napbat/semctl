@@ -48,6 +48,44 @@
           }
         ]
       }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Edit|MultiEdit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "semctl hook",
+            "timeout": 6,
+            "statusMessage": "Counting callers of the edited code"
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "Read|Edit|MultiEdit|NotebookEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "semctl hook",
+            "timeout": 4,
+            "statusMessage": "Looking up the indexed file"
+          }
+        ]
+      }
+    ],
+    "SubagentStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "semctl hook",
+            "timeout": 2,
+            "statusMessage": "Adding semctx guidance for the subagent"
+          }
+        ]
+      }
     ]
   }
 }

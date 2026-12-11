@@ -1,3 +1,1 @@
-Return the complete bounded caller/callee graph around a symbol, including all
-nodes and directed edges. Use `trace` for a compact neighbourhood and
-`call_path` for one shortest chain.
+Show the bounded caller and callee graph around a symbol. Returns every node and directed edge up to `depth` hops (1-10, default 2). `direction` is Callers, Callees, or Both (default).

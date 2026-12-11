@@ -54,6 +54,28 @@ pub(super) struct CacheState {
 }
 
 impl SyncCache {
+    /// The indexable files of the last scan whose file name is `file_name`,
+    /// at most `limit` of them, in path order. `None` when no scan has filled
+    /// the cache yet, or when a scan holds it now: the caller then cannot
+    /// tell "no such file" from "not known yet".
+    pub(crate) fn indexable_named(&self, file_name: &str, limit: usize) -> Option<Vec<String>> {
+        let state = self.state.try_lock().ok()?;
+        if state.files.is_empty() {
+            return None;
+        }
+        let mut paths: Vec<String> = state
+            .files
+            .iter()
+            .filter(|(path, content)| {
+                content.indexable && path.rsplit('/').next() == Some(file_name)
+            })
+            .map(|(path, _)| path.clone())
+            .collect();
+        paths.sort_unstable();
+        paths.truncate(limit);
+        Some(paths)
+    }
+
     /// Create a cache that survives separate CLI processes. Cache failures only
     /// cost performance: indexing evaluates the content filters again.
     #[must_use]
@@ -169,6 +191,40 @@ mod tests {
         write_persistent_cache(&path, &files).unwrap();
 
         assert_eq!(read_persistent_cache(&path).unwrap(), Some(files));
+    }
+
+    #[test]
+    fn indexable_files_are_found_by_file_name_in_path_order() {
+        let cache = SyncCache::default();
+        assert_eq!(cache.indexable_named("lib.rs", 8), None, "no scan yet");
+        {
+            let mut state = cache.state.try_lock().expect("an idle cache");
+            for (path, indexable) in [
+                ("z/lib.rs", true),
+                ("a/lib.rs", true),
+                ("generated/lib.rs", false),
+                ("src/mylib.rs", true),
+                ("lib.rs", true),
+            ] {
+                state.files.insert(
+                    path.to_string(),
+                    CachedContent {
+                        hash: "h".into(),
+                        indexable,
+                    },
+                );
+            }
+        }
+
+        assert_eq!(
+            cache.indexable_named("lib.rs", 8),
+            Some(vec!["a/lib.rs".into(), "lib.rs".into(), "z/lib.rs".into()])
+        );
+        assert_eq!(
+            cache.indexable_named("lib.rs", 1),
+            Some(vec!["a/lib.rs".into()])
+        );
+        assert_eq!(cache.indexable_named("main.rs", 8), Some(Vec::new()));
     }
 
     #[test]

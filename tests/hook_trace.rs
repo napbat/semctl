@@ -96,10 +96,10 @@ async fn trace_records_each_decision_without_private_input() {
     assert_eq!(
         records,
         vec![
-            json!({ "event": "SessionStart", "host": "omp", "tool": "", "context": true }),
-            json!({ "event": "PreToolUse", "host": "omp", "tool": "Grep", "outcome": "single_file", "context": false }),
-            json!({ "event": "PreToolUse", "host": "omp", "tool": "Read", "outcome": "not_search", "context": false }),
-            json!({ "event": "PreToolUse", "host": "omp", "tool": "Glob", "outcome": "unavailable", "context": false }),
+            json!({ "event": "SessionStart", "host": "omp", "tool": "", "session": "trace-session", "context": true }),
+            json!({ "event": "PreToolUse", "host": "omp", "tool": "Grep", "session": "trace-session", "outcome": "single_file", "context": false }),
+            json!({ "event": "PreToolUse", "host": "omp", "tool": "Read", "session": "trace-session", "outcome": "not_search", "context": false }),
+            json!({ "event": "PreToolUse", "host": "omp", "tool": "Glob", "session": "trace-session", "outcome": "unavailable", "context": false }),
         ]
     );
 }

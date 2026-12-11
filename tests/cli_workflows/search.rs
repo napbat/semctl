@@ -8,7 +8,8 @@ use super::{Checkout, Request, Server, mcp};
 fn search_hit(codebase: Option<&str>) -> Value {
     json!({
         "domainId": "code", "id": codebase.unwrap_or("legacy"), "score": 0.9,
-        "path": "src/lib.rs", "lineStart": 1, "lineEnd": 1,
+        "path": "src/lib.rs",
+        "chunk": {"lineStart": 1, "lineEnd": 1, "byteStart": 0, "byteEnd": 14},
         "language": "rust", "symbol": "remote", "kind": "function",
         "snippet": "fn remote() {}", "codebaseId": codebase
     })
@@ -100,9 +101,9 @@ async fn mixed_search_probes_only_the_selected_local_checkout() {
 }
 
 #[tokio::test]
-async fn invalid_search_scope_fails_before_sending_a_request() {
+async fn invalid_search_scope_is_dropped_with_a_warning() {
     let checkout = Checkout::new();
-    let server = Server::start(|request| panic!("unexpected request: {request:?}"));
+    let server = Server::start(|request| search_response(request, &json!([search_hit(Some("A"))])));
     let output = checkout
         .run(
             &server,
@@ -110,13 +111,23 @@ async fn invalid_search_scope_fails_before_sending_a_request() {
             &["--codebase", "A", "search", "query", "--scope", "typo"],
         )
         .await;
-    assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("search_codebase failed: scope must be"),
-        "{stderr}"
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
     );
-    assert!(server.requests().is_empty());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains(r#"ignored scope="typo" (valid: "#),
+        "{stdout}"
+    );
+    let requests = server.requests();
+    assert_eq!(requests[0].path, "/v1/search");
+    assert!(
+        requests[0].body.get("scope").is_none(),
+        "{:?}",
+        requests[0].body
+    );
 }
 
 #[tokio::test]

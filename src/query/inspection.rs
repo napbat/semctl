@@ -3,8 +3,8 @@
 use std::fmt::Write;
 
 use super::render::{
-    local_path, markdown_cell, markdown_code, render_fenced, render_files, render_projects,
-    render_tree, truncation_note,
+    hit_location, local_path, markdown_cell, markdown_code, render_fenced, render_files,
+    render_projects, render_tree, truncation_note,
 };
 use super::{Client, ToolError, api, bound_codebase, urlencode};
 use crate::engine::CoordinatorStatus;
@@ -39,6 +39,34 @@ pub(super) async fn fetch_files_page(
 ) -> anyhow::Result<api::Page<api::CodebaseFile>> {
     let path = format!("/v1/codebases/{cb}/files?page={page}&pageSize={page_size}");
     client.get_page::<api::CodebaseFile>(&path).await
+}
+
+/// The catalogued paths of the bound codebase whose last component is
+/// `file_name`, in path order. Reads at most `max_pages` catalog pages, so a
+/// very large catalog gives a partial answer instead of a long wait.
+pub(crate) async fn catalog_paths_named(
+    client: &Client,
+    file_name: &str,
+    max_pages: u32,
+) -> anyhow::Result<Vec<String>> {
+    let codebase = client.codebase()?;
+    let mut paths = Vec::new();
+    for page in 0..max_pages {
+        let rows = fetch_files_page(client, codebase, page, FILES_PAGE_MAX).await?;
+        let read = (page as usize + 1) * FILES_PAGE_MAX as usize;
+        let last = rows.items.is_empty() || read >= rows.total as usize;
+        paths.extend(
+            rows.items
+                .into_iter()
+                .filter(|file| file.path.rsplit('/').next() == Some(file_name))
+                .map(|file| file.path),
+        );
+        if last {
+            break;
+        }
+    }
+    paths.sort_unstable();
+    Ok(paths)
 }
 
 /// Walk every page of a flat paginated list endpoint into one `Vec`. The graph
@@ -770,7 +798,10 @@ pub async fn symbol_edges(
             "| {} | {} | {} | {} |",
             markdown_cell(&local_path(root, &e.from_file)),
             markdown_cell(&e.name),
-            markdown_cell(&local_path(root, &e.to_file)),
+            markdown_cell(&api::located(
+                &local_path(root, &e.to_file),
+                Some(e.anchor())
+            )),
             markdown_cell(&e.moniker)
         )
         .expect("writing to a String cannot fail");
@@ -819,7 +850,12 @@ pub async fn external_links(
             "{} `{}`  ->  {} `{}`  ({} {}/{}, cb={} conf={})",
             local_path(root, &l.from_file),
             l.import_path,
-            l.target_file,
+            api::located(
+                &l.target_file,
+                l.native_target
+                    .as_ref()
+                    .and_then(api::NativeLanding::anchor)
+            ),
             l.target_name,
             l.ecosystem,
             l.target_package,
@@ -928,16 +964,10 @@ pub async fn batch_lookup(
             continue;
         }
         for h in &r.hits {
-            let loc = h.path.as_deref().unwrap_or("?");
             writeln!(
                 out,
                 "| {symbol} | {} |",
-                markdown_cell(&format!(
-                    "{}:{}-{}",
-                    local_path(root, loc),
-                    h.line_start.unwrap_or(0),
-                    h.line_end.unwrap_or(0)
-                ))
+                markdown_cell(&hit_location(h, root))
             )
             .expect("writing to a String cannot fail");
         }

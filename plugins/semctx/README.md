@@ -6,8 +6,14 @@ at their conventional root locations:
 - `skills/` contains reusable agent skills.
 - `.mcp.json` declares the shared `semctl mcp` server. Claude/Codex manifests
   reference it; OMP discovers it for linked and npm-installed packages.
-- `hooks/hooks.json` contains the lifecycle-hook subset supported by every
-  current host.
+- `hooks/hooks.json` contains the lifecycle hooks of Claude Code and Codex.
+  Codex ignores an event that it does not know, such as `PostToolUseFailure`,
+  so one file serves both hosts. `SessionStart` and `UserPromptSubmit` add
+  context, `PreToolUse` routes broad searches, `PostToolUse` names the callers
+  of edited declarations, `PostToolUseFailure` names the indexed file for a
+  missing path, and `SubagentStart` steers a new subagent. The OMP adapter
+  maps the OMP events that have a counterpart: session start, prompt, and tool
+  call.
 
 Each coding agent keeps only the adapter material that cannot be shared:
 
@@ -125,7 +131,8 @@ An open match distinguishes an expanded symbol from a chunk when the server
 reports the expansion state.
 
 OMP's card head shows the tool label and the query argument. Each match uses a
-native file chip with a file icon, linked filename, line range, and verification
+native file chip with a file icon, linked filename, `line:column` position (the
+line span of a chunk without a position), and verification
 state. Rounded chips form one column in rank order. All chips take the width of
 the widest chip, so relevance bars and verification marks align at the right
 edge. Chip labels retain the complete returned path, including directories.
@@ -186,7 +193,8 @@ appears below the chip. Links require matching, nonempty codebase identities and
 a relative path inside the selected checkout. They do not use indexed line
 fragments. Non-bound links explain that the indexed location remains unverified.
 Source numbering uses supplied valid coordinates. Native code blocks highlight
-the reported focus line, or the supplied match range when no focus is reported.
+the line of the reported name or occurrence, or the supplied chunk lines when
+the match has no position.
 Highlights stay inside the returned snippet and do not verify the current
 checkout. Invalid or missing snippet coordinates produce no highlight.
 

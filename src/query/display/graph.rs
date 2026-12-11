@@ -234,10 +234,7 @@ impl<'a> Graph<'a> {
         let detail = hit
             .path
             .as_deref()
-            .map(|path| match (hit.line_start, hit.line_end) {
-                (Some(start), Some(end)) => format!("{path}:{start}-{end}"),
-                _ => path.to_owned(),
-            });
+            .map(|path| api::located(path, hit.anchor()));
         self.node(&hit.id, label, detail, preview)
     }
 
@@ -567,10 +564,9 @@ fn location(path: Option<&str>) -> Hit<'_> {
         language: None,
         kind: None,
         score: None,
-        start_line: None,
-        end_line: None,
-        start_byte: None,
-        end_byte: None,
+        range: None,
+        name_range: None,
+        chunk: None,
         snippet: None,
         expanded: None,
         expansion_reason: None,
@@ -578,8 +574,6 @@ fn location(path: Option<&str>) -> Hit<'_> {
         snippet_end_line: None,
         snippet_start_byte: None,
         snippet_end_byte: None,
-        focus_line: None,
-        focus_byte: None,
         codebase_id: None,
         binding: Binding {
             state: "not-probed",

@@ -40,7 +40,8 @@ pub struct TargetArgs {
     /// 1-based line for a positional target.
     #[arg(long, requires = "path", conflicts_with = "symbol")]
     line: Option<u32>,
-    /// 0-based byte column for a positional target.
+    /// 1-based character column for a positional target, as `path:line:column`
+    /// in the outputs.
     #[arg(long, requires = "path", conflicts_with = "symbol")]
     column: Option<u32>,
 }

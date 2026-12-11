@@ -4,11 +4,22 @@ use serde_json::{Value, json};
 
 use super::*;
 
+/// A JSON source range from `(line, column, column_utf16, byte)` points.
+fn span(start: (u32, u32, u32, u32), end: (u32, u32, u32, u32)) -> Value {
+    let at = |(line, column, column_utf16, byte): (u32, u32, u32, u32)| json!({"line": line, "column": column, "columnUtf16": column_utf16, "byte": byte});
+    json!({"start": at(start), "end": at(end)})
+}
+
+fn range(start: (u32, u32, u32, u32), end: (u32, u32, u32, u32)) -> api::SourceRange {
+    serde_json::from_value(span(start, end)).unwrap()
+}
+
 fn hit(id: &str) -> api::SearchHit {
     serde_json::from_value(json!({
         "domainId":"code", "id":id, "score":0.0, "symbol":id,
         "qualifiedSymbol":format!("crate::{id}"), "path":"src/lib.rs",
-        "lineStart":2, "lineEnd":3, "byteStart":8, "byteEnd":20,
+        "range": span((2, 1, 1, 8), (4, 1, 1, 20)),
+        "nameRange": span((2, 4, 4, 11), (2, 5, 5, 12)),
         "snippet":"fn source() {}", "codebaseId":"A"
     }))
     .unwrap()
@@ -104,7 +115,8 @@ fn calls_preserve_cycles_shared_parents_and_disconnected_navigation() {
     }
     assert_eq!(reached.len(), graph.nodes.len());
     assert_eq!(node(&value, "a")["hit"]["qualifiedName"], "crate::a");
-    assert_eq!(node(&value, "a")["hit"]["startByte"], 8);
+    assert_eq!(node(&value, "a")["hit"]["range"]["start"]["byte"], 8);
+    assert_eq!(node(&value, "a")["detail"], "src/lib.rs:2:4");
     assert_eq!(
         view(GraphInput::CallGraph {
             symbol: "a",
@@ -189,7 +201,8 @@ fn paths_distinguish_direct_calls_from_ordered_flow_witnesses() {
 fn type_hierarchy_preserves_external_identity_origin_depth_and_incompleteness() {
     let hierarchy: api::TypeHierarchy = serde_json::from_value(json!({
         "roots":["Child"], "nodes":[
-            {"identity":"Child","name":"Child","qualifiedName":"app::Child","kind":"class","external":false,"path":"app.rs","lineStart":5,"lineEnd":9},
+            {"identity":"Child","name":"Child","qualifiedName":"app::Child","kind":"class","external":false,"path":"app.rs",
+             "nameRange":span((5, 8, 9, 41), (5, 13, 14, 46)),"range":span((5, 1, 1, 30), (10, 1, 1, 90))},
             {"identity":"pkg::Base","name":"Base","qualifiedName":"pkg::Base","kind":"class","external":true}
         ],
         "edges":[{"subtype":"Child","supertype":"pkg::Base","relation":"extends","origin":"declared","depth":2}],
@@ -215,7 +228,11 @@ fn type_hierarchy_preserves_external_identity_origin_depth_and_incompleteness() 
             .unwrap()
             .contains(&json!("Unavailable package graph"))
     );
-    assert_eq!(node(&value, "Child")["hit"]["startLine"], 5);
+    assert_eq!(
+        node(&value, "Child")["hit"]["nameRange"]["start"]["columnUtf16"],
+        9
+    );
+    assert!(node(&value, "pkg::Base")["hit"]["range"].is_null());
 }
 
 #[test]
@@ -280,11 +297,14 @@ fn file_and_external_relationships_preserve_source_direction_and_target_identity
     });
     assert!(has_edge(&value, "a.rs", "b.rs"));
     assert_eq!(value["edges"][0]["label"], "imports crate::b");
+    // `run` follows an emoji: character column 8 is UTF-16 column 9.
     let symbols = [api::SymbolEdge {
         from_file: "a.rs".into(),
         to_file: "b.rs".into(),
         name: "run".into(),
         moniker: "crate::run".into(),
+        name_range: range((3, 8, 9, 30), (3, 11, 12, 33)),
+        range: range((3, 1, 1, 20), (5, 1, 1, 60)),
     }];
     let value = view(GraphInput::SymbolEdges {
         edges: &symbols,
@@ -295,6 +315,7 @@ fn file_and_external_relationships_preserve_source_direction_and_target_identity
         node(&value, "b.rs#crate::run")["hit"]["qualifiedName"],
         "crate::run"
     );
+    assert_eq!(node(&value, "b.rs#crate::run")["detail"], "b.rs:3:8");
     let links = [api::ExternalLink {
         from_file: "a.rs".into(),
         import_path: "dep::run".into(),
@@ -305,6 +326,10 @@ fn file_and_external_relationships_preserve_source_direction_and_target_identity
         target_file: "lib.rs".into(),
         target_name: "run".into(),
         confidence: 91,
+        native_target: Some(api::NativeLanding {
+            name_range: Some(range((4, 5, 5, 40), (4, 8, 8, 43))),
+            range: Some(range((4, 1, 1, 36), (6, 1, 1, 80))),
+        }),
     }];
     let value = view(GraphInput::ExternalLinks {
         links: &links,
@@ -316,6 +341,13 @@ fn file_and_external_relationships_preserve_source_direction_and_target_identity
     assert_eq!(target["hit"]["externalTarget"], "dep::run");
     assert!(target["detail"].as_str().unwrap().contains("confidence=91"));
     assert!(target["detail"].as_str().unwrap().contains("dep@1"));
+    assert!(
+        target["detail"]
+            .as_str()
+            .unwrap()
+            .contains("file=lib.rs:4:5")
+    );
+    assert_eq!(target["hit"]["nameRange"]["start"]["line"], 4);
     assert!(value["identity"]["localRoot"].is_null());
 }
 
@@ -330,18 +362,26 @@ fn project_membership_and_outline_depth_do_not_invent_parentage_or_source_ranges
     assert!(has_edge(&value, "group:.", "child:unknown"));
     assert_eq!(node(&value, "project:app")["hit"]["project"], "app");
     assert_eq!(node(&value, "project:app")["hit"]["path"], "app/Cargo.toml");
-    assert!(node(&value, "project:app")["hit"]["startLine"].is_null());
+    assert!(node(&value, "project:app")["hit"]["range"].is_null());
     let outline: api::FileOutline = serde_json::from_value(json!({
         "path":"src/lib.rs","entries":[
-            {"chunkId":"parent","lineStart":1,"lineEnd":9,"kind":"container","depth":0},
-            {"chunkId":"child","lineStart":3,"lineEnd":4,"kind":"function","symbol":"run","depth":1,"body":"fn run() {}"}
+            {"chunkId":"parent","kind":"container","depth":0,
+             "nameRange":span((1, 12, 12, 11), (1, 15, 15, 14)),"range":span((1, 1, 1, 0), (10, 1, 1, 90))},
+            {"chunkId":"child","kind":"function","symbol":"run","depth":1,"body":"fn run() {}",
+             "nameRange":span((3, 8, 8, 30), (3, 11, 11, 33)),"range":span((3, 5, 5, 27), (5, 1, 1, 50))}
         ]
     })).unwrap();
     let value = view(GraphInput::Outline(&outline));
     assert_eq!(value["edges"], json!([]));
     assert_eq!(node(&value, "child")["hit"]["snippet"], "fn run() {}");
-    assert_eq!(node(&value, "child")["hit"]["startLine"], 3);
-    assert!(node(&value, "child")["hit"]["startByte"].is_null());
+    assert_eq!(node(&value, "child")["hit"]["range"]["start"]["line"], 3);
+    assert!(node(&value, "child")["hit"]["chunk"].is_null());
+    assert!(
+        node(&value, "child")["detail"]
+            .as_str()
+            .unwrap()
+            .contains("position=3:8")
+    );
     assert!(
         node(&value, "child")["detail"]
             .as_str()

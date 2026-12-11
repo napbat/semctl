@@ -52,17 +52,21 @@ fn first_fenced_block(text: &str) -> &str {
 
 #[tokio::test]
 async fn batch_results_keep_unmatched_and_multiple_locations_attributed() {
+    let at = |line: u32, column: u32| serde_json::json!({"line": line, "column": column, "columnUtf16": column + 1, "byte": 100});
+    // A declaration, a reference, and a chunk without columns.
     let results = serde_json::json!([
         {"symbol": "missing|symbol", "hits": []},
         {"symbol": "lookup", "hits": [
-            {"domainId": "code", "id": "first", "score": 0.0,
-             "path": "z|source.rs", "lineStart": 7, "lineEnd": 9, "snippet": ""},
-            {"domainId": "code", "id": "second", "score": 0.0,
-             "path": "a.rs", "lineStart": 12, "lineEnd": 15, "snippet": ""}
+            {"domainId": "code", "id": "first", "score": 0.0, "path": "z|source.rs",
+             "range": {"start": at(7, 1), "end": at(10, 1)},
+             "nameRange": {"start": at(7, 9), "end": at(7, 15)}, "snippet": ""},
+            {"domainId": "code", "id": "second", "score": 0.0, "path": "a.rs",
+             "range": {"start": at(12, 5), "end": at(12, 11)}, "snippet": ""}
         ]},
         {"symbol": "last", "hits": [
-            {"domainId": "code", "id": "third", "score": 0.0,
-             "path": "b.rs", "lineStart": 30, "lineEnd": 31, "snippet": ""}
+            {"domainId": "code", "id": "third", "score": 0.0, "path": "b.rs",
+             "chunk": {"lineStart": 30, "lineEnd": 31, "byteStart": 0, "byteEnd": 9},
+             "snippet": ""}
         ]}
     ]);
     for references in [false, true] {
@@ -99,8 +103,8 @@ async fn batch_results_keep_unmatched_and_multiple_locations_attributed() {
         assert!(missing_row.contains(&format!("No {kind}")), "{text}");
         let mut previous = text.find(&missing).unwrap();
         for (symbol, location) in [
-            ("lookup", "z|source.rs:7-9"),
-            ("lookup", "a.rs:12-15"),
+            ("lookup", "z|source.rs:7:9"),
+            ("lookup", "a.rs:12:5"),
             ("last", "b.rs:30-31"),
         ] {
             let location = markdown_cell(location);
@@ -733,8 +737,10 @@ fn outline_bodies_retain_exact_source_and_explicit_nesting() {
         "path": "src/outline.rs",
         "entries": [{
             "chunkId": "nested",
-            "lineStart": 4,
-            "lineEnd": 8,
+            "nameRange": {"start": {"line": 4, "column": 8, "columnUtf16": 8, "byte": 40},
+                          "end": {"line": 4, "column": 14, "columnUtf16": 14, "byte": 46}},
+            "range": {"start": {"line": 4, "column": 5, "columnUtf16": 5, "byte": 37},
+                      "end": {"line": 9, "column": 1, "columnUtf16": 1, "byte": 90}},
             "kind": "function",
             "qualifiedSymbol": "Outer::nested|name",
             "depth": 2,
@@ -747,7 +753,8 @@ fn outline_bodies_retain_exact_source_and_explicit_nesting() {
     let (summary, body) = text.split_once("\n### ").unwrap();
     assert!(summary.contains("Outer::nested"));
     assert!(summary.contains(&markdown_cell("Outer::nested|name")));
-    assert!(summary.lines().any(|line| line.starts_with("| 2 | 4-8 |")));
+    assert!(summary.lines().any(|line| line.starts_with("| 2 | 4:8 |")));
+    assert!(text.contains("### `src/outline.rs:4:8`"), "{text}");
     let (_, block) = body.split_once("\n\n").unwrap();
     assert_eq!(fenced_body(block.strip_suffix('\n').unwrap()), source);
 }
