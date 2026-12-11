@@ -311,7 +311,7 @@ fn late_index_warning_obeys_the_encoded_cap_without_losing_native_text() {
     let scope = HitContext::search(None, Some("A"), true);
     let warning = "stale \"snapshot\"\né›ª";
     let mut empty = QueryOutput::new(String::new(), search(&client, "", &[], &[], scope, None));
-    empty.set_index_warning(Some(warning.into()));
+    empty.set_index_warning(Some(warning));
     let overhead = serde_json::to_vec(empty.display.as_ref().unwrap())
         .unwrap()
         .len();
@@ -322,7 +322,7 @@ fn late_index_warning_obeys_the_encoded_cap_without_losing_native_text() {
             search(&client, &query, &[], &[], scope, None),
         );
         assert!(output.display.is_some());
-        output.set_index_warning(Some(warning.into()));
+        output.set_index_warning(Some(warning));
         if extra == 0 {
             let display = output.display.as_ref().unwrap();
             assert_eq!(display["indexWarning"], warning);

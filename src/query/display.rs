@@ -33,27 +33,59 @@ pub enum QueryPresentation {
 pub struct QueryOutput {
     pub text: String,
     pub(crate) display: Option<Value>,
+    /// What the query learned about the completeness of its own answer.
+    #[serde(skip)]
+    pub(crate) evidence: Evidence,
+}
+
+/// Completeness facts that only the query knows. The MCP result renderer
+/// reports them with the index freshness of the call.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Evidence {
+    /// Distinct paths of the result whose local bytes or ranges differ from the
+    /// index, or could not be verified. `None` when the query does not verify
+    /// sources.
+    pub(crate) stale_paths: Option<usize>,
+    /// The server or the query cut the result to a budget or a bound.
+    pub(crate) truncated: bool,
 }
 
 impl QueryOutput {
-    pub(super) fn new(text: String, display: Option<Value>) -> Self {
-        Self { text, display }
+    pub(crate) fn new(text: String, display: Option<Value>) -> Self {
+        Self {
+            text,
+            display,
+            evidence: Evidence::default(),
+        }
+    }
+
+    pub(crate) fn with_evidence(mut self, evidence: Evidence) -> Self {
+        self.evidence = evidence;
+        self
     }
 
     /// Finalize search freshness after the query without bypassing the display cap.
-    pub(crate) fn set_index_warning(&mut self, warning: Option<String>) {
-        if let Some(mut display) = self.display.take() {
-            display["indexWarning"] = warning.map_or(Value::Null, Value::String);
-            let mut limit = BoundedWriter {
-                inner: io::sink(),
-                written: 0,
-                max: MAX_DISPLAY_BYTES,
-            };
-            if serde_json::to_writer(&mut limit, &display).is_ok() {
-                self.display = Some(display);
-            }
-        }
+    #[cfg(test)]
+    pub(crate) fn set_index_warning(&mut self, warning: Option<&str>) {
+        self.display = self
+            .display
+            .take()
+            .and_then(|display| with_index_warning(display, warning));
     }
+}
+
+/// `display` with its `indexWarning` set, or `None` when the warning would put
+/// the display over its encoded cap. The native text never depends on it.
+pub(crate) fn with_index_warning(mut display: Value, warning: Option<&str>) -> Option<Value> {
+    display["indexWarning"] = warning.map_or(Value::Null, |warning| Value::String(warning.into()));
+    let mut limit = BoundedWriter {
+        inner: io::sink(),
+        written: 0,
+        max: MAX_DISPLAY_BYTES,
+    };
+    serde_json::to_writer(&mut limit, &display)
+        .is_ok()
+        .then_some(display)
 }
 
 #[derive(Serialize)]
