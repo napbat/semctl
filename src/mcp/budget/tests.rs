@@ -18,12 +18,12 @@ use tokio::io::{
 };
 use tokio::time::Instant;
 
-use super::{CallBudget, call_budget, deadline_result, tool_op};
+use super::{CallBudget, call_budget, deadline_result};
 use crate::client::Client;
 use crate::client::stub::{Reply, Stub};
 use crate::engine::Engine;
 use crate::engine::coordinator::IdleReconciler;
-use crate::mcp::{DIRECT_EDIT_TOOLS, McpServer, tools};
+use crate::mcp::{McpServer, envelope, registry, tools};
 use crate::session::SessionContext;
 
 /// The clock rounds a timer up to the next millisecond.
@@ -35,8 +35,18 @@ const DEADLINE: Duration = Duration::from_secs(25);
 fn every_edit_tool_gets_an_unbounded_budget() {
     let now = Instant::now();
 
-    for tool in DIRECT_EDIT_TOOLS {
-        assert_eq!(call_budget(tool, now, DEADLINE).deadline(), None, "{tool}");
+    for spec in registry::TOOLS {
+        let expected = if spec.unbounded() {
+            None
+        } else {
+            Some(now + DEADLINE)
+        };
+        assert_eq!(
+            call_budget(spec.name, now, DEADLINE).deadline(),
+            expected,
+            "{}",
+            spec.name
+        );
     }
 }
 
@@ -47,7 +57,8 @@ fn every_other_registered_tool_gets_the_call_deadline() {
 
     let mut bounded = 0;
     for tool in router.list_all() {
-        if DIRECT_EDIT_TOOLS.contains(&tool.name.as_ref()) {
+        let spec = registry::spec(&tool.name).expect("every routed tool is registered");
+        if spec.unbounded() {
             continue;
         }
         let budget = call_budget(&tool.name, now, DEADLINE);
@@ -58,36 +69,16 @@ fn every_other_registered_tool_gets_the_call_deadline() {
 }
 
 #[test]
-fn the_indexing_tool_is_bounded_like_a_read_tool() {
+fn the_indexing_tool_and_an_unknown_name_are_bounded_like_a_read_tool() {
     let now = Instant::now();
 
-    assert_eq!(
-        call_budget("index_codebase", now, DEADLINE).deadline(),
-        Some(now + DEADLINE)
-    );
-}
-
-/// A misspelled name in the edit list would give an edit tool a deadline.
-#[test]
-fn the_edit_list_names_only_registered_tools() {
-    let router = tools::router();
-
-    for tool in DIRECT_EDIT_TOOLS {
-        assert!(
-            router.get(tool).is_some(),
-            "{tool} is not a registered tool"
+    for name in ["index_codebase", "no_such_tool"] {
+        assert_eq!(
+            call_budget(name, now, DEADLINE).deadline(),
+            Some(now + DEADLINE),
+            "{name}"
         );
     }
-}
-
-#[test]
-fn every_registered_tool_resolves_to_its_own_static_name() {
-    let router = tools::router();
-
-    for tool in router.list_all() {
-        assert_eq!(tool_op(&router, &tool.name), tool.name.as_ref());
-    }
-    assert_eq!(tool_op(&router, "no_such_tool"), "tool call");
 }
 
 #[tokio::test(start_paused = true)]
@@ -535,8 +526,20 @@ async fn a_pending_partial_answer_notes_that_a_later_call_can_return_more() {
         .await
         .expect("the partial answer is a success");
 
-    let failed = budget.with_partial_notes(CallToolResult::error(vec![Content::text("failed")]));
-    let noted = budget.with_partial_notes(CallToolResult::success(vec![Content::text("refs")]));
+    let record = budget.take_record();
+    let partial = budget.take_partial_answers();
+    let failed = envelope::finish(
+        CallToolResult::error(vec![Content::text("failed")]),
+        &record,
+        &partial,
+        None,
+    );
+    let noted = envelope::finish(
+        CallToolResult::success(vec![Content::text("refs")]),
+        &record,
+        &partial,
+        None,
+    );
 
     let noted = serde_json::to_value(noted).expect("serialize the result");
     assert_eq!(
@@ -547,6 +550,7 @@ async fn a_pending_partial_answer_notes_that_a_later_call_can_return_more() {
              missing part, so a later call can return more"
         ]
     );
+    assert_eq!(noted["_meta"]["semctlFreshness"]["complete"], false);
     let failed = serde_json::to_value(failed).expect("serialize the result");
     assert_eq!(
         texts_of(&failed),

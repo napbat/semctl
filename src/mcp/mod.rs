@@ -17,14 +17,11 @@
 //! leases is also what its first-index readiness waits on.
 
 use anyhow::Result;
-use rmcp::{
-    handler::server::router::tool::ToolRouter,
-    model::{Tool, ToolAnnotations},
-};
+use rmcp::handler::server::router::tool::ToolRouter;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use tokio::sync::{Mutex, OnceCell, RwLock};
 use tracing::{debug, info, warn};
@@ -36,33 +33,29 @@ use crate::query::{self, FailureKind, ToolError};
 use crate::session::SessionContext;
 
 mod budget;
+mod edit_tools;
+mod envelope;
+mod freshness;
+mod handler;
 mod indexing;
 mod pre_initialize;
-mod presentation;
+pub(crate) mod profile;
 pub(crate) mod readiness;
+pub(crate) mod registry;
 mod sync_notifications;
 mod tool_types;
 mod tools;
 
 use budget::CallBudget;
+use freshness::FreshnessCache;
+use profile::ToolSelection;
 use readiness::{
     InitialIndexGate, SessionLeases, initial_gate_for_path, ready_for_codebases, wait_for_gate,
 };
 use sync_notifications::{SyncNotifications, SyncStatusSession};
 
-use tool_types::{InsertSymbolArgs, applied_edit_text};
-
 #[cfg(test)]
 mod tests;
-
-const DIRECT_EDIT_TOOLS: &[&str] = &[
-    "rename_symbol",
-    "safe_delete_symbol",
-    "replace_symbol_body",
-    "insert_before_symbol",
-    "insert_after_symbol",
-    "undo_edit",
-];
 
 #[derive(Clone)]
 pub struct McpServer {
@@ -70,12 +63,6 @@ pub struct McpServer {
     #[allow(dead_code)] // The `tool_handler` macro reads this field.
     tool_router: ToolRouter<Self>,
 }
-
-/// Cached search-freshness footer keyed by the job id it describes; the inner
-/// `Option` is `None` when that job warrants no warning (a clean sync). Shared
-/// behind a `Mutex` so concurrent searches reuse one poll. See
-/// [`McpServer::index_freshness`].
-type FreshnessCache = Arc<Mutex<Option<(String, Option<String>)>>>;
 
 /// State shared across handler clones. The codebase binding is resolved lazily
 /// and cached here, so a server that started unauthenticated (or before its
@@ -115,11 +102,13 @@ struct Shared {
     /// first-index gates of these checkouts and of no others. `sync_status`
     /// deliberately bypasses the gates so progress remains observable.
     leases: SessionLeases,
-    /// Cached search freshness footer, keyed by the job id it describes; filled
-    /// only once that job is terminal so repeated searches don't re-poll. See
-    /// [`McpServer::index_freshness`].
+    /// Cached server freshness of the last terminal sync job. See
+    /// [`McpServer::freshness`].
     freshness: FreshnessCache,
     sync_notifications: Arc<SyncNotifications>,
+    /// The tools of this session, decided once when `initialize` names the
+    /// client. See [`profile`].
+    selection: OnceLock<ToolSelection>,
 }
 
 impl McpServer {
@@ -184,6 +173,7 @@ impl McpServer {
                 leases: RwLock::new(HashMap::new()),
                 freshness: Arc::new(Mutex::new(None)),
                 sync_notifications: Arc::new(SyncNotifications::default()),
+                selection: OnceLock::new(),
             }),
             tool_router: tools::router(),
         }
@@ -291,51 +281,6 @@ impl McpServer {
             return None;
         }
         self.shared.engine.update_note().lock().await.take()
-    }
-
-    /// Warn when this checkout's local sync or server job failed.
-    /// Check local failures before the cache because a failed upload may have
-    /// no new server job. Cache terminal server results by job id. A clean
-    /// index and a checkout without a recorded sync add no warning.
-    async fn index_freshness(&self, client: &Client, budget: &CallBudget) -> Option<String> {
-        client.local_root()?;
-        let checkout = self.checkout_status(client).await?;
-        if checkout.last_error.is_some() {
-            return Some(
-                "(index freshness: the last local sync FAILED — results may be stale; run sync_status)"
-                    .to_string(),
-            );
-        }
-        let job_id = checkout.last_job_id?;
-        if let Some((id, footer)) = self.shared.freshness.lock().await.as_ref()
-            && *id == job_id
-        {
-            return footer.clone();
-        }
-        let status = self
-            .base_for(budget)
-            .get::<client::api::JobStatus>(&format!("/v1/jobs/{job_id}"))
-            .await
-            .ok()?;
-        let footer = if status.error.is_some() {
-            Some(
-                "(index freshness: the last sync FAILED — results may be stale; run sync_status)"
-                    .to_string(),
-            )
-        } else if status.completed_at.is_some() {
-            // Cleanly synced — stay silent rather than annotate every search.
-            None
-        } else {
-            Some(
-                "(index freshness: a sync is in progress — results may be incomplete; run sync_status)"
-                    .to_string(),
-            )
-        };
-        // Cache only terminal states (done/failed); a running/queued job changes.
-        if status.completed_at.is_some() || status.error.is_some() {
-            *self.shared.freshness.lock().await = Some((job_id, footer.clone()));
-        }
-        footer
     }
 
     /// The client a code-graph tool should use, resolving the codebase if it
@@ -461,7 +406,9 @@ impl McpServer {
         budget: &CallBudget,
     ) -> Result<Client, ToolError> {
         let Some(raw) = selector.map(str::trim).filter(|s| !s.is_empty()) else {
-            return self.bound(op, budget).await;
+            let client = self.bound(op, budget).await?;
+            budget.observe_subject(&client);
+            return Ok(client);
         };
         let candidate = PathBuf::from(raw);
         let client = if selector_is_path_like(&self.shared.context.cwd, raw) {
@@ -475,14 +422,15 @@ impl McpServer {
             self.client_for_unchecked(op, Some(raw), budget).await?
         };
         self.await_initial_client(op, &client, budget).await?;
+        budget.observe_subject(&client);
         Ok(client)
     }
 
     /// [`Self::client_for`], answering about the copy `copy` names.
     ///
-    /// `"canonical"` asks about what the project publishes; anything else —
-    /// including nothing — asks about the checkout this MCP is running in,
-    /// which is the tree the caller is looking at.
+    /// `"canonical"` asks about what the project publishes; `"checkout"` and
+    /// nothing ask about the checkout this MCP is running in, which is the
+    /// tree the caller is looking at. Another value is an ignored argument.
     async fn client_for_copy(
         &self,
         op: &'static str,
@@ -490,12 +438,16 @@ impl McpServer {
         copy: Option<&str>,
         budget: &CallBudget,
     ) -> Result<Client, ToolError> {
+        let canonical = budget.choice(&query::choices::COPY, copy) == Some("canonical");
         let client = self.client_for(op, selector, budget).await?;
-
-        Ok(match copy.map(str::trim) {
-            Some(value) if value.eq_ignore_ascii_case("canonical") => client.for_canonical(),
-            _ => client,
-        })
+        if !canonical {
+            return Ok(client);
+        }
+        // The published copy is not the checkout, so the checkout's freshness
+        // does not describe it.
+        let client = client.for_canonical();
+        budget.observe_subject(&client);
+        Ok(client)
     }
 
     /// Resolve a selector without waiting for first-index readiness. Only status
@@ -740,63 +692,6 @@ impl McpServer {
             }
         }
     }
-
-    /// Apply a server plan to the checkout. A plan that cannot be applied is a
-    /// [`FailureKind::Refused`] error.
-    async fn apply_server_plan(
-        &self,
-        client: &Client,
-        plan: client::api::WorkspaceEditPlan,
-        run_formatter: bool,
-        operation: &'static str,
-    ) -> Result<String, ToolError> {
-        let watching = self.watcher_active(client).await;
-        match crate::editing::apply(client, &plan, run_formatter, watching).await {
-            Ok(outcome) => {
-                // The edit is on disk. Ask for the sync now instead of waiting
-                // for the watcher's debounce; a burst of edits still costs one
-                // reconcile, because the coordinator coalesces triggers.
-                self.trigger_sync(client).await;
-                Ok(applied_edit_text(operation, &outcome))
-            }
-            Err(error) => Err(ToolError::new(
-                operation,
-                FailureKind::Refused,
-                format!("{error:#}"),
-            )),
-        }
-    }
-
-    async fn execute_insert(
-        &self,
-        args: InsertSymbolArgs,
-        before: bool,
-        budget: &CallBudget,
-    ) -> Result<String, ToolError> {
-        let operation = if before {
-            "insert_before_symbol"
-        } else {
-            "insert_after_symbol"
-        };
-        let client = self
-            .client_for(operation, args.codebase.as_deref(), budget)
-            .await?;
-        let run_formatter = args.run_formatter.unwrap_or(false);
-        let request = client::api::InsertSymbolRequest {
-            target: args.target,
-            source: args.source,
-        };
-        match query::plan_insert(&client, &request, before).await {
-            Ok(plan) => {
-                self.apply_server_plan(&client, plan, run_formatter, operation)
-                    .await
-            }
-            Err(error) => Err(ToolError::from_client(
-                operation,
-                &error.context("planning"),
-            )),
-        }
-    }
 }
 
 /// Whether a selector names a directory rather than a codebase id.
@@ -836,86 +731,6 @@ fn canonical_directory(op: &'static str, cwd: &Path, path: &Path) -> Result<Path
     Ok(dir)
 }
 
-impl McpServer {
-    /// The single mapping from tool name to its Markdown description —
-    /// both `list_tools` and `get_tool` route through here so the two
-    /// can never drift. Adding a tool means adding its `.md` and one
-    /// arm here.
-    fn tool_doc(name: &str) -> Option<&'static str> {
-        Some(match name {
-            "search_codebase" => include_str!("docs/tools/search_codebase.md"),
-            "find_definition" => include_str!("docs/tools/find_definition.md"),
-            "find_references" => include_str!("docs/tools/find_references.md"),
-            "who_calls" => include_str!("docs/tools/who_calls.md"),
-            "implementations_of" => include_str!("docs/tools/implementations_of.md"),
-            "call_path" => include_str!("docs/tools/call_path.md"),
-            "reaches" => include_str!("docs/tools/reaches.md"),
-            "flows_into" => include_str!("docs/tools/flows_into.md"),
-            "flows_between" => include_str!("docs/tools/flows_between.md"),
-            "trace" => include_str!("docs/tools/trace.md"),
-            "grep" => include_str!("docs/tools/grep.md"),
-            "file_outline" => include_str!("docs/tools/file_outline.md"),
-            "expand_chunk" => include_str!("docs/tools/expand_chunk.md"),
-            "symbol_at_position" => include_str!("docs/tools/symbol_at_position.md"),
-            "batch_lookup" => include_str!("docs/tools/batch_lookup.md"),
-            "file_tree" => include_str!("docs/tools/file_tree.md"),
-            "list_files" => include_str!("docs/tools/list_files.md"),
-            "list_projects" => include_str!("docs/tools/list_projects.md"),
-            "imports" => include_str!("docs/tools/imports.md"),
-            "symbol_edges" => include_str!("docs/tools/symbol_edges.md"),
-            "external_links" => include_str!("docs/tools/external_links.md"),
-            "list_domains" => include_str!("docs/tools/list_domains.md"),
-            "index_codebase" => include_str!("docs/tools/index_codebase.md"),
-            "sync_status" => include_str!("docs/tools/sync_status.md"),
-            "list_codebases" => include_str!("docs/tools/list_codebases.md"),
-            "current_context" => include_str!("docs/tools/current_context.md"),
-            "read_source" => include_str!("docs/tools/read_source.md"),
-            "search_symbols" => include_str!("docs/tools/search_symbols.md"),
-            "type_hierarchy" => include_str!("docs/tools/type_hierarchy.md"),
-            "call_graph" => include_str!("docs/tools/call_graph.md"),
-            "cycles" => include_str!("docs/tools/cycles.md"),
-            "unused" => include_str!("docs/tools/unused.md"),
-            "duplicates" => include_str!("docs/tools/duplicates.md"),
-            "rename_symbol" => include_str!("docs/tools/rename_symbol.md"),
-            "safe_delete_symbol" => include_str!("docs/tools/safe_delete_symbol.md"),
-            "replace_symbol_body" => include_str!("docs/tools/replace_symbol_body.md"),
-            "insert_before_symbol" => include_str!("docs/tools/insert_before_symbol.md"),
-            "insert_after_symbol" => include_str!("docs/tools/insert_after_symbol.md"),
-            "undo_edit" => include_str!("docs/tools/undo_edit.md"),
-            _ => return None,
-        })
-    }
-
-    /// Overlay the Markdown description onto a router-built tool.
-    fn with_doc(mut tool: Tool) -> Tool {
-        if let Some(md) = Self::tool_doc(&tool.name) {
-            tool.description = Some(md.into());
-        }
-        tool.annotations = Some(if tool.name == "index_codebase" {
-            ToolAnnotations::new()
-                .read_only(false)
-                .destructive(false)
-                .idempotent(true)
-                .open_world(false)
-        } else if DIRECT_EDIT_TOOLS.contains(&tool.name.as_ref()) {
-            ToolAnnotations::new()
-                .read_only(false)
-                .destructive(true)
-                .idempotent(tool.name == "undo_edit")
-                .open_world(false)
-        } else {
-            ToolAnnotations::new().read_only(true).open_world(false)
-        });
-        if let Some(title) = presentation::tool_title(&tool.name) {
-            tool.title = Some(title.into());
-            if let Some(annotations) = &mut tool.annotations {
-                annotations.title = Some(title.into());
-            }
-        }
-        tool
-    }
-}
-
 /// Entry point for the `semctl mcp` subcommand. Builds an authenticated
 /// client, serves the tool surface over stdio, and blocks until the
 /// host disconnects.
@@ -934,10 +749,10 @@ impl McpServer {
 /// selector work the moment auth is healthy, so killing the server would throw
 /// those away too. Logs go to stderr (via the `tracing` subscriber); stdout is the
 /// JSON-RPC channel and must stay clean.
-pub async fn run(cli: &Cli) -> Result<()> {
+pub async fn run(cli: &Cli, flags: profile::McpToolFlags) -> Result<()> {
     // The one place this process reads itself. Everything below takes the
     // session's values from `context`.
-    let context = SessionContext::from_process(cli)?;
+    let context = SessionContext::from_process(cli)?.with_tool_flags(flags);
     // One engine per process. In standalone mode it serves exactly one session;
     // the type and the ownership are the same either way.
     let engine = Engine::new(EngineSettings::from_environment())?;

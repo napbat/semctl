@@ -1,33 +1,27 @@
-//! MCP tool-router definitions.
+//! MCP tool-router definitions for the read and lifecycle tools. The edit
+//! tools are in `edit_tools`; [`router`] joins both.
 
 use anyhow::Result;
 use rmcp::{
-    ErrorData, RoleServer, ServerHandler,
-    handler::server::{
-        common::Extension, router::tool::ToolRouter, tool::ToolCallContext, wrapper::Parameters,
-    },
-    model::{
-        CallToolRequestParams, CallToolResult, Implementation, IntoContents, ListToolsResult, Meta,
-        ServerCapabilities, ServerInfo, Tool,
-    },
-    service::{NotificationContext, RequestContext},
-    tool, tool_handler, tool_router,
+    handler::server::{common::Extension, router::tool::ToolRouter, wrapper::Parameters},
+    model::{CallToolResult, IntoContents, Meta},
+    tool, tool_router,
 };
-use tokio::time::Instant;
 
-use super::budget::{call_budget, deadline_result, tool_op};
 use super::tool_types::{
     AnalysisPageArgs, BatchArgs, CallGraphArgs, CallPathArgs, EmptyArgs, ExpandArgs,
-    FlowBetweenArgs, FlowFromArgs, FlowToArgs, GrepArgs, IndexCodebaseArgs, InsertSymbolArgs,
-    ListFilesArgs, NoArgs, OutlineArgs, ReadSourceArgs, ReferenceArgs, RenameSymbolArgs,
-    ReplaceBodyArgs, SafeDeleteSymbolArgs, SearchArgs, SymbolArgs, SymbolAtPositionArgs,
-    SymbolSearchArgs, TraceArgs, TypeHierarchyArgs, UndoEditArgs, applied_edit_text,
-    pattern_needs_regex,
+    FileContextArgs, FlowBetweenArgs, FlowFromArgs, FlowToArgs, GrepArgs, IndexCodebaseArgs,
+    ListFilesArgs, NoArgs, OutlineArgs, ReadSourceArgs, ReferenceArgs, SearchArgs, SymbolArgs,
+    SymbolAtPositionArgs, SymbolSearchArgs, TraceArgs, TypeHierarchyArgs, pattern_needs_regex,
 };
-use super::{CallBudget, FailureKind, McpServer, ToolError, client, query, ready_for_codebases};
+use super::{CallBudget, FailureKind, McpServer, ToolError, query, ready_for_codebases};
+use crate::query::choices;
 
-/// Add inspector metadata without changing the original model-facing content.
-fn query_result(output: query::QueryOutput) -> CallToolResult {
+/// The result of a query: its text, and its inspector projection as separate
+/// metadata that never changes the model-facing content. The completeness
+/// evidence of the query goes to the call record for the result renderer.
+fn query_result(output: query::QueryOutput, budget: &CallBudget) -> CallToolResult {
+    budget.observe_output(&output);
     let result = CallToolResult::success(output.text.into_contents());
     match output.display {
         Some(display) => {
@@ -39,10 +33,10 @@ fn query_result(output: query::QueryOutput) -> CallToolResult {
     }
 }
 
-// Tool descriptions come entirely from `docs/tools/<name>.md`: the `#[tool]`
-// macro's `description` is a string literal (darling FromMeta) that can't take
-// `include_str!`, so the macro leaves it empty and `tool_doc` injects the
-// Markdown at runtime. Editing a tool's prose is a Markdown change, not source.
+// Tool descriptions come from the registry (`registry.rs`), which embeds
+// `docs/tools/<name>.md`: the `#[tool]` macro's `description` is a string
+// literal (darling FromMeta) that can't take `include_str!`, so the macro
+// leaves it empty and the handler puts the Markdown on each listed tool.
 #[tool_router]
 impl McpServer {
     #[tool]
@@ -52,10 +46,10 @@ impl McpServer {
         Extension(budget): Extension<CallBudget>,
     ) -> Result<CallToolResult, ToolError> {
         let opts = query::SearchOpts {
-            prefer: args.prefer,
-            kinds: args.kinds.unwrap_or_default(),
+            prefer: budget.choice(&choices::PREFER, args.prefer.as_deref()),
+            kinds: budget.choices(&choices::CHUNK_KIND, args.kinds.as_deref()),
             expand: args.expand.unwrap_or(false),
-            scope: args.scope,
+            scope: budget.choice(&choices::SCOPE, args.scope.as_deref()),
             codebase_ids: args.codebase_ids.unwrap_or_default(),
         };
         let independent = args
@@ -66,12 +60,10 @@ impl McpServer {
         let client = if independent {
             // An explicit search scope does not require the launch directory to
             // be indexed. A known binding can still identify its own local hits.
+            // The launch checkout's freshness does not describe a broader
+            // search, so this client is not the subject of the call.
             let client = self.bound_or_base(&budget).await;
-            if args
-                .copy
-                .as_deref()
-                .is_some_and(|copy| copy.trim().eq_ignore_ascii_case("canonical"))
-            {
+            if budget.choice(&choices::COPY, args.copy.as_deref()) == Some("canonical") {
                 client.for_canonical()
             } else {
                 client
@@ -85,7 +77,7 @@ impl McpServer {
             )
             .await?
         };
-        opts.normalized_scope()?;
+        opts.check_lens()?;
         // Reserve checked registry membership only for the query. A new
         // codebase cannot appear between readiness and scope evaluation.
         let indexes = if opts.scope.is_some() || !opts.codebase_ids.is_empty() {
@@ -107,17 +99,6 @@ impl McpServer {
         )
         .await?;
         drop(indexes);
-        // The launch checkout's watcher does not describe a broader search.
-        let warning = if opts.scope.is_none() && opts.codebase_ids.is_empty() {
-            self.index_freshness(&client, &budget).await
-        } else {
-            None
-        };
-        if let Some(footer) = &warning {
-            out.text.push_str("\n\n");
-            out.text.push_str(footer);
-        }
-        out.set_index_warning(warning);
         // One-shot ride-along fallback when a newer CLI is published. The
         // SessionStart hook is the primary user-facing notice; consuming this
         // note prevents repeated search results from spending tokens on it.
@@ -125,7 +106,7 @@ impl McpServer {
             out.text.push_str("\n\n");
             out.text.push_str(&note);
         }
-        Ok(query_result(out))
+        Ok(query_result(out, &budget))
     }
 
     #[tool]
@@ -144,7 +125,7 @@ impl McpServer {
             .await?;
         query::find_definition(&client, &args.symbol, query::QueryPresentation::Inspector)
             .await
-            .map(query_result)
+            .map(|out| query_result(out, &budget))
     }
 
     #[tool]
@@ -153,17 +134,18 @@ impl McpServer {
         Parameters(args): Parameters<ReferenceArgs>,
         Extension(budget): Extension<CallBudget>,
     ) -> Result<CallToolResult, ToolError> {
+        let namespace = budget.choice(&choices::REFERENCE_NAMESPACE, args.namespace.as_deref());
         let client = self
             .client_for("find_references", args.codebase.as_deref(), &budget)
             .await?;
         query::find_references(
             &client,
             &args.symbol,
-            args.namespace.as_deref(),
+            namespace,
             query::QueryPresentation::Inspector,
         )
         .await
-        .map(query_result)
+        .map(|out| query_result(out, &budget))
     }
 
     #[tool]
@@ -182,7 +164,28 @@ impl McpServer {
             .await?;
         query::who_calls(&client, &args.symbol, query::QueryPresentation::Inspector)
             .await
-            .map(query_result)
+            .map(|out| query_result(out, &budget))
+    }
+
+    #[tool]
+    async fn file_context(
+        &self,
+        Parameters(args): Parameters<FileContextArgs>,
+        Extension(budget): Extension<CallBudget>,
+    ) -> Result<CallToolResult, ToolError> {
+        let include = budget.choices(&choices::FILE_CONTEXT_PART, args.include.as_deref());
+        let client = self
+            .client_for_copy(
+                "file_context",
+                args.codebase.as_deref(),
+                args.copy.as_deref(),
+                &budget,
+            )
+            .await?;
+        let request = query::FileContextRequest::new(&args.targets, &include);
+        query::file_context(&client, &request)
+            .await
+            .map(|out| query_result(out, &budget))
     }
 
     #[tool]
@@ -201,7 +204,7 @@ impl McpServer {
             .await?;
         query::implementations_of(&client, &args.symbol, query::QueryPresentation::Inspector)
             .await
-            .map(query_result)
+            .map(|out| query_result(out, &budget))
     }
 
     #[tool]
@@ -220,7 +223,7 @@ impl McpServer {
             query::QueryPresentation::Inspector,
         )
         .await
-        .map(query_result)
+        .map(|out| query_result(out, &budget))
     }
 
     #[tool]
@@ -234,7 +237,7 @@ impl McpServer {
             .await?;
         query::reaches(&client, &args.from, query::QueryPresentation::Inspector)
             .await
-            .map(query_result)
+            .map(|out| query_result(out, &budget))
     }
 
     #[tool]
@@ -248,7 +251,7 @@ impl McpServer {
             .await?;
         query::flows_into(&client, &args.to, query::QueryPresentation::Inspector)
             .await
-            .map(query_result)
+            .map(|out| query_result(out, &budget))
     }
 
     #[tool]
@@ -267,7 +270,7 @@ impl McpServer {
             query::QueryPresentation::Inspector,
         )
         .await
-        .map(query_result)
+        .map(|out| query_result(out, &budget))
     }
 
     #[tool]
@@ -291,7 +294,7 @@ impl McpServer {
             query::QueryPresentation::Inspector,
         )
         .await
-        .map(query_result)
+        .map(|out| query_result(out, &budget))
     }
 
     #[tool]
@@ -299,7 +302,7 @@ impl McpServer {
         &self,
         Parameters(args): Parameters<GrepArgs>,
         Extension(budget): Extension<CallBudget>,
-    ) -> Result<String, ToolError> {
+    ) -> Result<CallToolResult, ToolError> {
         let client = self
             .client_for_copy(
                 "grep",
@@ -317,6 +320,7 @@ impl McpServer {
             args.max.unwrap_or(100),
         )
         .await
+        .map(|out| query_result(out, &budget))
     }
 
     #[tool]
@@ -342,7 +346,7 @@ impl McpServer {
             query::QueryPresentation::Inspector,
         )
         .await
-        .map(query_result)
+        .map(|out| query_result(out, &budget))
     }
 
     #[tool]
@@ -362,7 +366,7 @@ impl McpServer {
             query::QueryPresentation::Inspector,
         )
         .await
-        .map(query_result)
+        .map(|out| query_result(out, &budget))
     }
 
     #[tool]
@@ -382,7 +386,7 @@ impl McpServer {
             query::QueryPresentation::Inspector,
         )
         .await
-        .map(query_result)
+        .map(|out| query_result(out, &budget))
     }
 
     #[tool]
@@ -401,7 +405,7 @@ impl McpServer {
             query::QueryPresentation::Inspector,
         )
         .await
-        .map(query_result)
+        .map(|out| query_result(out, &budget))
     }
 
     #[tool]
@@ -444,7 +448,7 @@ impl McpServer {
             .await?;
         query::list_projects(&client, query::QueryPresentation::Inspector)
             .await
-            .map(query_result)
+            .map(|out| query_result(out, &budget))
     }
 
     #[tool]
@@ -458,7 +462,7 @@ impl McpServer {
             .await?;
         query::imports(&client, query::QueryPresentation::Inspector)
             .await
-            .map(query_result)
+            .map(|out| query_result(out, &budget))
     }
 
     #[tool]
@@ -472,7 +476,7 @@ impl McpServer {
             .await?;
         query::symbol_edges(&client, query::QueryPresentation::Inspector)
             .await
-            .map(query_result)
+            .map(|out| query_result(out, &budget))
     }
 
     #[tool]
@@ -486,7 +490,7 @@ impl McpServer {
             .await?;
         query::external_links(&client, query::QueryPresentation::Inspector)
             .await
-            .map(query_result)
+            .map(|out| query_result(out, &budget))
     }
 
     #[tool]
@@ -583,7 +587,7 @@ impl McpServer {
             query::QueryPresentation::Inspector,
         )
         .await
-        .map(query_result)
+        .map(|out| query_result(out, &budget))
     }
 
     #[tool]
@@ -592,6 +596,9 @@ impl McpServer {
         Parameters(args): Parameters<SymbolSearchArgs>,
         Extension(budget): Extension<CallBudget>,
     ) -> Result<CallToolResult, ToolError> {
+        let mode = budget
+            .choice(&choices::SYMBOL_MODE, args.mode.as_deref())
+            .unwrap_or("Substring");
         let client = self
             .client_for_copy(
                 "search_symbols",
@@ -604,7 +611,7 @@ impl McpServer {
             &client,
             &query::SymbolSearchOptions {
                 query: &args.query,
-                mode: args.mode.as_deref().unwrap_or("Substring"),
+                mode,
                 kinds: &args.kinds.unwrap_or_default(),
                 path_prefix: args.path_prefix.as_deref(),
                 project: args.project.as_deref(),
@@ -614,7 +621,7 @@ impl McpServer {
             query::QueryPresentation::Inspector,
         )
         .await
-        .map(query_result)
+        .map(|out| query_result(out, &budget))
     }
 
     #[tool]
@@ -623,18 +630,21 @@ impl McpServer {
         Parameters(args): Parameters<TypeHierarchyArgs>,
         Extension(budget): Extension<CallBudget>,
     ) -> Result<CallToolResult, ToolError> {
+        let direction = budget
+            .choice(&choices::HIERARCHY_DIRECTION, args.direction.as_deref())
+            .unwrap_or("Both");
         let client = self
             .client_for("type_hierarchy", args.codebase.as_deref(), &budget)
             .await?;
         query::type_hierarchy(
             &client,
             &args.symbol,
-            args.direction.as_deref().unwrap_or("Both"),
+            direction,
             args.depth.unwrap_or(4),
             query::QueryPresentation::Inspector,
         )
         .await
-        .map(query_result)
+        .map(|out| query_result(out, &budget))
     }
 
     #[tool]
@@ -643,6 +653,9 @@ impl McpServer {
         Parameters(args): Parameters<CallGraphArgs>,
         Extension(budget): Extension<CallBudget>,
     ) -> Result<CallToolResult, ToolError> {
+        let direction = budget
+            .choice(&choices::CALL_DIRECTION, args.direction.as_deref())
+            .unwrap_or("Both");
         let client = self
             .client_for("call_graph", args.codebase.as_deref(), &budget)
             .await?;
@@ -650,11 +663,11 @@ impl McpServer {
             &client,
             &args.symbol,
             args.depth.unwrap_or(2),
-            args.direction.as_deref().unwrap_or("Both"),
+            direction,
             query::QueryPresentation::Inspector,
         )
         .await
-        .map(query_result)
+        .map(|out| query_result(out, &budget))
     }
 
     #[tool]
@@ -668,7 +681,7 @@ impl McpServer {
             .await?;
         query::cycles(&client, query::QueryPresentation::Inspector)
             .await
-            .map(query_result)
+            .map(|out| query_result(out, &budget))
     }
 
     #[tool]
@@ -687,7 +700,7 @@ impl McpServer {
             query::QueryPresentation::Inspector,
         )
         .await
-        .map(query_result)
+        .map(|out| query_result(out, &budget))
     }
 
     #[tool]
@@ -701,136 +714,7 @@ impl McpServer {
             .await?;
         query::duplicates(&client, query::QueryPresentation::Inspector)
             .await
-            .map(query_result)
-    }
-
-    #[tool]
-    async fn rename_symbol(
-        &self,
-        Parameters(args): Parameters<RenameSymbolArgs>,
-        Extension(budget): Extension<CallBudget>,
-    ) -> Result<String, ToolError> {
-        let client = self
-            .client_for("rename_symbol", args.codebase.as_deref(), &budget)
-            .await?;
-        let run_formatter = args.run_formatter.unwrap_or(false);
-        let request = client::api::RenameSymbolRequest {
-            target: args.target,
-            new_name: args.new_name,
-            include_comments: args.include_comments.unwrap_or(false),
-            include_strings: args.include_strings.unwrap_or(false),
-            include_unresolved_text: args.include_unresolved_text.unwrap_or(false),
-            allow_uncertain: args.allow_uncertain.unwrap_or(false),
-        };
-        match query::plan_rename(&client, &request).await {
-            Ok(plan) => {
-                self.apply_server_plan(&client, plan, run_formatter, "rename_symbol")
-                    .await
-            }
-            Err(error) => Err(ToolError::from_client(
-                "rename_symbol",
-                &error.context("planning"),
-            )),
-        }
-    }
-
-    #[tool]
-    async fn safe_delete_symbol(
-        &self,
-        Parameters(args): Parameters<SafeDeleteSymbolArgs>,
-        Extension(budget): Extension<CallBudget>,
-    ) -> Result<String, ToolError> {
-        let client = self
-            .client_for("safe_delete_symbol", args.codebase.as_deref(), &budget)
-            .await?;
-        let run_formatter = args.run_formatter.unwrap_or(false);
-        let request = client::api::SafeDeleteSymbolRequest {
-            target: args.target,
-            allow_uncertain: args.allow_uncertain.unwrap_or(false),
-            allow_public_without_known_consumers: args
-                .allow_public_without_known_consumers
-                .unwrap_or(false),
-            reflection_patterns: args.reflection_patterns,
-        };
-        match query::plan_safe_delete(&client, &request).await {
-            Ok(plan) => {
-                self.apply_server_plan(&client, plan, run_formatter, "safe_delete_symbol")
-                    .await
-            }
-            Err(error) => Err(ToolError::from_client(
-                "safe_delete_symbol",
-                &error.context("planning"),
-            )),
-        }
-    }
-
-    #[tool]
-    async fn replace_symbol_body(
-        &self,
-        Parameters(args): Parameters<ReplaceBodyArgs>,
-        Extension(budget): Extension<CallBudget>,
-    ) -> Result<String, ToolError> {
-        let client = self
-            .client_for("replace_symbol_body", args.codebase.as_deref(), &budget)
-            .await?;
-        let run_formatter = args.run_formatter.unwrap_or(false);
-        let request = client::api::ReplaceSymbolBodyRequest {
-            target: args.target,
-            replacement: args.replacement,
-        };
-        match query::plan_replace_body(&client, &request).await {
-            Ok(plan) => {
-                self.apply_server_plan(&client, plan, run_formatter, "replace_symbol_body")
-                    .await
-            }
-            Err(error) => Err(ToolError::from_client(
-                "replace_symbol_body",
-                &error.context("planning"),
-            )),
-        }
-    }
-
-    #[tool]
-    async fn insert_before_symbol(
-        &self,
-        Parameters(args): Parameters<InsertSymbolArgs>,
-        Extension(budget): Extension<CallBudget>,
-    ) -> Result<String, ToolError> {
-        self.execute_insert(args, true, &budget).await
-    }
-
-    #[tool]
-    async fn insert_after_symbol(
-        &self,
-        Parameters(args): Parameters<InsertSymbolArgs>,
-        Extension(budget): Extension<CallBudget>,
-    ) -> Result<String, ToolError> {
-        self.execute_insert(args, false, &budget).await
-    }
-
-    #[tool]
-    async fn undo_edit(
-        &self,
-        Parameters(args): Parameters<UndoEditArgs>,
-        Extension(budget): Extension<CallBudget>,
-    ) -> Result<String, ToolError> {
-        let client = self
-            .client_for("undo_edit", args.codebase.as_deref(), &budget)
-            .await?;
-        let watching = self.watcher_active(&client).await;
-        match crate::editing::undo(&client, &args.edit_id, watching).await {
-            Ok(outcome) => {
-                // As in `apply_server_plan`: the bytes changed, so ask for the
-                // reconcile rather than waiting for the watcher.
-                self.trigger_sync(&client).await;
-                Ok(applied_edit_text("undo_edit", &outcome))
-            }
-            Err(error) => Err(ToolError::new(
-                "undo_edit",
-                FailureKind::Refused,
-                format!("{error:#}"),
-            )),
-        }
+            .map(|out| query_result(out, &budget))
     }
 
     #[tool]
@@ -863,90 +747,13 @@ impl McpServer {
             query::QueryPresentation::Inspector,
         )
         .await
-        .map(query_result)
+        .map(|out| query_result(out, &budget))
     }
 }
 
-#[tool_handler]
-impl ServerHandler for McpServer {
-    async fn on_initialized(&self, context: NotificationContext<RoleServer>) {
-        self.shared.sync_notifications.start(context.peer).await;
-    }
-
-    // Defining `list_tools` and `get_tool` here makes `#[tool_handler]` skip its
-    // generated versions (it checks `has_method`), so the Markdown descriptions
-    // reach the host. `call_tool` is defined here for the same reason: it gives
-    // every call its time budget.
-    //
-    // The budget goes to the tool through its `Extension<CallBudget>`
-    // parameter, and the tool passes it on explicitly. The timeout here is the
-    // backstop for work that no client request bounds, such as a wait for a
-    // gate. A client request fails earlier and says why. Edit tools have an
-    // unbounded budget and are never cut off. The budget also records the
-    // partial graph answers of the call, which qualify the result for both
-    // the model-facing content and the native inspector.
-    async fn call_tool(
-        &self,
-        request: CallToolRequestParams,
-        mut context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, ErrorData> {
-        let tool_deadline = self.shared.context.tool_deadline;
-        let budget = call_budget(&request.name, Instant::now(), tool_deadline);
-        let op = tool_op(&self.tool_router, &request.name);
-        context.extensions.insert(budget.clone());
-        let call = self
-            .tool_router
-            .call(ToolCallContext::new(self, request, context));
-        budget
-            .run(call)
-            .await
-            .unwrap_or_else(|_| Ok(deadline_result(op, tool_deadline)))
-            .map(|result| budget.with_partial_notes(result))
-    }
-
-    // Not `async`: there is nothing to await, and the trait accepts any
-    // `Future`. Written as async it is a future that never yields, which newer
-    // clippy calls out rather than letting it read as if it might.
-    fn list_tools(
-        &self,
-        _request: Option<rmcp::model::PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
-    ) -> impl Future<Output = Result<ListToolsResult, ErrorData>> {
-        let tools = self
-            .tool_router
-            .list_all()
-            .into_iter()
-            .map(Self::with_doc)
-            .collect();
-
-        std::future::ready(Ok(ListToolsResult {
-            tools,
-            meta: None,
-            next_cursor: None,
-        }))
-    }
-
-    fn get_tool(&self, name: &str) -> Option<Tool> {
-        self.tool_router.get(name).cloned().map(Self::with_doc)
-    }
-
-    fn get_info(&self) -> ServerInfo {
-        // ServerInfo is #[non_exhaustive] — start from default, then set
-        // the fields we care about.
-        let mut info = ServerInfo::default();
-        info.capabilities = ServerCapabilities::builder().enable_tools().build();
-        info.server_info = Implementation::new("semctx", env!("CARGO_PKG_VERSION"))
-            .with_title("semctx code intelligence")
-            .with_description("Search, navigate, and edit indexed code with semctl.")
-            .with_website_url(env!("CARGO_PKG_REPOSITORY"));
-        // Hosts can prepend server instructions to every tool description.
-        // The session hook delivers server.md once per context segment instead.
-        info
-    }
-}
-
+/// Every tool of the server: the read and lifecycle tools, and the edit tools.
 pub(super) fn router() -> ToolRouter<McpServer> {
-    McpServer::tool_router()
+    McpServer::tool_router() + McpServer::edit_router()
 }
 
 #[cfg(test)]
@@ -959,10 +766,11 @@ mod tests {
         let display = serde_json::json!({
             "version": 1, "kind": "source", "text": "inspector-only source"
         });
-        let result = query_result(query::QueryOutput {
-            text: text.to_string(),
-            display: Some(display.clone()),
-        });
+        let budget = CallBudget::unbounded();
+        let result = query_result(
+            query::QueryOutput::new(text.to_string(), Some(display.clone())),
+            &budget,
+        );
         let wire = serde_json::to_value(result).unwrap();
         let plain = serde_json::to_value(CallToolResult::success(text.to_string().into_contents()))
             .unwrap();
@@ -971,10 +779,10 @@ mod tests {
         assert_eq!(wire["_meta"]["semctlDisplay"], display);
         assert!(wire.get("structuredContent").is_none());
 
-        let omitted = serde_json::to_value(query_result(query::QueryOutput {
-            text: text.to_string(),
-            display: None,
-        }))
+        let omitted = serde_json::to_value(query_result(
+            query::QueryOutput::new(text.to_string(), None),
+            &budget,
+        ))
         .unwrap();
         assert_eq!(omitted, plain);
     }

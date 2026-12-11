@@ -15,9 +15,11 @@ use anyhow::{Context, Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
 
 mod codebase_cache;
+mod mcp;
 mod persistence;
 mod state;
 pub use codebase_cache::{cache_codebase, uncache_codebase_id};
+pub(crate) use mcp::{McpToolConfig, ToolFilter};
 use persistence::publish_new_private;
 pub(crate) use persistence::{atomic_write_private, create_private_new, lock_file, open_lock};
 pub(crate) use state::StateStore;
@@ -92,6 +94,10 @@ pub struct Config {
     /// OIDC client id used for `semctl auth login`. Override when identity
     /// registers the CLI under a different client than the built-in default.
     pub client_id: Option<String>,
+
+    /// The tools that `semctl mcp` serves. See [`McpToolConfig`].
+    #[serde(default, skip_serializing_if = "McpToolConfig::is_empty")]
+    pub(crate) mcp: McpToolConfig,
 }
 
 impl Config {

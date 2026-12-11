@@ -1,27 +1,28 @@
-//! The budget of one MCP tool call: its deadline and its record of partial
-//! graph answers.
+//! The budget of one MCP tool call: its deadline and its record.
 //!
 //! `call_tool` builds one [`CallBudget`] per call and puts it in the request's
 //! extensions. Each tool receives it and passes it on, explicitly, to the client
-//! it builds and to the first-index waits. Nothing reads a deadline or a record
-//! from ambient state, so a client that a long-lived owner keeps never has a
-//! deadline or a record from an earlier call.
+//! it builds, to the first-index waits, and to the argument layer. Nothing reads
+//! a deadline or a record from ambient state, so a client that a long-lived
+//! owner keeps never has a deadline or a record from an earlier call.
+//!
+//! The record holds what the result renderer reports with the answer: the
+//! partial graph answers, the ignored arguments, the codebase the call
+//! resolved, and the completeness evidence of the query.
 
-use std::{borrow::Cow, time::Duration};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
-use rmcp::{
-    handler::server::router::tool::ToolRouter,
-    model::{CallToolResult, Content, IntoContents, Meta},
-};
-use serde_json::Value;
+use rmcp::model::{CallToolResult, IntoContents};
 use tokio::time::{Instant, error::Elapsed};
 
-use super::{DIRECT_EDIT_TOOLS, McpServer};
-use crate::client::{Client, DEADLINE_MARGIN, PartialAnswers};
-use crate::query::{FailureKind, ToolError};
+use super::registry;
+use crate::client::{Client, DEADLINE_MARGIN, PartialAnswer, PartialAnswers};
+use crate::query::choices::{ChoiceSet, IgnoredArgument};
+use crate::query::{Evidence, FailureKind, QueryOutput, ToolError};
 
-/// How long one call may run, as a moment in time, and the partial graph
-/// answers that the call got. An unbounded budget has no moment.
+/// How long one call may run, as a moment in time, and the record of the call.
+/// An unbounded budget has no moment.
 ///
 /// A clone shares the record, so the copy that a tool receives adds to the
 /// record that `call_tool` reads.
@@ -29,24 +30,55 @@ use crate::query::{FailureKind, ToolError};
 pub(crate) struct CallBudget {
     deadline: Option<Instant>,
     partial_answers: PartialAnswers,
+    record: Arc<Mutex<CallRecord>>,
+}
+
+/// What one call learned besides its answer.
+#[derive(Default)]
+pub(crate) struct CallRecord {
+    /// Arguments that the call dropped because no value of theirs is valid.
+    pub(crate) ignored: Vec<IgnoredArgument>,
+    /// The codebase client that the call answered about, when it resolved one
+    /// through the codebase selector. The index freshness describes it.
+    pub(crate) subject: Option<Client>,
+    /// The completeness evidence of the query.
+    pub(crate) evidence: Evidence,
+}
+
+// `Client` has no `Debug`: it holds credentials. The record names only the
+// codebase of its subject.
+impl std::fmt::Debug for CallRecord {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CallRecord")
+            .field("ignored", &self.ignored)
+            .field(
+                "subject",
+                &self.subject.as_ref().and_then(Client::codebase_raw),
+            )
+            .field("evidence", &self.evidence)
+            .finish()
+    }
 }
 
 impl CallBudget {
     /// A call that must end by `deadline`.
     pub(crate) fn until(deadline: Instant) -> Self {
-        Self {
-            deadline: Some(deadline),
-            partial_answers: PartialAnswers::default(),
-        }
+        Self::with_deadline(Some(deadline))
     }
 
     /// A call that nothing cuts off. The edit tools use it: they change files,
     /// and a call cut off after the change would report a failure for an edit
     /// that happened.
     pub(crate) fn unbounded() -> Self {
+        Self::with_deadline(None)
+    }
+
+    fn with_deadline(deadline: Option<Instant>) -> Self {
         Self {
-            deadline: None,
+            deadline,
             partial_answers: PartialAnswers::default(),
+            record: Arc::default(),
         }
     }
 
@@ -59,30 +91,41 @@ impl CallBudget {
             .with_partial_answers(self.partial_answers.clone())
     }
 
-    /// Add each partial answer to the model-facing content and to separate
-    /// native metadata. An error result has no answer to qualify.
-    pub(crate) fn with_partial_notes(&self, mut result: CallToolResult) -> CallToolResult {
-        if result.is_error == Some(true) {
-            return result;
-        }
-        let answers = self.partial_answers.take();
-        if answers.is_empty() {
-            return result;
-        }
-        let mut warnings = Vec::with_capacity(answers.len());
-        result.content.reserve(answers.len());
-        for answer in answers {
-            let warning = answer.to_string();
-            result
-                .content
-                .push(Content::text(format!("note: {warning}")));
-            warnings.push(Value::String(warning));
-        }
-        result
-            .meta
-            .get_or_insert_with(Meta::new)
-            .insert("semctlWarnings".to_string(), Value::Array(warnings));
-        result
+    /// The server spelling of an enumerated argument. A value outside `set` is
+    /// dropped and recorded, and the result names the valid values.
+    pub(crate) fn choice(&self, set: &ChoiceSet, raw: Option<&str>) -> Option<&'static str> {
+        set.tolerant(raw, &mut self.lock().ignored)
+    }
+
+    /// [`Self::choice`] for a list argument.
+    pub(crate) fn choices(&self, set: &ChoiceSet, raw: Option<&[String]>) -> Vec<&'static str> {
+        set.tolerant_list(raw.unwrap_or_default(), &mut self.lock().ignored)
+    }
+
+    /// Record the codebase client that this call answers about.
+    pub(crate) fn observe_subject(&self, client: &Client) {
+        self.lock().subject = Some(client.clone());
+    }
+
+    /// Record the completeness evidence of `output`.
+    pub(crate) fn observe_output(&self, output: &QueryOutput) {
+        self.lock().evidence = output.evidence;
+    }
+
+    /// Take the record when the call has finished.
+    pub(crate) fn take_record(&self) -> CallRecord {
+        std::mem::take(&mut *self.lock())
+    }
+
+    /// Take the partial graph answers when the call has finished.
+    pub(crate) fn take_partial_answers(&self) -> Vec<PartialAnswer> {
+        self.partial_answers.take()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, CallRecord> {
+        // Each change is one assignment or one push, so a panic cannot leave
+        // the record half changed. A poisoned lock still holds valid data.
+        self.record.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The moment the call must end by, or `None` when it is unbounded, for
@@ -123,11 +166,10 @@ impl CallBudget {
 
 /// The budget of a call to `tool` that starts at `now`.
 ///
-/// The edit tools are unbounded. Their commit runs in a blocking task that a
-/// timeout cannot interrupt, so a deadline could only misreport an edit that
-/// was applied and lose its `edit_id`. Every other tool has `deadline`.
+/// The edit tools are unbounded (see [`registry::ToolSpec::unbounded`]). Every
+/// other tool, and a name that no tool has, has `deadline`.
 pub(crate) fn call_budget(tool: &str, now: Instant, deadline: Duration) -> CallBudget {
-    if DIRECT_EDIT_TOOLS.contains(&tool) {
+    if registry::spec(tool).is_some_and(registry::ToolSpec::unbounded) {
         CallBudget::unbounded()
     } else {
         CallBudget::until(now + deadline)
@@ -145,18 +187,6 @@ pub(crate) fn deadline_result(op: &'static str, deadline: Duration) -> CallToolR
         ),
     );
     CallToolResult::error(error.into_contents())
-}
-
-/// The static name of the tool `name`, for an error that must name it.
-///
-/// The router builds each tool name from a string literal, so it is borrowed
-/// for the life of the program. A name that no tool has gets a generic label;
-/// the router refuses such a call before any deadline can fire.
-pub(super) fn tool_op(router: &ToolRouter<McpServer>, name: &str) -> &'static str {
-    match router.get(name).map(|tool| &tool.name) {
-        Some(Cow::Borrowed(op)) => op,
-        _ => "tool call",
-    }
 }
 
 #[cfg(test)]

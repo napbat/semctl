@@ -18,7 +18,11 @@ impl Session {
         // Query-only sessions must not opt into a background checkout reconcile.
         std::fs::write(checkout.config.join("semctl/config.toml"), "").unwrap();
         let mut child = checkout
-            .command(server, &checkout.root, &["--codebase", "A", "mcp"])
+            .command(
+                server,
+                &checkout.root,
+                &["--codebase", "A", "mcp", "--profile", "full"],
+            )
             .env("SEMCTX_MCP_UPDATE_CHECK", "0")
             .stdin(Stdio::piped())
             .spawn()
@@ -303,7 +307,7 @@ async fn empty_exact_lookups_keep_near_miss_suggestions_in_the_text_fallback() {
         let before = lookup_requests(&server).len();
         let result = session.call(tool, json!({"symbol": "Target"})).await;
         assert_eq!(result["isError"], false, "{result}");
-        assert!(result.get("_meta").is_none(), "{result}");
+        assert!(result["_meta"].get("semctlDisplay").is_none(), "{result}");
         let text = result["content"][0]["text"].as_str().unwrap();
         assert!(
             text.contains("Did you mean") && text.contains("`target`"),
@@ -342,7 +346,7 @@ async fn lookup_display_limits_fall_back_without_truncating_model_evidence() {
             .call("find_references", json!({"symbol": symbol}))
             .await;
         assert_eq!(result["isError"], false, "{result}");
-        assert!(result.get("_meta").is_none());
+        assert!(result["_meta"].get("semctlDisplay").is_none(), "{result}");
         assert!(
             result["content"][0]["text"]
                 .as_str()

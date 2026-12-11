@@ -116,6 +116,10 @@ pub(crate) struct SessionRequest {
     pub(crate) tool_deadline_secs: Option<u64>,
     /// Whether this session wants the update note.
     pub(crate) update_check: bool,
+    /// The `semctl mcp --profile` and `--tools` flags. A client that predates
+    /// the field omits it, which means no flags.
+    #[serde(default)]
+    pub(crate) tool_flags: crate::mcp::profile::McpToolFlags,
 }
 
 /// The first line a client sends on a new connection.
@@ -458,6 +462,10 @@ mod tests {
             resync_secs: Some(30),
             tool_deadline_secs: Some(45),
             update_check: true,
+            tool_flags: crate::mcp::profile::McpToolFlags {
+                profile: Some("core".into()),
+                tools: vec!["reaches".into()],
+            },
         }
     }
 
