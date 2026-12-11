@@ -62,13 +62,19 @@ pub async fn run(args: SearchArgs, cli: &Cli) -> Result<()> {
     }
     client = client.with_cached_local_root(std::env::current_dir().ok().as_deref());
 
+    // The command line applies the same tolerant rule as the MCP tools: an
+    // unknown value is dropped with a warning that names the valid values.
+    let mut ignored = Vec::new();
     let opts = query::SearchOpts {
-        prefer: args.prefer.clone(),
-        kinds: args.kinds.clone(),
+        prefer: query::choices::PREFER.tolerant(args.prefer.as_deref(), &mut ignored),
+        kinds: query::choices::CHUNK_KIND.tolerant_list(&args.kinds, &mut ignored),
         expand: args.expand,
-        scope: args.scope.clone(),
+        scope: query::choices::SCOPE.tolerant(args.scope.as_deref(), &mut ignored),
         codebase_ids: args.codebase_ids.clone(),
     };
+    for argument in &ignored {
+        crate::term::warn(&format!("ignored {argument}"));
+    }
     let out = query::search(
         &client,
         &args.query,

@@ -154,10 +154,10 @@ mod tests {
 
     #[tokio::test]
     async fn native_json_keeps_the_query_output_and_carries_warnings_separately() {
-        let output = QueryOutput {
-            text: "a.rs:1\n".to_string(),
-            display: Some(json!({"version": 1, "kind": "graph"})),
-        };
+        let output = QueryOutput::new(
+            "a.rs:1\n".to_string(),
+            Some(json!({"version": 1, "kind": "graph"})),
+        );
         let complete = serde_json::to_value(&output).unwrap();
         let warning =
             "the graph answer is partial (flow-truncated); a retry returns the same result";
