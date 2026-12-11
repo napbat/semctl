@@ -436,6 +436,9 @@ async fn handle(daemon: Arc<Daemon>, mut stream: Stream, connection: ConnectionG
         }
         Request::Status { .. } => answer_status(&daemon, &mut stream).await,
         Request::Stop { .. } => answer_stop(&daemon, &mut stream).await,
+        Request::IndexedPaths {
+            root, file_name, ..
+        } => answer_indexed_paths(&daemon, &mut stream, &root, &file_name).await,
     }
 }
 
@@ -478,6 +481,33 @@ async fn answer_status(daemon: &Arc<Daemon>, stream: &mut Stream) {
     // the daemon outgrows the scale it serves.
     if let Err(error) = handshake::write_answer_async(stream, &report).await {
         debug!(%error, "could not deliver the status line");
+    }
+}
+
+/// The most paths one indexed-path answer carries. A hook names one file, so
+/// a long list is no answer the hook can use.
+const MAX_INDEXED_PATHS: usize = 16;
+
+/// Answer one indexed-path request from the scan cache of the coordinator of
+/// `root`. The answer has no paths when no coordinator of this daemon keeps
+/// that checkout, or when it has not finished a scan.
+async fn answer_indexed_paths(
+    daemon: &Arc<Daemon>,
+    stream: &mut Stream,
+    root: &std::path::Path,
+    file_name: &str,
+) {
+    let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let paths = daemon
+        .engine
+        .registry()
+        .coordinators()
+        .iter()
+        .filter(|coordinator| coordinator.root() == root)
+        .find_map(|coordinator| coordinator.indexable_named(file_name, MAX_INDEXED_PATHS));
+    let answer = handshake::IndexedPaths { paths };
+    if let Err(error) = handshake::write_answer_async(stream, &answer).await {
+        debug!(%error, "could not deliver the indexed-path line");
     }
 }
 

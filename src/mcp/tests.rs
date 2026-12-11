@@ -993,7 +993,7 @@ fn phantom_guard_understands_host_mcp_prefixes() {
 
 #[test]
 fn nudge_copy_names_no_phantom_tools() {
-    use crate::commands::hook::message::{self, SearchKind, ToolNameStyle};
+    use crate::commands::hook::message::{self, SearchKind, Steer, ToolNameStyle};
     let tools = registered_tools();
     // Exercise EVERY message branch for all host naming styles — tier1 plus
     // all four tier2 tails (symbol, concept, literal, filename).
@@ -1003,14 +1003,18 @@ fn nudge_copy_names_no_phantom_tools() {
         ToolNameStyle::OmpNative,
         ToolNameStyle::OmpMarketplace,
     ] {
-        let copy = format!(
-            "{} {} {} {} {}",
-            message::tier1(names),
-            message::tier2(names, SearchKind::Content, 5, Some("symbol")), // Symbol tail
-            message::tier2(names, SearchKind::Content, 5, Some("how retry works")), // Concept tail
-            message::tier2(names, SearchKind::Content, 5, Some("foo|bar")), // Literal tail
-            message::tier2(names, SearchKind::Filename, 5, None),          // Filename tail
-        );
+        let steer = Steer::full(names);
+        let copy = [
+            message::tier1(&steer),
+            message::tier2(&steer, SearchKind::Content, 5, Some("symbol")),
+            message::tier2(&steer, SearchKind::Content, 5, Some("how retry works")),
+            message::tier2(&steer, SearchKind::Content, 5, Some("foo|bar")),
+            message::tier2(&steer, SearchKind::Filename, 5, None),
+        ]
+        .into_iter()
+        .map(|message| message.expect("a full session lists every tool"))
+        .collect::<Vec<_>>()
+        .join(" ");
         let phantoms = phantom_tools(&copy, &tools);
         assert!(
             phantoms.is_empty(),

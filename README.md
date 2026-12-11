@@ -584,8 +584,14 @@ in-process but delegates retrieval, authentication, and nudge state to the
 `semctl` subprocess. Graph views are native OMP/Tern components, with no graph
 HTTP listener, browser launcher, or viewer asset route. The subprocess owns
 requests to the configured server. Set
-`SEMCTX_HOOK_DISABLE=1` to disable all hook behavior or
-`SEMCTX_NUDGE_DISABLE=1` to disable only shell-search reminders.
+`SEMCTX_HOOK_DISABLE=1` to disable all hook behavior,
+`SEMCTX_HOOK_DISABLE_EVENTS=PostToolUse,SubagentStart` to disable the named
+events, or `SEMCTX_NUDGE_DISABLE=1` to disable only shell-search reminders.
+Every hook copy names only the MCP tools that the host's session lists. The
+tool events stay local where they can: a path rescue asks the running daemon
+for the indexed files of the checkout, and reads the server's file catalog
+only when no daemon keeps it. A caller notice after an edit asks the server
+for the outline and the callers, and caches the counts for the session.
 
 Observed semctx use cools further reminders for the active prompt. A new prompt
 or context reset re-arms guidance immediately; within one prompt, three
@@ -655,9 +661,11 @@ the host speaks a new model API, also add a wire format to
 `tests/hosts/model_server.ts`.
 
 `SEMCTX_HOOK_TRACE=<file>` also helps with host debugging. Each `semctl hook`
-run appends one JSON line with the event, host, tool name, `PreToolUse`
-decision, and whether the hook emitted context. A trace line never contains
-prompt text, tool input, or context text.
+run appends one JSON line with the event, host, tool name, session id,
+decision, and whether the hook emitted context. A path appears only as a short
+one-way hash. A trace line never contains prompt text, tool input, or context
+text. `semctl hook stats` summarizes a trace: how often each event fired, and
+how often the agent followed through, such as a semctx call after a reminder.
 
 To record fresh Codex, Claude, and OMP tool-event traces for the model-level
 golden prompts:

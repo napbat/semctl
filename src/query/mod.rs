@@ -31,6 +31,7 @@ pub use error::{FailureKind, ToolError};
 pub(crate) use file_context::{FileContextRequest, file_context};
 pub use overview::overview;
 
+pub(crate) use inspection::catalog_paths_named;
 #[cfg(test)]
 use inspection::human_bytes;
 pub use inspection::{

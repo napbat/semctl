@@ -56,7 +56,7 @@ pub(crate) const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const ATTACH_ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Message kinds a daemon accepts from a client.
-const REQUEST_KINDS: &[&str] = &["attach", "status", "stop"];
+const REQUEST_KINDS: &[&str] = &["attach", "status", "stop", "indexed_paths"];
 
 /// Message kinds a client accepts from a daemon.
 const RESPONSE_KINDS: &[&str] = &["attached", "rejected"];
@@ -145,6 +145,25 @@ pub(crate) enum Request {
         /// Wire version. Must equal [`PROTOCOL`].
         protocol: u32,
     },
+    /// Ask for the indexable files of one checkout that have one file name,
+    /// from the scan cache of its coordinator. One [`IndexedPaths`] line
+    /// answers, then the daemon closes.
+    IndexedPaths {
+        /// Wire version. Must equal [`PROTOCOL`].
+        protocol: u32,
+        /// The checkout root, as the client resolved it.
+        root: PathBuf,
+        /// The last path component to match, such as `lib.rs`.
+        file_name: String,
+    },
+}
+
+/// The answer to [`Request::IndexedPaths`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct IndexedPaths {
+    /// The matching checkout-relative paths, with `/` separators. `None` when
+    /// the daemon has no scan of that checkout to answer from.
+    pub(crate) paths: Option<Vec<String>>,
 }
 
 impl Request {
@@ -165,6 +184,15 @@ impl Request {
     /// Build a stop request.
     pub(crate) fn stop() -> Self {
         Self::Stop { protocol: PROTOCOL }
+    }
+
+    /// Build an indexed-path request.
+    pub(crate) fn indexed_paths(root: PathBuf, file_name: impl Into<String>) -> Self {
+        Self::IndexedPaths {
+            protocol: PROTOCOL,
+            root,
+            file_name: file_name.into(),
+        }
     }
 }
 
@@ -517,6 +545,24 @@ mod tests {
             decode_request(&stop),
             Ok(Request::Stop { protocol }) if protocol == PROTOCOL
         ));
+    }
+
+    #[test]
+    fn an_indexed_path_request_round_trips_with_its_root_and_file_name() {
+        let line = encode(&Request::indexed_paths(PathBuf::from("/repo"), "lib.rs"))
+            .expect("encode indexed_paths");
+
+        let Ok(Request::IndexedPaths {
+            protocol,
+            root,
+            file_name,
+        }) = decode_request(&line)
+        else {
+            panic!("an indexed-path request decodes");
+        };
+        assert_eq!(protocol, PROTOCOL);
+        assert_eq!(root, PathBuf::from("/repo"));
+        assert_eq!(file_name, "lib.rs");
     }
 
     #[test]

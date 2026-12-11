@@ -6,8 +6,14 @@ at their conventional root locations:
 - `skills/` contains reusable agent skills.
 - `.mcp.json` declares the shared `semctl mcp` server. Claude/Codex manifests
   reference it; OMP discovers it for linked and npm-installed packages.
-- `hooks/hooks.json` contains the lifecycle-hook subset supported by every
-  current host.
+- `hooks/hooks.json` contains the lifecycle hooks of Claude Code and Codex.
+  Codex ignores an event that it does not know, such as `PostToolUseFailure`,
+  so one file serves both hosts. `SessionStart` and `UserPromptSubmit` add
+  context, `PreToolUse` routes broad searches, `PostToolUse` names the callers
+  of edited declarations, `PostToolUseFailure` names the indexed file for a
+  missing path, and `SubagentStart` steers a new subagent. The OMP adapter
+  maps the OMP events that have a counterpart: session start, prompt, and tool
+  call.
 
 Each coding agent keeps only the adapter material that cannot be shared:
 

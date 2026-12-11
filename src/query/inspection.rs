@@ -41,6 +41,34 @@ pub(super) async fn fetch_files_page(
     client.get_page::<api::CodebaseFile>(&path).await
 }
 
+/// The catalogued paths of the bound codebase whose last component is
+/// `file_name`, in path order. Reads at most `max_pages` catalog pages, so a
+/// very large catalog gives a partial answer instead of a long wait.
+pub(crate) async fn catalog_paths_named(
+    client: &Client,
+    file_name: &str,
+    max_pages: u32,
+) -> anyhow::Result<Vec<String>> {
+    let codebase = client.codebase()?;
+    let mut paths = Vec::new();
+    for page in 0..max_pages {
+        let rows = fetch_files_page(client, codebase, page, FILES_PAGE_MAX).await?;
+        let read = (page as usize + 1) * FILES_PAGE_MAX as usize;
+        let last = rows.items.is_empty() || read >= rows.total as usize;
+        paths.extend(
+            rows.items
+                .into_iter()
+                .filter(|file| file.path.rsplit('/').next() == Some(file_name))
+                .map(|file| file.path),
+        );
+        if last {
+            break;
+        }
+    }
+    paths.sort_unstable();
+    Ok(paths)
+}
+
 /// Walk every page of a flat paginated list endpoint into one `Vec`. The graph
 /// list tools (imports / symbol-edges / external-links) want the whole result,
 /// but the endpoints now page, so fetch `pageSize`-row windows until the total

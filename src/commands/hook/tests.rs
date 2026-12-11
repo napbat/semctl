@@ -1,3 +1,4 @@
+use super::scope::{SearchScope, search_scope};
 use super::*;
 
 // Claude Code sends the hook payload in snake_case (`hook_event_name`,
@@ -30,7 +31,10 @@ fn the_prompt_search_never_asks_for_a_top_k_outside_1_to_1000() {
 
 #[test]
 fn unindexed_startup_notice_requires_opt_in_and_names_the_tool() {
-    let message = unindexed_notice(std::path::Path::new("/repo"));
+    let message = unindexed_notice(
+        std::path::Path::new("/repo"),
+        &message::Steer::full(message::ToolNameStyle::ClaudePlugin),
+    );
     assert!(message.contains("not indexed"), "{message}");
     assert!(
         message.contains("Do not index it automatically"),
@@ -49,7 +53,7 @@ fn unindexed_startup_notice_requires_opt_in_and_names_the_tool() {
 
 #[test]
 fn indexed_orientation_keeps_discovery_signal_without_slugs() {
-    let message = indexed_orientation();
+    let message = indexed_orientation(&message::Steer::full(message::ToolNameStyle::ClaudePlugin));
     assert!(message.starts_with("This repository is indexed by semctl."));
     for tool in [
         "search_codebase",
@@ -132,7 +136,7 @@ async fn omp_without_mounted_tools_suppresses_lifecycle_and_search_guidance() {
     assert!(user_prompt_context(&cli, &input).await.is_none());
     let (context, outcome) = pretooluse_nudge(&cli, &input).await;
     assert!(context.is_none());
-    assert_eq!(outcome, trace::ToolOutcome::Unavailable);
+    assert_eq!(outcome, trace::Outcome::Unavailable);
     assert!(!store.load(&input.session_id).server_instructions_emitted);
 }
 
@@ -426,7 +430,7 @@ fn finalize_unavailable_persists_count_but_does_not_fire() {
     let (msg, out) = finalize(
         st,
         escalation::Tier::Two,
-        message::ToolNameStyle::CodexPlugin,
+        &message::Steer::full(message::ToolNameStyle::CodexPlugin),
         message::SearchKind::Content,
         Some("x"),
         "p1",
@@ -454,7 +458,7 @@ fn finalize_available_fires_and_records() {
     let (msg, out) = finalize(
         st,
         escalation::Tier::Two,
-        message::ToolNameStyle::CodexPlugin,
+        &message::Steer::full(message::ToolNameStyle::CodexPlugin),
         message::SearchKind::Content,
         Some("parse_config"),
         "p1",
@@ -479,7 +483,7 @@ fn finalize_filename_kind_routes_to_file_tools_not_grep() {
     let (msg, _) = finalize(
         st,
         escalation::Tier::Two,
-        message::ToolNameStyle::CodexPlugin,
+        &message::Steer::full(message::ToolNameStyle::CodexPlugin),
         message::SearchKind::Filename,
         None,
         "p1",
@@ -681,7 +685,14 @@ fn every_host_and_event_gets_guidance_only_as_additional_context() {
         ("", "prompt-1", "omp"),
     ];
     for (turn_id, prompt_id, host) in hosts {
-        for event in ["SessionStart", "UserPromptSubmit", "PreToolUse"] {
+        for event in [
+            "SessionStart",
+            "UserPromptSubmit",
+            "PreToolUse",
+            "PostToolUse",
+            "PostToolUseFailure",
+            "SubagentStart",
+        ] {
             let input = HookInput {
                 hook_event_name: event.into(),
                 turn_id: turn_id.into(),
@@ -794,7 +805,14 @@ fn shared_hooks_are_wired_and_match_the_sniffer() {
         "compliance recording stays invisible"
     );
 
-    for event in ["SessionStart", "UserPromptSubmit", "PreToolUse"] {
+    for event in [
+        "SessionStart",
+        "UserPromptSubmit",
+        "PreToolUse",
+        "PostToolUse",
+        "PostToolUseFailure",
+        "SubagentStart",
+    ] {
         let cmd = &v["hooks"][event][0]["hooks"][0]["command"];
         assert_eq!(cmd, "semctl hook", "{event} → semctl hook");
         assert!(
@@ -813,5 +831,21 @@ fn shared_hooks_are_wired_and_match_the_sniffer() {
     assert!(
         v["hooks"].get("PostCompact").is_none(),
         "SessionStart(source=compact) already restores context"
+    );
+
+    // Codex reports every file edit as `apply_patch`, which its matcher
+    // aliases as `Edit` and `Write`; Claude Code names each edit tool.
+    let edit_matcher = v["hooks"]["PostToolUse"][0]["matcher"]
+        .as_str()
+        .expect("edit matcher");
+    for tool in ["Edit", "MultiEdit", "Write"] {
+        assert!(edit_matcher.split('|').any(|name| name == tool), "{tool}");
+    }
+    let failure_matcher = v["hooks"]["PostToolUseFailure"][0]["matcher"]
+        .as_str()
+        .expect("failure matcher");
+    assert!(
+        !failure_matcher.split('|').any(|name| name == "Write"),
+        "a write creates its file, so its failure is never a wrong path"
     );
 }

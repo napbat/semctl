@@ -76,7 +76,7 @@ pub enum Command {
     Inspect(commands::inspect::InspectCommand),
 
     /// Wire semctl into your AI coding tools (Claude Code, Codex CLI, Oh My Pi,
-    /// Cursor, VS Code, OpenCode, GitHub Copilot CLI). Interactive by default —
+    /// Cursor, VS Code, `OpenCode`, GitHub Copilot CLI). Interactive by default —
     /// the checklist shows the current wiring; check a tool to install it,
     /// uncheck to remove it. Scriptable: `semctl install claude`,
     /// `semctl install cursor`, `--all`, or `--none`.
