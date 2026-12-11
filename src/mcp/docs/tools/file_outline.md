@@ -1,1 +1,1 @@
-Show the table of contents of one indexed file. Returns its declarations in source order, nested, each with line range, kind, and qualified name. Limit with `max_depth` and `kinds`; set `include_body: true` for each declaration body. A file that is not indexed returns an error.
+Show the table of contents of one indexed file. Returns its declarations in source order, nested, each with the `line:column` of its name, kind, and qualified name. Limit with `max_depth` and `kinds`; set `include_body: true` for each declaration body. A file that is not indexed returns an error.

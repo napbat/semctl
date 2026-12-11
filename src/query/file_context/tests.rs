@@ -13,9 +13,16 @@ const BATCH: &str = "POST /v1/codebases/c/graph/batch";
 const IMPORTS: &str = "GET /v1/codebases/c/graph/imports?";
 const LINKS: &str = "GET /v1/codebases/c/graph/external-links?";
 
+fn at(line: u32, column: u32) -> Value {
+    json!({"line": line, "column": column, "columnUtf16": column, "byte": 0})
+}
+
+/// `fn {symbol}` from `line` through `line + 2`.
 fn entry(symbol: &str, line: u32, depth: u32) -> Value {
     json!({
-        "chunkId": format!("chunk-{symbol}"), "lineStart": line, "lineEnd": line + 2,
+        "chunkId": format!("chunk-{symbol}"),
+        "nameRange": {"start": at(line, 4), "end": at(line, 4 + 3)},
+        "range": {"start": at(line, 1), "end": at(line + 3, 1)},
         "kind": "function", "symbol": symbol, "depth": depth,
     })
 }
@@ -24,11 +31,12 @@ fn outline(path: &str, entries: &[Value]) -> Reply {
     Reply::ok(&json!({"path": path, "entries": entries}).to_string())
 }
 
+/// An occurrence of `symbol` at column 5 of `line`.
 fn hit(path: &str, line: u32, symbol: &str) -> Value {
     json!({
         "domainId": "code", "id": format!("{path}:{line}"), "score": 1.0,
-        "path": path, "lineStart": line, "lineEnd": line, "symbol": symbol,
-        "snippet": "",
+        "path": path, "range": {"start": at(line, 5), "end": at(line, 8)},
+        "symbol": symbol, "snippet": "",
     })
 }
 
@@ -92,10 +100,10 @@ async fn a_file_card_holds_its_outline_its_callers_and_both_import_directions() 
     let text = output.text;
     assert!(text.starts_with("## `src/lib.rs`"), "{text}");
     assert!(text.contains("outline (3 rows):"), "{text}");
-    assert!(text.contains("  - 2-4 function `inner`"), "{text}");
+    assert!(text.contains("  - 2:4 function `inner`"), "{text}");
     assert!(
         text.contains(
-            "- `run`: 3 callers in 2 other files: src/main.rs:4, src/cli.rs:9, src/lib.rs:20"
+            "- `run`: 3 callers in 2 other files: src/main.rs:4:5, src/cli.rs:9:5, src/lib.rs:20:5"
         ),
         "{text}"
     );
@@ -169,7 +177,10 @@ async fn concurrent_targets_keep_their_order_and_drop_only_the_unanswered_ones()
         1,
         "a repeated target answers once"
     );
-    assert!(text.contains("definitions (1): src/config.rs:7"), "{text}");
+    assert!(
+        text.contains("definitions (1): src/config.rs:7:5"),
+        "{text}"
+    );
     let dropped = &text[text.find("dropped_targets:").expect("a dropped list")..];
     assert!(
         dropped.contains("- `src/missing.rs`: not an indexed file of this codebase"),

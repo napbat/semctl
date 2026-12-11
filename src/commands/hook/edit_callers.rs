@@ -271,11 +271,7 @@ fn count_outside(key: String, own_path: &str, hits: &[api::SearchHit], now: u64)
     let sample = outside
         .iter()
         .take(MAX_SAMPLE)
-        .map(|hit| {
-            let path = hit.path.as_deref().unwrap_or_default();
-            hit.line_start
-                .map_or_else(|| path.to_string(), |line| format!("{path}:{line}"))
-        })
+        .map(|hit| crate::query::hit_location(hit, None))
         .collect();
     CallerCount {
         key,
@@ -354,10 +350,15 @@ mod tests {
             codebase: "c".into(),
             root: dir.path().to_path_buf(),
         };
+        let at = |line: u32, column: u32| json!({"line": line, "column": column, "columnUtf16": column, "byte": 0});
         let outline = json!({"path": "src/lib.rs", "entries": [
-            {"chunkId": "1", "lineStart": 1, "lineEnd": 3, "kind": "function",
+            {"chunkId": "1", "kind": "function",
+             "nameRange": {"start": at(1, 8), "end": at(1, 11)},
+             "range": {"start": at(1, 1), "end": at(4, 1)},
              "symbol": "run", "qualifiedSymbol": "crate::run", "depth": 0},
-            {"chunkId": "2", "lineStart": 5, "lineEnd": 5, "kind": "function",
+            {"chunkId": "2", "kind": "function",
+             "nameRange": {"start": at(5, 4), "end": at(5, 10)},
+             "range": {"start": at(5, 1), "end": at(6, 1)},
              "symbol": "helper", "depth": 0},
         ]});
         let calls = Value::Array(vec![hit_json("src/main.rs", 4), hit_json("src/lib.rs", 5)]);
@@ -369,10 +370,13 @@ mod tests {
         (dir, checkout, stub)
     }
 
+    /// A call site at column 5 of `line`.
     fn hit_json(path: &str, line: u32) -> Value {
+        let at =
+            |column: u32| json!({"line": line, "column": column, "columnUtf16": column, "byte": 0});
         json!({
             "domainId": "code", "id": format!("{path}:{line}"), "score": 1.0,
-            "path": path, "lineStart": line, "lineEnd": line, "snippet": "",
+            "path": path, "range": {"start": at(5), "end": at(8)}, "snippet": "",
         })
     }
 
@@ -398,7 +402,7 @@ mod tests {
             .context
             .expect("the first edit hears about the callers");
         assert!(
-            text.contains("- `run`: 1 caller in 1 other file (src/main.rs:4)"),
+            text.contains("- `run`: 1 caller in 1 other file (src/main.rs:4:5)"),
             "{text}"
         );
         assert_eq!(first.outcome, Some(Outcome::CallersNoted));
@@ -461,7 +465,7 @@ mod tests {
 
         assert_eq!(count.callers, 3);
         assert_eq!(count.files, 2);
-        assert_eq!(count.sample, ["src/main.rs:4", "src/cli.rs:9"]);
+        assert_eq!(count.sample, ["src/main.rs:4:5", "src/cli.rs:9:5"]);
         assert_eq!(count.checked_at, 7);
     }
 

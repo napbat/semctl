@@ -5,10 +5,11 @@ import { readDisplay, type Display, type Hit } from "./inspector";
 import { resultGraph } from "./result-graph";
 
 afterEach(() => { resetConcepts(); setGraphColorMode("concepts"); });
-function sourceHit(codebaseId: string, startLine: number): Hit {
+function sourceHit(codebaseId: string, line: number): Hit {
 	return { codebaseId, path: "src/shared/file.ts", symbol: "render", qualifiedName: "app.render", language: "typescript", kind: "function",
-		score: null, startLine, endLine: startLine + 1, startByte: null, endByte: null, snippet: null,
-		snippetStartLine: null, snippetEndLine: null, snippetStartByte: null, snippetEndByte: null, focusLine: null, focusByte: null,
+		score: null, range: null, chunk: null, snippet: null,
+		nameRange: { start: { line, column: 17, columnUtf16: 17, byte: 0 }, end: { line, column: 23, columnUtf16: 23, byte: 6 } },
+		snippetStartLine: null, snippetEndLine: null, snippetStartByte: null, snippetEndByte: null,
 		binding: { state: "not-probed", reason: null } };
 }
 

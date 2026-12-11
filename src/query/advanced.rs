@@ -295,10 +295,11 @@ pub async fn search_symbols(
             for hit in &hits {
                 writeln!(
                     out,
-                    "{}:{}-{}  {}  {}  [{} project={} score={}]",
-                    local_path(client.local_root(), &hit.path),
-                    hit.line_start,
-                    hit.line_end,
+                    "{}  {}  {}  [{} project={} score={}]",
+                    api::located(
+                        &local_path(client.local_root(), &hit.path),
+                        Some(hit.anchor())
+                    ),
                     hit.qualified_name,
                     hit.kind,
                     hit.language,
@@ -560,14 +561,7 @@ fn render_type_hierarchy(client: &Client, hierarchy: &api::TypeHierarchy) -> Str
     for node in &hierarchy.nodes {
         let location = node.path.as_deref().map_or_else(
             || "external".into(),
-            |path| {
-                format!(
-                    "{}:{}-{}",
-                    local_path(client.local_root(), path),
-                    node.line_start.unwrap_or_default(),
-                    node.line_end.unwrap_or_default()
-                )
-            },
+            |path| api::located(&local_path(client.local_root(), path), node.anchor()),
         );
         writeln!(out, "  {}  {}  {}", node.identity, node.kind, location)
             .expect("writing to a String cannot fail");
@@ -680,9 +674,14 @@ mod tests {
             limit: 50,
         };
         for count in [0, 1, 33] {
+            // `run` follows an emoji on line 8: character column 12 is UTF-16
+            // column 13.
             let hit = serde_json::json!({
                 "codebaseId": "A", "path": "src/lib.rs",
-                "lineStart": 8, "lineEnd": 9, "byteStart": 40, "byteEnd": 60,
+                "nameRange": {"start": {"line": 8, "column": 12, "columnUtf16": 13, "byte": 47},
+                              "end": {"line": 8, "column": 15, "columnUtf16": 16, "byte": 50}},
+                "range": {"start": {"line": 8, "column": 1, "columnUtf16": 1, "byte": 36},
+                          "end": {"line": 10, "column": 1, "columnUtf16": 1, "byte": 60}},
                 "name": "run", "qualifiedName": "crate::run",
                 "kind": "function", "project": "app", "language": "rust", "score": 7
             });
@@ -700,8 +699,18 @@ mod tests {
                     assert_eq!(display["symbols"][0]["symbol"], query);
                     assert_eq!(display["symbols"][0]["hits"][0]["score"], 7.0);
                     assert_eq!(display["symbols"][0]["hits"][0]["project"], "app");
+                    let name = &display["symbols"][0]["hits"][0]["nameRange"]["start"];
+                    assert_eq!(name["column"], 12);
+                    assert_eq!(name["columnUtf16"], 13);
                 } else {
                     assert!(output.display.is_none());
+                }
+                if count > 0 {
+                    assert!(
+                        output.text.starts_with("src/lib.rs:8:12  crate::run"),
+                        "{}",
+                        output.text
+                    );
                 }
                 assert_eq!(stub.requests(), 1);
                 assert_eq!(
@@ -751,7 +760,11 @@ mod tests {
             let outline = serde_json::from_value(serde_json::json!({
                 "path": path,
                 "entries": [{
-                    "chunkId": "one", "lineStart": 2, "lineEnd": 3,
+                    "chunkId": "one",
+                    "nameRange": {"start": {"line": 2, "column": 4, "columnUtf16": 4, "byte": 9},
+                                  "end": {"line": 2, "column": 7, "columnUtf16": 7, "byte": 12}},
+                    "range": {"start": {"line": 2, "column": 1, "columnUtf16": 1, "byte": 6},
+                              "end": {"line": 4, "column": 1, "columnUtf16": 1, "byte": 30}},
                     "kind": "function", "body": "\r\n    ```\r\n"
                 }]
             }))

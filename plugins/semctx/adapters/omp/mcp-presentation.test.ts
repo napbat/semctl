@@ -52,8 +52,8 @@ function session() {
 function display() {
 	return { version: 1, kind: "search", query: "query", indexWarning: null, hits: [{
 		path: "src/main.ts", symbol: "main", qualifiedName: "main", language: "typescript", kind: "function", score: 2,
-		startLine: 1, endLine: 1, startByte: null, endByte: null, snippet: "function main() {}",
-		snippetStartLine: 1, snippetEndLine: 1, snippetStartByte: null, snippetEndByte: null, focusLine: 1, focusByte: null,
+		range: null, nameRange: null, chunk: { lineStart: 1, lineEnd: 1, byteStart: 0, byteEnd: 18 }, snippet: "function main() {}",
+		snippetStartLine: 1, snippetEndLine: 1, snippetStartByte: null, snippetEndByte: null,
 		codebaseId: "cb", binding: { state: "not-probed", reason: null },
 	}], identity: { codebaseId: "cb", name: null, localRoot: null, copy: "canonical" } };
 }

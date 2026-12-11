@@ -18,7 +18,7 @@ use std::path::Path;
 use tokio::task::JoinSet;
 
 use super::inspection::{GRAPH_LIST_CAP, fetch_all_pages};
-use super::render::{local_path, markdown_code};
+use super::render::{hit_location, local_path, markdown_code};
 use super::{Evidence, QueryOutput, ToolError, bound_codebase, urlencode};
 use crate::client::{Client, api};
 
@@ -364,7 +364,7 @@ fn render_card(
             write_capped(
                 out,
                 "definitions",
-                definitions.iter().map(|hit| hit_location(root, hit)),
+                definitions.iter().map(|hit| hit_location(hit, root)),
                 definitions.len(),
                 MAX_DEFINITIONS,
             );
@@ -516,15 +516,6 @@ async fn edge_list<T: serde::de::DeserializeOwned>(
     Ok(EdgeList { rows, capped })
 }
 
-fn hit_location(root: Option<&Path>, hit: &api::SearchHit) -> String {
-    let path = local_path(root, hit.path.as_deref().unwrap_or("?"));
-    match (hit.line_start, hit.line_end) {
-        (Some(start), Some(end)) if end > start => format!("{path}:{start}-{end}"),
-        (Some(start), _) => format!("{path}:{start}"),
-        _ => path,
-    }
-}
-
 /// Write `label (shown of total): a, b, c`, or nothing for an empty list.
 fn write_capped(
     out: &mut String,
@@ -566,12 +557,8 @@ fn render_outline_rows(out: &mut String, outline: &api::FileOutline) {
             .symbol
             .as_deref()
             .map_or_else(String::new, |symbol| format!(" {}", markdown_code(symbol)));
-        writeln!(
-            out,
-            "{indent}- {}-{} {kind}{name}",
-            entry.line_start, entry.line_end
-        )
-        .expect("writing to a String cannot fail");
+        writeln!(out, "{indent}- {} {kind}{name}", entry.anchor())
+            .expect("writing to a String cannot fail");
     }
 }
 
@@ -612,7 +599,7 @@ fn render_callers(
             .hits
             .iter()
             .take(MAX_CALLERS_SHOWN)
-            .map(|hit| hit_location(root, hit))
+            .map(|hit| hit_location(hit, root))
             .collect();
         let more = total - shown.len();
         writeln!(

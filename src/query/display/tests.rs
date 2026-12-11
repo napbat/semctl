@@ -1,15 +1,31 @@
 use super::*;
 
+/// A declaration of lines 8 and 9. Its name follows an emoji on line 9, so
+/// character column 5 is UTF-16 column 6.
 fn hit(codebase: Option<&str>, snippet: &str) -> api::SearchHit {
     serde_json::from_value(serde_json::json!({
         "domainId": "code", "id": "hit", "score": 2.0,
         "path": "src/lib.rs", "codebaseId": codebase,
-        "lineStart": 8, "lineEnd": 9, "byteStart": 40, "byteEnd": 60,
-        "snippet": snippet, "focusLine": 9, "focusByte": 44,
+        "range": declaration(), "nameRange": name(),
+        "snippet": snippet,
         "snippetLineStart": 8, "snippetLineEnd": 9,
         "snippetByteStart": 40, "snippetByteEnd": 60
     }))
     .unwrap()
+}
+
+fn declaration() -> Value {
+    serde_json::json!({
+        "start": {"line": 8, "column": 1, "columnUtf16": 1, "byte": 40},
+        "end": {"line": 10, "column": 1, "columnUtf16": 1, "byte": 60}
+    })
+}
+
+fn name() -> Value {
+    serde_json::json!({
+        "start": {"line": 9, "column": 5, "columnUtf16": 6, "byte": 44},
+        "end": {"line": 9, "column": 8, "columnUtf16": 9, "byte": 47}
+    })
 }
 
 #[test]
@@ -45,7 +61,7 @@ fn content() -> api::FileContent {
 fn symbol_hit() -> api::SymbolSearchHit {
     serde_json::from_value(serde_json::json!({
         "codebaseId": "A", "path": "src/lib.rs",
-        "lineStart": 8, "lineEnd": 9, "byteStart": 40, "byteEnd": 60,
+        "range": declaration(), "nameRange": name(),
         "name": "run", "qualifiedName": "crate::run",
         "kind": "function", "project": "crates/app/Cargo.toml",
         "language": "rust", "score": 4_294_967_295_u32
@@ -91,9 +107,9 @@ fn graph_lookup_preserves_current_and_legacy_provenance_without_relevance_scores
         assert_eq!(row["referenceKind"], "assignment");
         assert_eq!(row["externalTarget"], "rust:external::target");
         assert_eq!(row["snippet"], snippet);
-        assert_eq!(row["startLine"], 8);
-        assert_eq!(row["endByte"], 60);
-        assert_eq!(row["focusByte"], 44);
+        assert_eq!(row["range"], declaration());
+        assert_eq!(row["nameRange"], name());
+        assert!(row["chunk"].is_null());
         assert_eq!(row["snippetStartByte"], 40);
         assert!(row["score"].is_null());
         assert_eq!(row["binding"]["state"], "not-probed");
@@ -113,7 +129,9 @@ fn graph_lookup_preserves_current_and_legacy_provenance_without_relevance_scores
         "externalTarget",
         "project",
         "score",
-        "startLine",
+        "range",
+        "nameRange",
+        "chunk",
     ] {
         assert!(row[field].is_null(), "{field}");
     }
@@ -131,10 +149,8 @@ fn symbol_search_retains_real_score_project_and_coordinates_without_source_claim
     assert_eq!(row["qualifiedName"], "crate::run");
     assert_eq!(row["project"], "crates/app/Cargo.toml");
     assert_eq!(row["score"], f64::from(u32::MAX));
-    assert_eq!(row["startLine"], 8);
-    assert_eq!(row["endLine"], 9);
-    assert_eq!(row["startByte"], 40);
-    assert_eq!(row["endByte"], 60);
+    assert_eq!(row["range"], declaration());
+    assert_eq!(row["nameRange"], name());
     assert!(row["snippet"].is_null());
     assert_eq!(row["binding"]["state"], "not-probed");
     let mut zero = symbol_hit();
@@ -404,8 +420,8 @@ fn search_preserves_coordinates_and_binding_without_cross_copy_roots() {
     let bound = search(&client, "query", &hits, &[HitSource::Bound], scope, None).unwrap();
     assert!(bound["identity"]["localRoot"].is_string());
     assert_eq!(bound["hits"][0]["binding"]["state"], "bound");
-    assert_eq!(bound["hits"][0]["startLine"], 8);
-    assert_eq!(bound["hits"][0]["focusLine"], 9);
+    assert_eq!(bound["hits"][0]["range"]["start"]["line"], 8);
+    assert_eq!(bound["hits"][0]["nameRange"]["start"]["line"], 9);
     assert_eq!(bound["hits"][0]["snippetStartByte"], 40);
     let states = [
         (HitSource::ChangedLocal, "changed-local"),
@@ -458,11 +474,11 @@ fn search_preserves_coordinates_and_binding_without_cross_copy_roots() {
     assert_eq!(local["byteStart"], 40);
     assert!(local["identity"]["localRoot"].is_string());
     let mut incomplete = hit(Some("A"), "");
-    incomplete.line_start = None;
+    incomplete.range = None;
     incomplete.snippet_line_start = None;
     incomplete.score = f64::NAN;
     let display = search(&client, "query", &[incomplete], &[], scope, None).unwrap();
-    assert!(display["hits"][0]["startLine"].is_null());
+    assert!(display["hits"][0]["range"].is_null());
     assert!(display["hits"][0]["snippetStartLine"].is_null());
     assert!(display["hits"][0]["score"].is_null());
 }

@@ -8,6 +8,7 @@ import { GraphInspector, readGraph, type GraphData, type GraphNavigation } from 
 import { strengths } from "./graph-data/matches.js";
 import { matchScoreIndicator, matchVerificationIcon } from "./match-indicators";
 import { resultGraph } from "./result-graph";
+import { anchor, anchorPosition } from "./source-location";
 import { readWarnings } from "./partial-answers";
 import { acceptConceptOverview, conceptRevision, lookupConcept, subscribeConcepts } from "./concept-colors";
 import { nativeElement, supportsElements } from "./native-elements";
@@ -41,11 +42,17 @@ const SERVERS = new Set(["semctx", "semctx:semctx"]);
 type Obj = Record<string, unknown>;
 interface Identity { codebaseId: string | null; name: string | null; localRoot: string | null; copy: "checkout" | "canonical" }
 
+/** 1-based line, character column, and UTF-16 column; 0-based UTF-8 byte. */
+export interface SourcePosition { line: number; column: number; columnUtf16: number; byte: number }
+/** An exact extent. `end` is exclusive. */
+export interface SourceRange { start: SourcePosition; end: SourcePosition }
+/** The inclusive lines and the bytes of a chunk, which has no columns. */
+export interface ChunkSpan { lineStart: number; lineEnd: number; byteStart: number; byteEnd: number }
 export interface Hit {
 	path: string | null; symbol: string | null; qualifiedName: string | null; language: string | null; kind: string | null;
-	score: number | null; startLine: number | null; endLine: number | null; startByte: number | null; endByte: number | null;
+	score: number | null; range: SourceRange | null; nameRange: SourceRange | null; chunk: ChunkSpan | null;
 	snippet: string | null; snippetStartLine: number | null; snippetEndLine: number | null;
-	snippetStartByte: number | null; snippetEndByte: number | null; focusLine: number | null; focusByte: number | null;
+	snippetStartByte: number | null; snippetEndByte: number | null;
 	enclosingSymbol?: string | null; isWrite?: boolean | null; referenceNamespace?: string | null;
 	referenceKind?: string | null; externalTarget?: string | null; project?: string | null;
 	expanded?: boolean | null; expansionReason?: string | null;
@@ -94,14 +101,17 @@ function bounded(value: unknown, localOverview = false): boolean {
 	}
 	return Buffer.byteLength(JSON.stringify(value), "utf8") <= maxBytes;
 }
+const position = (v: unknown): v is SourcePosition => object(v) && [v.line, v.column, v.columnUtf16].every(n => integer(n) && n >= 1) && integer(v.byte) && v.byte >= 0;
+const sourceRange = (v: unknown) => v === null || (object(v) && position(v.start) && position(v.end) && v.start.byte <= v.end.byte);
+const chunkSpan = (v: unknown) => v === null || (object(v) && [v.lineStart, v.lineEnd].every(n => integer(n) && n >= 1) &&
+	[v.byteStart, v.byteEnd].every(n => integer(n) && n >= 0) && (v.lineStart as number) <= (v.lineEnd as number) && (v.byteStart as number) <= (v.byteEnd as number));
 function hit(v: unknown): v is Hit {
 	if (!object(v) || !["path", "symbol", "qualifiedName", "language", "kind", "snippet", "codebaseId"].every(k => nullableString(v[k]))) return false;
 	if (!(v.score === null || (typeof v.score === "number" && Number.isFinite(v.score)))) return false;
 	if (!["enclosingSymbol", "referenceNamespace", "referenceKind", "externalTarget", "project", "expansionReason"].every(k => v[k] === undefined || nullableString(v[k])) ||
 		![v.isWrite, v.expanded].every(flag => flag === undefined || flag === null || typeof flag === "boolean")) return false;
-	if (!nullableRange(v.startLine, v.endLine, 0) || !nullableRange(v.startByte, v.endByte, 0) ||
-		!nullableRange(v.snippetStartLine, v.snippetEndLine, 0) || !nullableRange(v.snippetStartByte, v.snippetEndByte, 0) ||
-		!coordinate(v.focusLine, 0) || !coordinate(v.focusByte, 0)) return false;
+	if (!sourceRange(v.range) || !sourceRange(v.nameRange) || !chunkSpan(v.chunk) ||
+		!nullableRange(v.snippetStartLine, v.snippetEndLine, 0) || !nullableRange(v.snippetStartByte, v.snippetEndByte, 0)) return false;
 	return object(v.binding) && ["bound", "changed-local", "range-mismatch", "unverified", "not-probed"].includes(String(v.binding.state)) && nullableString(v.binding.reason);
 }
 function hits(v: unknown): v is Hit[] { return Array.isArray(v) && v.length <= MAX_HITS && v.every(hit); }
@@ -165,11 +175,11 @@ function lineCount(s: string): number { return s.length === 0 ? 0 : s.split("\n"
 export function snippetWindow(h: Hit): { start: number; end: number; focus?: number; mark?: readonly [number, number] } | undefined {
 	if (h.snippet === null || h.snippetStartLine === null || h.snippetStartLine < 1 || h.snippetEndLine === null ||
 		lineCount(h.snippet) !== h.snippetEndLine - h.snippetStartLine + 1) return undefined;
-	const focus = h.focusLine !== null && h.focusLine >= h.snippetStartLine && h.focusLine <= h.snippetEndLine &&
-		(h.focusByte === null || h.snippetStartByte === null || h.snippetEndByte === null ||
-			(h.focusByte >= h.snippetStartByte && h.focusByte < h.snippetEndByte)) ? h.focusLine : undefined;
-	const range = h.focusLine === null && h.startLine !== null && h.startLine > 0 && h.endLine !== null && h.endLine >= h.startLine
-		? [Math.max(h.startLine, h.snippetStartLine), Math.min(h.endLine, h.snippetEndLine)] as const : undefined;
+	const at = anchorPosition(h);
+	const focus = at && at.line >= h.snippetStartLine && at.line <= h.snippetEndLine &&
+		(h.snippetStartByte === null || h.snippetEndByte === null ||
+			(at.byte >= h.snippetStartByte && at.byte < h.snippetEndByte)) ? at.line : undefined;
+	const range = !at && h.chunk ? [Math.max(h.chunk.lineStart, h.snippetStartLine), Math.min(h.chunk.lineEnd, h.snippetEndLine)] as const : undefined;
 	return { start: h.snippetStartLine, end: h.snippetEndLine, focus,
 		mark: focus !== undefined ? [focus, focus] : range && range[0] <= range[1] ? range : undefined };
 }
@@ -183,9 +193,7 @@ function sourceLink(id: Identity, h: Hit): string | undefined {
 	return pathToFileURL(file).href;
 }
 
-function location(h: Hit): string {
-	return `${h.path ?? "Path unavailable"}${h.startLine !== null && h.startLine > 0 ? `:${h.startLine}${h.endLine !== null && h.endLine !== h.startLine ? `–${h.endLine}` : ""}` : ""}`;
-}
+function location(h: Hit): string { return `${h.path ?? "Path unavailable"}${anchor(h)}`; }
 
 export class SemctlInspector implements NativeView {
 	private readonly expandedHits = new Set<number>();

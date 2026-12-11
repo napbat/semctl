@@ -9,6 +9,10 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+mod position;
+pub(crate) use position::located;
+pub use position::{ChunkSpan, SourcePosition, SourceRange};
+
 /// `GET /v1/domains` row. `#[serde(rename_all = "camelCase")]`
 /// keeps Rust field names `snake_case` while the wire stays
 /// camelCase to match the .NET server.
@@ -60,7 +64,10 @@ pub struct SearchRequestBody<'a> {
     pub granularity: Option<String>,
 }
 
-/// `POST /v1/search` response row.
+/// `POST /v1/search` response row. A symbol match (a definition, a reference,
+/// a call-graph node) carries `range` and, for a declaration, `name_range`. A
+/// chunk match carries `chunk`. The snippet fields locate `snippet`, which can
+/// differ from both.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchHit {
@@ -68,17 +75,17 @@ pub struct SearchHit {
     pub id: String,
     pub score: f64,
     pub path: Option<String>,
-    pub line_start: Option<u32>,
-    pub line_end: Option<u32>,
+    /// The whole declaration of a definition, or the occurrence of a
+    /// reference. For an expanded search hit, the declaration of
+    /// `enclosing_symbol`.
     #[serde(default)]
-    pub byte_start: Option<u32>,
+    pub range: Option<SourceRange>,
+    /// The identifier of the declaration of `range`. `None` for a reference.
     #[serde(default)]
-    pub byte_end: Option<u32>,
-    /// Where the cursor belongs inside the match — a declaration's NAME token,
-    /// which a leading attribute or doc comment puts below `line_start`.
-    pub focus_line: Option<u32>,
+    pub name_range: Option<SourceRange>,
+    /// The lines and bytes of a matched chunk. `None` for a symbol match.
     #[serde(default)]
-    pub focus_byte: Option<u32>,
+    pub chunk: Option<ChunkSpan>,
     #[serde(default)]
     pub snippet_line_start: Option<u32>,
     #[serde(default)]
@@ -148,13 +155,15 @@ pub struct FileOutline {
     pub entries: Vec<FileOutlineEntry>,
 }
 
-/// One row of a [`FileOutline`].
+/// One row of a [`FileOutline`]: one declaration of the file.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileOutlineEntry {
     pub chunk_id: String,
-    pub line_start: u32,
-    pub line_end: u32,
+    /// The identifier of the declaration.
+    pub name_range: SourceRange,
+    /// The whole declaration.
+    pub range: SourceRange,
     pub kind: String,
     pub symbol: Option<String>,
     #[serde(default)]
@@ -325,10 +334,10 @@ pub struct UnusedDefinition {
 pub struct SymbolSearchHit {
     pub codebase_id: String,
     pub path: String,
-    pub line_start: u32,
-    pub line_end: u32,
-    pub byte_start: u32,
-    pub byte_end: u32,
+    /// The identifier of the declaration.
+    pub name_range: SourceRange,
+    /// The whole declaration.
+    pub range: SourceRange,
     pub name: String,
     pub qualified_name: String,
     pub kind: String,
@@ -344,10 +353,12 @@ pub struct TypeHierarchyNode {
     pub name: String,
     pub qualified_name: String,
     pub path: Option<String>,
-    pub line_start: Option<u32>,
-    pub line_end: Option<u32>,
-    pub byte_start: Option<u32>,
-    pub byte_end: Option<u32>,
+    /// The identifier of the declaration. `None` for an external type.
+    #[serde(default)]
+    pub name_range: Option<SourceRange>,
+    /// The whole declaration. `None` for an external type.
+    #[serde(default)]
+    pub range: Option<SourceRange>,
     pub kind: String,
     pub external: bool,
 }
@@ -382,6 +393,7 @@ pub struct ImportEdge {
 }
 
 /// One reference→definition binding — `GET .../graph/symbol-edges`.
+/// `name_range` and `range` locate the definition in `to_file`.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SymbolEdge {
@@ -389,6 +401,8 @@ pub struct SymbolEdge {
     pub name: String,
     pub to_file: String,
     pub moniker: String,
+    pub name_range: SourceRange,
+    pub range: SourceRange,
 }
 
 /// One resolved cross-codebase link — `GET .../graph/external-links`.
@@ -407,6 +421,21 @@ pub struct ExternalLink {
     pub target_file: String,
     pub target_name: String,
     pub confidence: i32,
+    /// The exact declaration that the link lands on, when the server resolved
+    /// one.
+    #[serde(default)]
+    pub native_target: Option<NativeLanding>,
+}
+
+/// The positions of the declaration that an [`ExternalLink`] lands on, in
+/// `target_file`. Both are `None` for a module landing.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeLanding {
+    #[serde(default)]
+    pub name_range: Option<SourceRange>,
+    #[serde(default)]
+    pub range: Option<SourceRange>,
 }
 
 /// `GET /v1/codebases/{id}/projects` — the detected project graph.
@@ -470,15 +499,23 @@ pub struct CodebaseSummary {
     pub local_checkout_bound: bool,
 }
 
+/// The declaration that a symbolic edit targets: a qualified name, or a
+/// position. The server takes the character column that every output prints
+/// and converts it to bytes itself.
 #[derive(Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct SymbolTargetRequest {
+    /// Qualified identity of the declaration.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub qualified_name: Option<String>,
+    /// Codebase-relative path of a position target.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// 1-based line of a position target.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub line: Option<u32>,
+    /// 1-based character column of a position target, as `path:line:column`
+    /// in the outputs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub column: Option<u32>,
 }
@@ -519,14 +556,15 @@ pub struct InsertSymbolRequest {
     pub source: String,
 }
 
+/// One occurrence that a plan did not rewrite, and why.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct EditSite {
+    /// Empty for an issue of the whole plan.
     pub path: String,
-    pub line_start: u32,
-    pub line_end: u32,
-    pub byte_start: u64,
-    pub byte_end: u64,
+    /// The occurrence. `None` for an issue of the whole plan.
+    #[serde(default)]
+    pub range: Option<SourceRange>,
     pub category: String,
     pub reason: String,
 }

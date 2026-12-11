@@ -30,10 +30,8 @@ pub(super) fn types<'a>(symbol: &'a str, source: &'a api::TypeHierarchy) -> Grap
         hit.symbol = Some(&node.name);
         hit.qualified_name = Some(&node.qualified_name);
         hit.kind = Some(&node.kind);
-        hit.start_line = node.line_start;
-        hit.end_line = node.line_end;
-        hit.start_byte = node.byte_start;
-        hit.end_byte = node.byte_end;
+        hit.range = node.range.as_ref();
+        hit.name_range = node.name_range.as_ref();
         if node.external {
             hit.external_target = Some(&node.identity);
         }
@@ -127,10 +125,12 @@ pub(super) fn symbol_edges(edges: &[api::SymbolEdge], total: u32) -> Graph<'_> {
         let mut hit = location(Some(&edge.to_file));
         hit.symbol = Some(&edge.name);
         hit.qualified_name = Some(&edge.moniker);
+        hit.range = Some(&edge.range);
+        hit.name_range = Some(&edge.name_range);
         graph.node(
             &target,
             edge.moniker.as_str(),
-            Some(edge.to_file.clone()),
+            Some(api::located(&edge.to_file, Some(edge.anchor()))),
             Some(hit),
         );
         graph.edge(
@@ -174,13 +174,19 @@ pub(super) fn external_links(links: &[api::ExternalLink], total: u32) -> Graph<'
         hit.symbol = Some(&link.target_name);
         hit.external_target = Some(&link.descriptor);
         hit.codebase_id = Some(&link.target_codebase_id);
+        let landing = link.native_target.as_ref();
+        hit.range = landing.and_then(|landing| landing.range.as_ref());
+        hit.name_range = landing.and_then(|landing| landing.name_range.as_ref());
         let detail = format!(
             "{} · package={} · descriptor={} · codebase={} · file={} · confidence={}",
             link.ecosystem,
             link.target_package,
             link.descriptor,
             link.target_codebase_id,
-            link.target_file,
+            api::located(
+                &link.target_file,
+                landing.and_then(api::NativeLanding::anchor)
+            ),
             link.confidence
         );
         graph.node(&target, link.target_name.as_str(), Some(detail), Some(hit));
@@ -279,8 +285,8 @@ pub(super) fn outline(source: &api::FileOutline) -> Graph<'_> {
         hit.symbol = entry.symbol.as_deref();
         hit.qualified_name = entry.qualified_symbol.as_deref();
         hit.kind = Some(entry.symbol_kind.as_deref().unwrap_or(&entry.kind));
-        hit.start_line = Some(entry.line_start);
-        hit.end_line = Some(entry.line_end);
+        hit.range = Some(&entry.range);
+        hit.name_range = Some(&entry.name_range);
         hit.snippet = entry.body.as_deref();
         if entry
             .body
@@ -294,8 +300,10 @@ pub(super) fn outline(source: &api::FileOutline) -> Graph<'_> {
             &entry.chunk_id,
             label,
             Some(format!(
-                "depth={} · kind={} · lines={}-{}",
-                entry.depth, entry.kind, entry.line_start, entry.line_end
+                "depth={} · kind={} · position={}",
+                entry.depth,
+                entry.kind,
+                entry.anchor()
             )),
             Some(hit),
         );

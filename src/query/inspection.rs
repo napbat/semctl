@@ -3,8 +3,8 @@
 use std::fmt::Write;
 
 use super::render::{
-    local_path, markdown_cell, markdown_code, render_fenced, render_files, render_projects,
-    render_tree, truncation_note,
+    hit_location, local_path, markdown_cell, markdown_code, render_fenced, render_files,
+    render_projects, render_tree, truncation_note,
 };
 use super::{Client, ToolError, api, bound_codebase, urlencode};
 use crate::engine::CoordinatorStatus;
@@ -798,7 +798,10 @@ pub async fn symbol_edges(
             "| {} | {} | {} | {} |",
             markdown_cell(&local_path(root, &e.from_file)),
             markdown_cell(&e.name),
-            markdown_cell(&local_path(root, &e.to_file)),
+            markdown_cell(&api::located(
+                &local_path(root, &e.to_file),
+                Some(e.anchor())
+            )),
             markdown_cell(&e.moniker)
         )
         .expect("writing to a String cannot fail");
@@ -847,7 +850,12 @@ pub async fn external_links(
             "{} `{}`  ->  {} `{}`  ({} {}/{}, cb={} conf={})",
             local_path(root, &l.from_file),
             l.import_path,
-            l.target_file,
+            api::located(
+                &l.target_file,
+                l.native_target
+                    .as_ref()
+                    .and_then(api::NativeLanding::anchor)
+            ),
             l.target_name,
             l.ecosystem,
             l.target_package,
@@ -956,16 +964,10 @@ pub async fn batch_lookup(
             continue;
         }
         for h in &r.hits {
-            let loc = h.path.as_deref().unwrap_or("?");
             writeln!(
                 out,
                 "| {symbol} | {} |",
-                markdown_cell(&format!(
-                    "{}:{}-{}",
-                    local_path(root, loc),
-                    h.line_start.unwrap_or(0),
-                    h.line_end.unwrap_or(0)
-                ))
+                markdown_cell(&hit_location(h, root))
             )
             .expect("writing to a String cannot fail");
         }

@@ -147,7 +147,7 @@ pub(super) fn render_files(files: &[api::CodebaseFile], root: Option<&Path>) -> 
 pub(super) fn render_outline(outline: &api::FileOutline, root: Option<&Path>) -> String {
     let location = local_path(root, &outline.path);
     let mut out = format!(
-        "{} · {} outline entries\n\n| Depth | Lines | Kind | Symbol |\n| ---: | --- | --- | --- |\n",
+        "{} · {} outline entries\n\n| Depth | Position | Kind | Symbol |\n| ---: | --- | --- | --- |\n",
         markdown_code(&location),
         outline.entries.len(),
     );
@@ -159,10 +159,9 @@ pub(super) fn render_outline(outline: &api::FileOutline, root: Option<&Path>) ->
             .unwrap_or("-");
         writeln!(
             out,
-            "| {} | {}-{} | {} | {} |",
+            "| {} | {} | {} | {} |",
             entry.depth,
-            entry.line_start,
-            entry.line_end,
+            entry.anchor(),
             markdown_cell(entry.symbol_kind.as_deref().unwrap_or(&entry.kind)),
             markdown_cell(symbol)
         )
@@ -174,10 +173,7 @@ pub(super) fn render_outline(outline: &api::FileOutline, root: Option<&Path>) ->
             writeln!(
                 out,
                 "### {}\n",
-                markdown_code(&format!(
-                    "{location}:{}-{}",
-                    entry.line_start, entry.line_end
-                ))
+                markdown_code(&api::located(&location, Some(entry.anchor())))
             )
             .expect("writing to a String cannot fail");
             render_fenced(&mut out, body, source_language_hint(&outline.path));
@@ -599,14 +595,12 @@ fn write_marker(h: &api::SearchHit) -> String {
     }
 }
 
-/// `path:line-range` for a hit, absolutized against the local checkout when
-/// known. Shared by the hit renderer and the near-miss suggester.
-pub(super) fn hit_location(h: &api::SearchHit, root: Option<&Path>) -> String {
-    match (&h.path, h.line_start, h.line_end) {
-        (Some(p), Some(s), Some(e)) => format!("{}:{s}-{e}", local_path(root, p)),
-        (Some(p), Some(s), None) => format!("{}:{s}", local_path(root, p)),
-        (Some(p), _, _) => local_path(root, p),
-        _ => "(no location)".into(),
+/// `path:line:column` for a hit, or `path:start-end` for a chunk, absolutized
+/// against the local checkout when known. Shared by every hit renderer.
+pub(crate) fn hit_location(h: &api::SearchHit, root: Option<&Path>) -> String {
+    match &h.path {
+        Some(p) => api::located(&local_path(root, p), h.anchor()),
+        None => "(no location)".into(),
     }
 }
 
@@ -616,20 +610,22 @@ mod tests {
     use super::{HitContext, api, render_hits_inner, strip_verbatim_prefix};
     use crate::query::HitSource;
 
-    /// A `SearchHit` with a chosen chunk id + path — for the render test that
-    /// keys on those.
+    /// A chunk `SearchHit` with a chosen chunk id + path — for the render test
+    /// that keys on those.
     fn node(id: &str, path: &str) -> api::SearchHit {
         api::SearchHit {
             domain_id: "code".into(),
             id: id.into(),
             score: 0.0,
             path: Some(path.into()),
-            line_start: Some(1),
-            line_end: Some(2),
-            byte_start: Some(0),
-            byte_end: Some(1),
-            focus_line: Some(1),
-            focus_byte: Some(0),
+            range: None,
+            name_range: None,
+            chunk: Some(api::ChunkSpan {
+                line_start: 1,
+                line_end: 2,
+                byte_start: 0,
+                byte_end: 1,
+            }),
             snippet_line_start: Some(1),
             snippet_line_end: Some(2),
             snippet_byte_start: Some(0),
@@ -721,8 +717,9 @@ mod tests {
     fn symbol_search_hits() -> Vec<api::SearchHit> {
         let hit = |id: &str, fields: &str| {
             format!(
-                r#"{{"domainId":"code","id":"{id}","score":1.0,"path":"{id}.rs","lineStart":1,
-                    "lineEnd":2,"kind":"block","snippet":"{id}-snippet\n"{fields}}}"#
+                r#"{{"domainId":"code","id":"{id}","score":1.0,"path":"{id}.rs",
+                    "chunk":{{"lineStart":1,"lineEnd":2,"byteStart":0,"byteEnd":1}},
+                    "kind":"block","snippet":"{id}-snippet\n"{fields}}}"#
             )
         };
         let mut hits = vec![hit("body", r#","expanded":true"#)];
@@ -876,6 +873,34 @@ mod tests {
             !out.contains("hybrid score"),
             "graph hits have no relevance score: {out}"
         );
+    }
+
+    /// `fn 😀é() { é😀(); }` on line 3 after `// ü\n// 日本\n`: the emoji is one
+    /// character, two UTF-16 units, and four bytes.
+    fn non_ascii_hits() -> Vec<api::SearchHit> {
+        serde_json::from_value(serde_json::json!([
+            {"domainId": "code", "id": "definition", "score": 1.0, "path": "src/ü.rs",
+             "kind": "function", "snippet": "", "symbol": "😀é",
+             "range": {"start": {"line": 3, "column": 1, "columnUtf16": 1, "byte": 16},
+                       "end": {"line": 4, "column": 1, "columnUtf16": 1, "byte": 42}},
+             "nameRange": {"start": {"line": 3, "column": 4, "columnUtf16": 4, "byte": 19},
+                           "end": {"line": 3, "column": 6, "columnUtf16": 7, "byte": 25}}},
+            {"domainId": "code", "id": "reference", "score": 1.0, "path": "src/ü.rs",
+             "kind": "reference", "snippet": "", "symbol": "é😀",
+             "range": {"start": {"line": 3, "column": 11, "columnUtf16": 12, "byte": 30},
+                       "end": {"line": 3, "column": 13, "columnUtf16": 15, "byte": 36}}}
+        ]))
+        .expect("non-ASCII hits parse")
+    }
+
+    #[test]
+    fn hit_locations_print_the_character_column_of_the_name_or_the_occurrence() {
+        let hits = non_ascii_hits();
+        assert_eq!(super::hit_location(&hits[0], None), "src/ü.rs:3:4");
+        assert_eq!(super::hit_location(&hits[1], None), "src/ü.rs:3:11");
+        let out = super::render_compact(&hits, "none", None);
+        assert!(out.contains("| `src/ü.rs:3:4` | `😀é` |"), "{out}");
+        assert!(out.contains("| `src/ü.rs:3:11` | `é😀` |"), "{out}");
     }
 
     #[test]

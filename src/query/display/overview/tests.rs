@@ -274,12 +274,12 @@ fn unresolved_project_child_tokens_are_preserved_without_inventing_project_ident
 #[test]
 fn reference_bindings_preserve_exact_names_monikers_parallel_duplicates_and_self_links() {
     let client = Client::for_test("A", None);
-    let references: Vec<api::SymbolEdge> = serde_json::from_value(json!([
-        {"fromFile":"src/main.rs","toFile":"src/lib.rs","name":"WireFormat","moniker":"src/lib.rs#10"},
-        {"fromFile":"src/main.rs","toFile":"src/lib.rs","name":"WireFormat","moniker":"src/lib.rs#20"},
-        {"fromFile":"src/main.rs","toFile":"src/lib.rs","name":"WireFormat","moniker":"src/lib.rs#10"},
-        {"fromFile":"src/main.rs","toFile":"src/main.rs","name":"response","moniker":"src/main.rs#4"}
-    ])).unwrap();
+    let references = [
+        reference("src/main.rs", "src/lib.rs", "WireFormat", "src/lib.rs#10"),
+        reference("src/main.rs", "src/lib.rs", "WireFormat", "src/lib.rs#20"),
+        reference("src/main.rs", "src/lib.rs", "WireFormat", "src/lib.rs#10"),
+        reference("src/main.rs", "src/main.rs", "response", "src/main.rs#4"),
+    ];
     let value = project_overview(&client, &tree(), &projects(), &[], 0, &references, 4).unwrap();
     let edges: Vec<_> = value["edges"]
         .as_array()
@@ -312,6 +312,31 @@ fn reference_bindings_preserve_exact_names_monikers_parallel_duplicates_and_self
     }
 }
 
+/// A definition at line 1. Overview validation does not read positions.
+fn definition() -> api::SourceRange {
+    let at = |column| api::SourcePosition {
+        line: 1,
+        column,
+        column_utf16: column,
+        byte: column - 1,
+    };
+    api::SourceRange {
+        start: at(1),
+        end: at(4),
+    }
+}
+
+fn reference(from: &str, to: &str, name: &str, moniker: &str) -> api::SymbolEdge {
+    api::SymbolEdge {
+        from_file: from.into(),
+        to_file: to.into(),
+        name: name.into(),
+        moniker: moniker.into(),
+        name_range: definition(),
+        range: definition(),
+    }
+}
+
 #[test]
 fn references_require_valid_paths_and_bounded_evidence_but_allow_incomplete_layers() {
     let client = Client::for_test("A", None);
@@ -324,20 +349,10 @@ fn references_require_valid_paths_and_bounded_evidence_but_allow_incomplete_laye
         ("src/main.rs", "src/lib.rs", "run", ""),
         ("src/main.rs", "src/lib.rs", "run\u{0000}", "src/lib.rs#1"),
     ] {
-        let reference = api::SymbolEdge {
-            from_file: from.into(),
-            to_file: to.into(),
-            name: name.into(),
-            moniker: moniker.into(),
-        };
+        let reference = reference(from, to, name, moniker);
         assert!(project_overview(&client, &tree(), &projects(), &[], 0, &[reference], 1).is_err());
     }
-    let reference = api::SymbolEdge {
-        from_file: "src/main.rs".into(),
-        to_file: "src/lib.rs".into(),
-        name: "run".into(),
-        moniker: "x".repeat(4097),
-    };
+    let reference = reference("src/main.rs", "src/lib.rs", "run", &"x".repeat(4097));
     assert!(
         project_overview(&client, &tree(), &projects(), &[], 0, &[reference], 1)
             .unwrap_err()
@@ -409,11 +424,10 @@ fn catalog_races_preserve_known_files_and_connect_only_exact_existing_endpoints(
 #[test]
 fn stale_reference_endpoints_do_not_hide_other_exact_bindings() {
     let client = Client::for_test("A", None);
-    let references: Vec<api::SymbolEdge> = serde_json::from_value(json!([
-        {"fromFile":"src/main.rs","toFile":"missing.rs","name":"stale","moniker":"missing.rs#1"},
-        {"fromFile":"src/main.rs","toFile":"src/lib.rs","name":"kept","moniker":"src/lib.rs#2"}
-    ]))
-    .unwrap();
+    let references = [
+        reference("src/main.rs", "missing.rs", "stale", "missing.rs#1"),
+        reference("src/main.rs", "src/lib.rs", "kept", "src/lib.rs#2"),
+    ];
     let value = project_overview(&client, &tree(), &projects(), &[], 0, &references, 2).unwrap();
     assert_eq!(value["truncated"], true);
     let references: Vec<_> = value["edges"]

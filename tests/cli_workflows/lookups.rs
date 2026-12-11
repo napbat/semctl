@@ -92,11 +92,13 @@ impl Session {
     }
 }
 
+/// The write of `target` on line 2 of the snippet.
 fn hit(symbol: &str) -> Value {
     json!({
         "domainId": "code", "id": symbol, "score": 0,
-        "codebaseId": "A", "path": "src/lib.rs", "lineStart": 1, "lineEnd": 2,
-        "byteStart": 0, "byteEnd": 24, "focusLine": 2, "focusByte": 12,
+        "codebaseId": "A", "path": "src/lib.rs",
+        "range": {"start": {"line": 2, "column": 5, "columnUtf16": 5, "byte": 15},
+                  "end": {"line": 2, "column": 11, "columnUtf16": 11, "byte": 21}},
         "snippetLineStart": 1, "snippetLineEnd": 2,
         "snippetByteStart": 0, "snippetByteEnd": 24,
         "language": "rust", "symbol": symbol, "qualifiedSymbol": format!("crate::{symbol}"),
@@ -105,6 +107,12 @@ fn hit(symbol: &str) -> Value {
         "externalTarget": "external::target", "kind": "function",
         "snippet": "fn run() {\n    target = 1;\n}"
     })
+}
+
+/// A JSON source range between two `(line, column)` points of an ASCII file.
+fn span(start: (u32, u32), end: (u32, u32)) -> Value {
+    let at = |(line, column): (u32, u32)| json!({"line": line, "column": column, "columnUtf16": column, "byte": column - 1});
+    json!({"start": at(start), "end": at(end)})
 }
 
 fn response(request: &Request, data: Value) -> Value {
@@ -200,8 +208,8 @@ async fn lookup_tools_keep_cli_text_and_add_unprobed_native_matches_without_requ
         assert_eq!(projected["referenceNamespace"], "Value");
         assert_eq!(projected["referenceKind"], "Assignment");
         assert_eq!(projected["externalTarget"], "external::target");
-        assert_eq!(projected["startByte"], 0);
-        assert_eq!(projected["focusByte"], 12);
+        assert_eq!(projected["range"], hit("target")["range"]);
+        assert!(projected["nameRange"].is_null());
         assert_eq!(projected["snippet"], hit("target")["snippet"]);
         assert!(serde_json::to_vec(display).unwrap().len() <= 32 * 1024);
         let requests = lookup_requests(&server);
@@ -220,6 +228,7 @@ async fn lookup_tools_keep_cli_text_and_add_unprobed_native_matches_without_requ
         let cli_text = String::from_utf8(output.stdout).unwrap();
         let model_text = result["content"][0]["text"].as_str().unwrap();
         assert_eq!(cli_text.trim_end(), model_text.trim_end());
+        assert!(model_text.contains("lib.rs:2:5"), "{model_text}");
         assert_eq!(lookup_requests(&server).len(), before + 2);
     }
     session.finish().await;
@@ -365,8 +374,12 @@ async fn symbol_search_keeps_rank_filters_and_cli_text_without_source_probes() {
         response(
             request,
             json!([{
-                "codebaseId": "A", "path": "src/lib.rs", "lineStart": 1, "lineEnd": 2,
-                "byteStart": 0, "byteEnd": 24, "name": "target", "qualifiedName": "crate::target",
+                "codebaseId": "A", "path": "src/lib.rs",
+                "nameRange": {"start": {"line": 1, "column": 8, "columnUtf16": 8, "byte": 7},
+                              "end": {"line": 1, "column": 14, "columnUtf16": 14, "byte": 13}},
+                "range": {"start": {"line": 1, "column": 1, "columnUtf16": 1, "byte": 0},
+                          "end": {"line": 3, "column": 1, "columnUtf16": 1, "byte": 24}},
+                "name": "target", "qualifiedName": "crate::target",
                 "kind": "function", "project": "core", "language": "rust", "score": 97
             }]),
         )
@@ -390,6 +403,12 @@ async fn symbol_search_keeps_rank_filters_and_cli_text_without_source_probes() {
     assert_eq!(projected["score"], json!(97.0));
     assert_eq!(projected["project"], "core");
     assert_eq!(projected["binding"]["state"], "not-probed");
+    assert_eq!(projected["nameRange"]["start"]["column"], 8);
+    let model_text = result["content"][0]["text"].as_str().unwrap();
+    assert!(
+        model_text.contains("lib.rs:1:8  crate::target"),
+        "{model_text}"
+    );
     let requests = lookup_requests(&server);
     assert_eq!(requests.len(), before + 1, "{requests:?}");
     assert_eq!(
@@ -504,7 +523,7 @@ fn graph_response(request: &Request) -> Value {
             "nodes": [
                 {"identity": "Base", "name": "Base", "qualifiedName": "Base", "kind": "trait", "external": true},
                 {"identity": "Child", "name": "Child", "qualifiedName": "Child", "kind": "struct", "external": false,
-                 "path": "src/lib.rs", "lineStart": 1, "lineEnd": 2}
+                 "path": "src/lib.rs", "nameRange": span((1, 8), (1, 13)), "range": span((1, 1), (3, 1))}
             ],
             "edges": [{"subtype": "Child", "supertype": "Base", "relation": "implements", "origin": "declared", "depth": 1}]
         })
@@ -519,12 +538,14 @@ fn graph_response(request: &Request) -> Value {
     } else if path.contains("/graph/imports?") {
         json!([{"from": "src/a.rs", "to": "src/b.rs", "importPath": "crate::b"}])
     } else if path.contains("/graph/symbol-edges?") {
-        json!([{"fromFile": "src/a.rs", "name": "b", "toFile": "src/b.rs", "moniker": "crate::b"}])
+        json!([{"fromFile": "src/a.rs", "name": "b", "toFile": "src/b.rs", "moniker": "crate::b",
+                "nameRange": span((4, 8), (4, 9)), "range": span((4, 1), (5, 1))}])
     } else if path.contains("/graph/external-links?") {
         json!([{
             "fromFile": "src/a.rs", "importPath": "remote::b", "ecosystem": "cargo",
             "targetPackage": "remote", "descriptor": "b", "targetCodebaseId": "B",
-            "targetFile": "src/b.rs", "targetName": "b", "confidence": 100
+            "targetFile": "src/b.rs", "targetName": "b", "confidence": 100,
+            "nativeTarget": {"nameRange": span((2, 8), (2, 9)), "range": span((2, 1), (3, 1))}
         }])
     } else if path.ends_with("/projects") {
         json!({
@@ -534,7 +555,8 @@ fn graph_response(request: &Request) -> Value {
     } else if path.contains("/graph/outline?") {
         json!({
             "path": "src/lib.rs", "entries": [{
-                "chunkId": "a", "lineStart": 1, "lineEnd": 2, "kind": "function",
+                "chunkId": "a", "nameRange": span((1, 4), (1, 5)), "range": span((1, 1), (2, 1)),
+                "kind": "function",
                 "symbol": "a", "qualifiedSymbol": "crate::a", "symbolKind": "function",
                 "depth": 0, "body": "fn a() {}"
             }]

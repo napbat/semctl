@@ -24,8 +24,8 @@ function graph(): GraphData {
 }
 function hit(overrides: Partial<Hit>): Hit {
 	return { path: null, symbol: null, qualifiedName: null, language: null, kind: null, score: null,
-		startLine: null, endLine: null, startByte: null, endByte: null, snippet: null,
-		snippetStartLine: null, snippetEndLine: null, snippetStartByte: null, snippetEndByte: null, focusLine: null, focusByte: null,
+		range: null, nameRange: null, chunk: null, snippet: null,
+		snippetStartLine: null, snippetEndLine: null, snippetStartByte: null, snippetEndByte: null,
 		codebaseId: null, binding: { state: "not-probed", reason: null }, ...overrides };
 }
 function nodes(root: NativeNode): NativeNode[] {

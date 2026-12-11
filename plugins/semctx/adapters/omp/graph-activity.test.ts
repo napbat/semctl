@@ -13,8 +13,9 @@ function overview(): Display {
 }
 function match(overrides: Partial<Hit> = {}): Hit {
 	return { path: "src/a.ts", symbol: "run", qualifiedName: "app.run", language: "typescript", kind: "function", score: 2,
-		startLine: 1, endLine: 1, startByte: 0, endByte: 10, snippet: "run()",
-		snippetStartLine: 1, snippetEndLine: 1, snippetStartByte: 0, snippetEndByte: 10, focusLine: 1, focusByte: 0,
+		range: { start: { line: 1, column: 1, columnUtf16: 1, byte: 0 }, end: { line: 1, column: 6, columnUtf16: 6, byte: 5 } },
+		nameRange: null, chunk: null, snippet: "run()",
+		snippetStartLine: 1, snippetEndLine: 1, snippetStartByte: 0, snippetEndByte: 10,
 		codebaseId: identity.codebaseId, binding: { state: "bound", reason: null }, ...overrides };
 }
 function search(hits = [match()]): Display {

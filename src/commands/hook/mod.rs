@@ -294,12 +294,7 @@ async fn user_prompt_context(cli: &Cli, input: &HookInput) -> Option<String> {
          when current working-tree bytes matter:\n",
     );
     for (h, source) in &hits {
-        let loc = match (h.line_start, h.line_end) {
-            (Some(s), Some(e)) => format!(":{s}-{e}"),
-            (Some(s), None) => format!(":{s}"),
-            _ => String::new(),
-        };
-        let path = h.path.as_deref().unwrap_or("(no path)");
+        let location = crate::query::hit_location(h, None);
         let freshness = source.warning().map_or_else(String::new, |warning| {
             format!("  [source verification: {warning}]")
         });
@@ -308,7 +303,7 @@ async fn user_prompt_context(cli: &Cli, input: &HookInput) -> Option<String> {
             .language
             .as_deref()
             .map_or_default(|l| format!("  ·  {l}"));
-        writeln!(out, "- {path}{loc}{sym}{lang}  ({:.3}){freshness}", h.score)
+        writeln!(out, "- {location}{sym}{lang}  ({:.3}){freshness}", h.score)
             .expect("writing to a String cannot fail");
     }
     for (h, source) in hits {

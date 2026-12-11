@@ -8,7 +8,8 @@ use super::{Checkout, Request, Server, mcp};
 fn search_hit(codebase: Option<&str>) -> Value {
     json!({
         "domainId": "code", "id": codebase.unwrap_or("legacy"), "score": 0.9,
-        "path": "src/lib.rs", "lineStart": 1, "lineEnd": 1,
+        "path": "src/lib.rs",
+        "chunk": {"lineStart": 1, "lineEnd": 1, "byteStart": 0, "byteEnd": 14},
         "language": "rust", "symbol": "remote", "kind": "function",
         "snippet": "fn remote() {}", "codebaseId": codebase
     })

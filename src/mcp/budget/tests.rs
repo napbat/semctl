@@ -369,7 +369,11 @@ async fn a_tool_result_notes_the_partial_graph_answers_of_its_own_call_only() {
 #[tokio::test]
 async fn graph_warnings_preserve_the_original_model_content_and_native_display() {
     let graph = r#"{"nodes":[{"domainId":"code","id":"a","score":1.0,"path":"src/lib.rs",
-        "lineStart":1,"lineEnd":1,"kind":"function","symbol":"a","snippet":"fn a() {}"}],"edges":[]}"#;
+        "range":{"start":{"line":1,"column":1,"columnUtf16":1,"byte":0},
+                 "end":{"line":1,"column":10,"columnUtf16":10,"byte":9}},
+        "nameRange":{"start":{"line":1,"column":4,"columnUtf16":4,"byte":3},
+                     "end":{"line":1,"column":5,"columnUtf16":5,"byte":4}},
+        "kind":"function","symbol":"a","snippet":"fn a() {}"}],"edges":[]}"#;
     let stub = Stub::serve(vec![
         Reply::partial("providers-unavailable", "none", graph),
         Reply::ok(graph),

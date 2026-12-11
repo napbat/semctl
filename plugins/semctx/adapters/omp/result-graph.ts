@@ -1,5 +1,6 @@
 import type { GraphData } from "./graph";
 import type { Display, Hit } from "./inspector";
+import { anchor } from "./source-location";
 import { bindGraphGroupColors } from "./graph-colors";
 
 /** Organize returned occurrences by their supplied file identity, not inferred dependencies. */
@@ -8,13 +9,13 @@ export function resultGraph(display: Display): GraphData | undefined {
 	const hits = display.kind === "search" ? display.hits : display.symbols.flatMap(group => group.hits);
 	if (hits.length < 2) return undefined;
 	const located = hits.filter(hit => hit.path);
-	const locationKey = (hit: Hit) => JSON.stringify([hit.codebaseId ?? display.identity.codebaseId, hit.path, hit.startByte, hit.startLine, hit.qualifiedName ?? hit.symbol]);
+	const locationKey = (hit: Hit) => JSON.stringify([hit.codebaseId ?? display.identity.codebaseId, hit.path, anchor(hit), hit.qualifiedName ?? hit.symbol]);
 	if (new Set(located.map(locationKey)).size < 2) return undefined;
 	const nodes: GraphData["nodes"] = [], edges: GraphData["edges"] = [], roots: string[] = [];
 	const files = new Map<string, { node: GraphData["nodes"][number]; members: GraphData["nodes"] }>();
 	for (const [index, hit] of hits.entries()) {
 		const id = `match:${index}`;
-		const location = hit.path ? `${hit.path}${hit.startLine ? `:${hit.startLine}` : ""}` : "Location not supplied";
+		const location = hit.path ? `${hit.path}${anchor(hit)}` : "Location not supplied";
 		const match = { id, label: hit.symbol ?? hit.qualifiedName ?? location, detail: location, hit };
 		nodes.push(match);
 		if (!hit.path) { roots.push(id); continue; }

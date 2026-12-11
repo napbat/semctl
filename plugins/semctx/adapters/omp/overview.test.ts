@@ -464,9 +464,9 @@ describe("native overview popup", () => {
 			const snippet = Array.from({ length: 20 }, (_, i) => `returned source line ${i + 1}`).join("\n");
 			const hits: Hit[] = Array.from({ length: 8 }, (_, i) => ({
 				path: `src/match-${i + 1}.ts`, symbol: "main", qualifiedName: null, language: "typescript", kind: null, score: null,
-				startLine: 1, endLine: 1, startByte: null, endByte: null, codebaseId: "current",
+				range: null, nameRange: null, chunk: { lineStart: 1, lineEnd: 1, byteStart: 0, byteEnd: 1 }, codebaseId: "current",
 				snippet: i === 7 ? snippet : null, snippetStartLine: i === 7 ? 1 : null, snippetEndLine: i === 7 ? 20 : null,
-				snippetStartByte: null, snippetEndByte: null, focusLine: null, focusByte: null,
+				snippetStartByte: null, snippetEndByte: null,
 				binding: { state: "not-probed", reason: null },
 			}));
 			const display: Display = { version: 1, kind: "batch", identity: { codebaseId: "current", name: null, localRoot: cwd, copy: "checkout" },

@@ -159,7 +159,9 @@ pub(super) fn edited_symbols<'a>(
             for &(start, end) in ranges {
                 let overlapping: Vec<&FileOutlineEntry> = named
                     .clone()
-                    .filter(|entry| entry.line_start <= end && entry.line_end >= start)
+                    .filter(|entry| {
+                        entry.range.start.line <= end && entry.range.last_line() >= start
+                    })
                     .collect();
                 let deepest = overlapping.iter().map(|entry| entry.depth).max();
                 for entry in overlapping {
@@ -182,9 +184,14 @@ mod tests {
 
     use super::*;
 
+    /// A declaration of lines `start..=end`. Its range ends with a newline, so
+    /// its exclusive end is column 1 of the next line.
     fn entry(symbol: &str, start: u32, end: u32, depth: u32) -> FileOutlineEntry {
+        let at = |line: u32, column: u32| json!({"line": line, "column": column, "columnUtf16": column, "byte": 0});
         serde_json::from_value(json!({
-            "chunkId": symbol, "lineStart": start, "lineEnd": end,
+            "chunkId": symbol,
+            "nameRange": {"start": at(start, 4), "end": at(start, 4)},
+            "range": {"start": at(start, 1), "end": at(end + 1, 1)},
             "kind": "function", "symbol": symbol, "depth": depth,
         }))
         .expect("an outline entry")

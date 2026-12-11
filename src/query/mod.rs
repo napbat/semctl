@@ -44,11 +44,11 @@ pub use advanced::*;
 
 use completeness::{BudgetedResult, budget_note};
 pub use render::render_projects;
-pub(crate) use render::render_source_diagnostic;
 use render::{
-    HitContext, hit_location, local_path, markdown_code, render_boundaries, render_compact,
-    render_hits, render_hits_inner, render_outline,
+    HitContext, local_path, markdown_code, render_boundaries, render_compact, render_hits,
+    render_hits_inner, render_outline,
 };
+pub(crate) use render::{hit_location, render_source_diagnostic};
 
 /// Options that shape a `search` beyond the query — passed straight to the
 /// server, which owns the shaping (ranking bias, kind filter, symbol
@@ -840,7 +840,7 @@ mod tests {
     }
 
     const ONE_HIT: &str = r#"[{"domainId":"code","id":"x","score":1.0,"path":"a.rs",
-        "lineStart":1,"lineEnd":2,"kind":"block","snippet":"s"}]"#;
+        "chunk":{"lineStart":1,"lineEnd":2,"byteStart":0,"byteEnd":1},"kind":"block","snippet":"s"}]"#;
     const ONE_MATCH: &str = r#"[{"path":"a.rs","lineNumber":1,"line":"needle"}]"#;
 
     /// A stub whose every answer is `data` with `X-Semctx-Result-Truncated:
