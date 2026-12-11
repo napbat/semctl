@@ -7,8 +7,9 @@
 //! `dropped_targets` with its reason; the other targets still answer.
 //!
 //! The cards use only existing server endpoints: the outline, the batch
-//! lookup, `who-calls`, and the import and external-link lists. The two lists
-//! have no path filter, so one call reads each list once for all its targets.
+//! lookup, `who-calls`, and the import and external-link lists. One call reads
+//! each list once for all its file targets, filtered by their paths on the
+//! server, so it never reads the whole list of the codebase.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -174,17 +175,23 @@ pub(crate) async fn file_context(
     } else {
         BTreeMap::new()
     };
-    let has_files = cards.values().any(|card| matches!(card, Card::File { .. }));
+    let file_paths: Vec<&str> = cards
+        .values()
+        .filter_map(|card| match card {
+            Card::File { path, .. } => Some(path.as_str()),
+            Card::Symbol { .. } => None,
+        })
+        .collect();
     let mut truncated = false;
-    let imports = if request.parts.has(Part::Imports) && has_files {
-        let list = edge_list::<api::ImportEdge>(client, "imports").await;
+    let imports = if request.parts.has(Part::Imports) && !file_paths.is_empty() {
+        let list = edge_list::<api::ImportEdge>(client, "imports", &file_paths).await;
         truncated |= list.as_ref().is_ok_and(|list| list.capped);
         Some(list)
     } else {
         None
     };
-    let links = if request.parts.has(Part::ExternalLinks) && has_files {
-        let list = edge_list::<api::ExternalLink>(client, "external-links").await;
+    let links = if request.parts.has(Part::ExternalLinks) && !file_paths.is_empty() {
+        let list = edge_list::<api::ExternalLink>(client, "external-links", &file_paths).await;
         truncated |= list.as_ref().is_ok_and(|list| list.capped);
         Some(list)
     } else {
@@ -476,7 +483,9 @@ async fn lookup_callers(
     callers
 }
 
-/// One whole list of a paginated graph endpoint, read once for every target.
+/// The rows of a paginated graph endpoint that touch the file targets, read
+/// once for every target. The server keeps the import edges from or to one of
+/// `paths`, and the external links from one of them.
 struct EdgeList<T> {
     rows: Vec<T>,
     /// The list reached [`GRAPH_LIST_CAP`] before its total.
@@ -486,11 +495,19 @@ struct EdgeList<T> {
 async fn edge_list<T: serde::de::DeserializeOwned>(
     client: &Client,
     endpoint: &str,
+    paths: &[&str],
 ) -> Result<EdgeList<T>, String> {
     let codebase = client.codebase().map_err(|error| format!("{error:#}"))?;
+    let filter: Vec<String> = paths
+        .iter()
+        .map(|path| format!("path={}", urlencode(path)))
+        .collect();
     let (rows, total) = fetch_all_pages::<T>(
         client,
-        &format!("/v1/codebases/{codebase}/graph/{endpoint}"),
+        &format!(
+            "/v1/codebases/{codebase}/graph/{endpoint}?{}",
+            filter.join("&")
+        ),
         GRAPH_LIST_CAP,
     )
     .await

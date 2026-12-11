@@ -119,6 +119,14 @@ async fn a_file_card_holds_its_outline_its_callers_and_both_import_directions() 
         "external links are opt-in: {:?}",
         stub.request_lines()
     );
+    assert!(
+        stub.request_lines()
+            .iter()
+            .any(|line| line
+                .starts_with("GET /v1/codebases/c/graph/imports?path=src%2Flib.rs&page=0")),
+        "the import list is read for the file targets only: {:?}",
+        stub.request_lines()
+    );
 }
 
 #[tokio::test]
