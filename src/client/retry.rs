@@ -21,9 +21,8 @@ use tracing::debug;
 use super::{
     ApiFailure, Client, LoadingKind, envelope_failure,
     failure::{response_body_error, retry_after},
-    graph_state,
     loading_memo::{CodebaseRequest, LoadingMemo},
-    tenant_binding_denied,
+    partial, tenant_binding_denied,
 };
 
 /// How long one call waits for a loading projection, inside any call deadline.
@@ -231,9 +230,11 @@ impl Client {
 
             if status.is_success() {
                 loading.clear();
-                // A partial graph answer is the best result the server has.
-                // A retry cannot improve it at once, so the client keeps it.
-                graph_state::observe(
+                // A partial graph answer, or an answer from the published
+                // copy while the checkout's copy indexes, is the best result
+                // the server has. A retry cannot improve it at once, so the
+                // client keeps it and records a note for the caller.
+                partial::observe(
                     method.as_str(),
                     &url,
                     resp.headers(),

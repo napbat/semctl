@@ -3,7 +3,8 @@
 //! `call_tool` passes each successful result through [`finish`] with the record
 //! of its call. The renderer adds, in this order:
 //!
-//! 1. one `note:` line for each partial graph answer;
+//! 1. one `note:` line for each partial answer: a partial graph answer, or
+//!    an answer from another copy while the copy of the checkout indexes;
 //! 2. one `note: ignored_arguments …` line when the call dropped invalid
 //!    enumerated values, naming the valid values;
 //! 3. the `next:` line that names the graph tools for the subject of the
@@ -13,7 +14,7 @@
 //! It also writes the same facts as structured metadata, so a host can read
 //! them without parsing text:
 //!
-//! - `semctlWarnings`: the partial answers;
+//! - `semctlWarnings`: the partial answers, as their `note:` text;
 //! - `semctlIgnoredArguments`: `[{argument, value, valid}]`;
 //! - `semctlFreshness`: `{state, indexedRevision, graphFresh, stalePaths,
 //!   complete}`. A field that the call does not know is absent.

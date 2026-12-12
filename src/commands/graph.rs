@@ -196,6 +196,7 @@ pub async fn run(args: GraphArgs, cli: &Cli) -> Result<()> {
     let output = dispatch(args.command, &client, presentation)
         .await
         .map_err(query::ToolError::into_cli_error)?;
+    let partial = answer::take(&partial, client.local_root()).await;
     if args.json {
         answer::print_json(&output, &partial)
     } else {
