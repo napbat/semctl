@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 
 use crate::auth;
 use crate::cli::Cli;
@@ -17,7 +17,12 @@ pub async fn run(cli: &Cli) -> Result<()> {
         auth::get_valid_access_token(transport.http(), client.server_url(), &context.credentials)
             .await?;
 
-    let claims = decode_jwt_payload(&token)?;
+    let claims = decode_jwt_payload(&token).with_context(|| {
+        format!(
+            "read the claims of the access token from {}",
+            context.credentials.origin()
+        )
+    })?;
     let sub = claims
         .get("sub")
         .and_then(|v| v.as_str())
@@ -54,6 +59,9 @@ pub async fn run(cli: &Cli) -> Result<()> {
         let state = if exp <= now { "EXPIRED" } else { "valid" };
         println!("exp:    {exp} ({state}, {}s from now)", exp - now);
     }
+    if context.credentials.env_token(auth::now_unix()).is_some() {
+        println!("source: SEMCTX_TOKEN (overrides the stored login)");
+    }
 
     if let Some(tenant) = client.tenant().await {
         println!("tenant: {tenant} (active)");
@@ -68,7 +76,7 @@ pub async fn run(cli: &Cli) -> Result<()> {
         .await
     {
         Ok(domains) => println!("server: ok ({} domain(s) registered)", domains.len()),
-        Err(e) => println!("server: UNREACHABLE — {e}"),
+        Err(error) => println!("server: FAILED — {:#}", client::with_next_step(error)),
     }
     Ok(())
 }
