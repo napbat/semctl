@@ -30,12 +30,16 @@ pub struct ReadArgs {
     /// Strong indexed content hash.
     #[arg(long)]
     revision: Option<String>,
+    /// First byte of the range (0-based). Needs `--byte-end`.
     #[arg(long, requires = "byte_end", conflicts_with = "line_start")]
     byte_start: Option<u64>,
+    /// End of the byte range (0-based, exclusive). Needs `--byte-start`.
     #[arg(long, requires = "byte_start", conflicts_with = "line_end")]
     byte_end: Option<u64>,
+    /// First line of the range (1-based). Needs `--line-end`.
     #[arg(long, requires = "line_end", conflicts_with = "byte_start")]
     line_start: Option<u32>,
+    /// Last line of the range (1-based, inclusive). Needs `--line-start`.
     #[arg(long, requires = "line_start", conflicts_with = "byte_end")]
     line_end: Option<u32>,
 }

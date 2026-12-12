@@ -124,33 +124,47 @@ pub enum GraphCommand {
     },
     /// Search declaration names and qualified name paths.
     SearchSymbols {
+        /// Declaration name or qualified-name pattern.
         query: String,
+        /// How the query matches: `Exact`, `Prefix`, `Substring`, `Glob`, or
+        /// `Fuzzy`.
         #[arg(long, default_value = "Substring")]
         mode: String,
-        #[arg(long = "kind")]
+        /// Keep only this grammar symbol kind, such as `function`. Repeatable.
+        #[arg(long = "kind", value_name = "KIND")]
         kinds: Vec<String>,
+        /// Keep only declarations under this codebase-relative path prefix.
         #[arg(long)]
         path_prefix: Option<String>,
+        /// Keep only declarations of this detected project.
         #[arg(long)]
         project: Option<String>,
+        /// Keep only declarations of this language id, such as `rust`.
         #[arg(long)]
         language: Option<String>,
+        /// Maximum results, 1 to 500.
         #[arg(long, default_value_t = 50)]
         limit: u32,
     },
     /// Traverse declared/structural type relations.
     TypeHierarchy {
+        /// Exact or qualified type name.
         symbol: String,
+        /// Which relations to follow: `Supertypes`, `Subtypes`, or `Both`.
         #[arg(long, default_value = "Both")]
         direction: String,
+        /// Relation hops, 1 to 16.
         #[arg(long, default_value_t = 4)]
         depth: u32,
     },
     /// Complete bounded caller/callee graph around a symbol.
     CallGraph {
+        /// Exact or qualified seed symbol.
         symbol: String,
+        /// Call hops, 1 to 10.
         #[arg(long, default_value_t = 2)]
         depth: u32,
+        /// Which calls to follow: `Callers`, `Callees`, or `Both`.
         #[arg(long, default_value = "Both")]
         direction: String,
     },
@@ -158,8 +172,10 @@ pub enum GraphCommand {
     Cycles,
     /// Definitions with no resolved incoming references.
     Unused {
+        /// Zero-based page of the results.
         #[arg(long, default_value_t = 0)]
         page: u32,
+        /// Rows per page, 1 to 500.
         #[arg(long, default_value_t = 100)]
         page_size: u32,
     },
@@ -167,18 +183,26 @@ pub enum GraphCommand {
     Duplicates,
     /// Grammar-nested file outline.
     Outline {
+        /// Codebase-relative path of the file, such as `server/Startup.cs`.
         path: String,
+        /// Maximum grammar nesting depth. Without it, every depth.
         #[arg(long)]
         max_depth: Option<u32>,
-        #[arg(long = "kind")]
+        /// Keep only this grammar symbol kind. Repeatable. Without it, every
+        /// kind.
+        #[arg(long = "kind", value_name = "KIND")]
         kinds: Vec<String>,
+        /// Include the exact body of each declaration.
         #[arg(long)]
         include_body: bool,
     },
     /// Indexed chunks overlapping an inclusive line range.
     Expand {
+        /// Codebase-relative path of the file, such as `server/Startup.cs`.
         path: String,
+        /// First line of the range (1-based, inclusive).
         line_start: u32,
+        /// Last line of the range (1-based, inclusive).
         line_end: u32,
     },
 }
