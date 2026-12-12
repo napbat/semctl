@@ -25,6 +25,7 @@ use crate::session::{CredentialScope, CredentialSource, SessionContext};
 
 mod failure;
 mod graph_state;
+pub(crate) mod header;
 mod loading_memo;
 mod retry;
 #[cfg(test)]
@@ -335,13 +336,26 @@ impl Client {
         let token =
             auth::get_valid_access_token(&self.http, &self.base_url, &self.credentials).await?;
         let url = self.url(path);
-        let mut req = self.http.request(method, &url).bearer_auth(&token);
+        let mut req = self.http.request(method, &url).header(
+            reqwest::header::AUTHORIZATION,
+            header::bearer(&token, self.credentials.origin())?,
+        );
         let tenant = self.tenant.read().await.clone();
         if let Some(t) = &tenant {
-            req = req.header(TENANT_HEADER, t);
+            req = req.header(
+                TENANT_HEADER,
+                header::token_value(
+                    TENANT_HEADER,
+                    "the active tenant (--tenant, SEMCTX_TENANT, or config.toml)",
+                    t,
+                )?,
+            );
         }
         if let Some(source) = &self.checkout_source_id {
-            req = req.header(CHECKOUT_HEADER, source);
+            req = req.header(
+                CHECKOUT_HEADER,
+                header::token_value(CHECKOUT_HEADER, "the checkout identity", source)?,
+            );
         }
         Ok((req, url, tenant))
     }
