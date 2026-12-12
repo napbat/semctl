@@ -222,13 +222,13 @@ const codex: HostAdapter = {
 				return { name: "exec_command", arguments: { cmd: "rg --files src" } };
 			case "single-file-search":
 				return { name: "exec_command", arguments: { cmd: "rg needle src/main.rs" } };
+			case "subdirectory-shell-search":
+				// Codex 0.166 and later puts the `workdir` of the call in the
+				// `cwd` of the PreToolUse payload (openai/codex#33986).
+				return { name: "exec_command", arguments: { cmd: "rg needle main.rs", workdir: "src" } };
 			case "non-search":
 				return { name: "exec_command", arguments: { cmd: "echo semctx" } };
-			// Codex 0.160 drops `exec_command.workdir` from the PreToolUse payload:
-			// `cwd` is the session root and `tool_input` holds only `command`
-			// (openai/codex#33986, tracked in napbat/semctl#30). The hook cannot
-			// see the subdirectory, and Codex has no internal URLs.
-			case "subdirectory-shell-search":
+			// Codex has no internal URL scheme.
 			case "internal-url-search":
 				return undefined;
 		}
