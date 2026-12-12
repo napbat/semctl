@@ -1,11 +1,13 @@
 //! The output of a command that prints a query answer.
 //!
-//! The answer goes to stdout. A warning for each partial graph answer goes
+//! The answer goes to stdout. A warning for each partial answer goes
 //! straight to stderr, not through the log, so a log filter (`RUST_LOG`)
-//! cannot hide that the answer is not complete.
+//! cannot hide that the answer is not complete. A partial answer is a
+//! partial graph answer or an answer from another copy of the codebase.
 //! Native JSON also carries the warnings separately from the text and display.
 
 use std::io::{self, Write};
+use std::path::Path;
 
 use anyhow::{Context, Result};
 use serde::Serialize;
@@ -13,25 +15,41 @@ use serde::Serialize;
 use crate::client::{PartialAnswer, PartialAnswers};
 use crate::query::QueryOutput;
 
+/// Take the partial answers of the call. An answer from another copy also
+/// gets the progress of the local sync of the checkout at `root`, when the
+/// local daemon syncs it now.
+pub(crate) async fn take(partial: &PartialAnswers, root: Option<&Path>) -> Vec<PartialAnswer> {
+    let mut answers = partial.take();
+    if let Some(root) = root
+        && answers.iter().any(PartialAnswer::needs_local_sync)
+        && let Some(progress) = crate::daemon::control::checkout_sync(root).await
+    {
+        for answer in &mut answers {
+            answer.set_local_sync(&progress);
+        }
+    }
+    answers
+}
+
 /// Print `answer` on stdout with one final newline, then a warning on stderr
-/// for each partial graph answer in `partial`.
-pub(crate) fn print(answer: &str, partial: &PartialAnswers) -> Result<()> {
+/// for each answer in `partial`.
+pub(crate) fn print(answer: &str, partial: &[PartialAnswer]) -> Result<()> {
     write(
         &mut io::stdout().lock(),
         &mut io::stderr().lock(),
         answer,
-        &partial.take(),
+        partial,
     )
     .context("write the answer")
 }
 
 /// Print the native JSON answer on stdout and its warnings on stderr.
-pub(crate) fn print_json(output: &QueryOutput, partial: &PartialAnswers) -> Result<()> {
+pub(crate) fn print_json(output: &QueryOutput, partial: &[PartialAnswer]) -> Result<()> {
     write_json(
         &mut io::stdout().lock(),
         &mut io::stderr().lock(),
         output,
-        &partial.take(),
+        partial,
     )
     .context("write the answer")
 }
@@ -93,6 +111,9 @@ mod tests {
     use super::{QueryOutput, write, write_json};
     use crate::client::stub::{Reply, Stub};
     use crate::client::{Client, PartialAnswers};
+    use crate::query::{self, QueryPresentation, SearchOpts};
+
+    const COPY: &str = "0199a2b3-0000-7000-8000-000000000001";
 
     /// Send one request per reply and collect the call's partial answers.
     async fn partial_answers(replies: Vec<Reply>) -> PartialAnswers {
@@ -183,5 +204,74 @@ mod tests {
                 assert_eq!(err.as_slice(), b"");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn an_answer_from_the_published_copy_prints_one_note_after_the_answer() {
+        let fallback = |progress| {
+            Reply::ok_with(
+                vec![
+                    ("X-Semctx-Copy", COPY),
+                    ("X-Semctx-Copy-Fallback", "checkout-indexing"),
+                    ("X-Semctx-Checkout-Progress", progress),
+                ],
+                "{}",
+            )
+        };
+        let (out, err) = output(
+            "a.rs:1\n",
+            vec![fallback("12/40 files"), fallback("14/40 files")],
+        )
+        .await;
+
+        assert_eq!(out, "a.rs:1\n", "the answer stays as the query gave it");
+        assert_eq!(
+            err,
+            format!(
+                "warning: the copy of this checkout is still indexing (14/40 files indexed on \
+                 the server), so the answer comes from the published copy {COPY}\n"
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn an_empty_search_of_a_checkout_still_indexing_says_why() {
+        let stub = Stub::serve(vec![Reply::ok_with(
+            vec![
+                ("X-Semctx-Copy-Fallback", "checkout-indexing"),
+                ("X-Semctx-Checkout-Progress", "0/3087 files"),
+                ("X-Semctx-Result-Unindexed", "1"),
+            ],
+            "[]",
+        )])
+        .await;
+        let partial = PartialAnswers::default();
+        let client = Client::for_test_server(&stub.url)
+            .with_codebase("codebase".into())
+            .with_partial_answers(partial.clone());
+
+        let output = query::search(
+            &client,
+            "package wip",
+            10,
+            &[],
+            &SearchOpts::default(),
+            QueryPresentation::Plain,
+        )
+        .await
+        .expect("an empty search is a success");
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        write(&mut out, &mut err, &output.text, &partial.take()).expect("write to memory");
+
+        assert!(
+            String::from_utf8(out).unwrap().contains("no results"),
+            "the search is empty"
+        );
+        assert_eq!(
+            String::from_utf8(err).unwrap(),
+            "warning: the copy of this checkout is still indexing (0/3087 files indexed on the \
+             server), and no published copy can answer yet, so the search left it out; search \
+             again when the index is ready\n"
+        );
     }
 }

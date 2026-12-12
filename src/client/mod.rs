@@ -23,9 +23,11 @@ use tracing::warn;
 use crate::auth;
 use crate::session::{CredentialScope, CredentialSource, SessionContext};
 
+mod copy_fallback;
 mod failure;
 mod graph_state;
 mod loading_memo;
+mod partial;
 mod retry;
 #[cfg(test)]
 pub(crate) mod stub;
@@ -36,7 +38,7 @@ use failure::gateway_error;
 use retry::Idempotency;
 
 pub(crate) use failure::{ApiFailure, LoadingKind};
-pub(crate) use graph_state::{PartialAnswer, PartialAnswers};
+pub(crate) use partial::{PartialAnswer, PartialAnswers};
 pub(crate) use retry::DEADLINE_MARGIN;
 pub(crate) use transport::HttpTransport;
 pub(crate) use truncation::ResultTruncation;

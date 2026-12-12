@@ -86,5 +86,5 @@ pub async fn run(args: SearchArgs, cli: &Cli) -> Result<()> {
     .await
     .map_err(query::ToolError::into_cli_error)?
     .text;
-    answer::print(&out, &partial)
+    answer::print(&out, &answer::take(&partial, client.local_root()).await)
 }
