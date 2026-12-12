@@ -36,7 +36,7 @@ mod truncation;
 use failure::gateway_error;
 use retry::Idempotency;
 
-pub(crate) use failure::{ApiFailure, LoadingKind};
+pub(crate) use failure::{ApiFailure, LoadingKind, with_next_step};
 pub(crate) use graph_state::{PartialAnswer, PartialAnswers};
 pub(crate) use retry::DEADLINE_MARGIN;
 pub(crate) use transport::HttpTransport;

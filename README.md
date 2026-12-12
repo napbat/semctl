@@ -102,6 +102,24 @@ to try the graph tool again. Only a successful request of the same kind ends
 the window early. Metadata, catalog, and selector requests do not end it.
 `current_context` does not wait for a graph restore.
 
+A refused request reads as the reason that the server gave, then the status
+and the error code, for example `You do not have access to the codebase
+"Payments service". Ada owns it. (HTTP 403 Forbidden, CodebaseAccessDenied)`.
+The request URL and the raw response body go only to the debug log
+(`RUST_LOG=semctl=debug`). When the answer tells what to do, a `next:` line
+follows, in the CLI and in an MCP tool result:
+
+- No access to a codebase of your tenant: how to request access, with the
+  portal page of the codebase when the server sends it (`portalUrl`), or that
+  only the owner can share a personal codebase.
+- `CodebaseNotFound`: the codebase does not exist, or it belongs to another
+  tenant. The server does not confirm which. The `next:` line tells how to
+  select another tenant.
+- `401`: sign in again with `semctl auth login`.
+- A tenant refusal: list and select a tenant with `semctl auth tenants`.
+- `CodebaseNotIndexed`: run `semctl index`, or wait for the first index.
+- `429`: the wait that `Retry-After` asks for.
+
 ## Grammar-native editing
 
 The server's edit operations are planners: they resolve one qualified or

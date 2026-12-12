@@ -543,7 +543,7 @@ async fn catalog_failure_is_unknown_not_an_empty_catalog() {
         display["catalogError"]
             .as_str()
             .unwrap()
-            .contains("gateway unavailable")
+            .contains("the server is unavailable behind the gateway")
     );
     let text = output.text;
     assert!(text.lines().next().unwrap().contains("unknown"), "{text}");
