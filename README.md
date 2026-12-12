@@ -161,6 +161,11 @@ state does not establish per-copy freshness.
 MCP results use ranked snippets, attributed batch tables, language-tagged source,
 and phase-first sync snapshots. Source bytes, provenance, and full diagnostics
 remain in the original result. Hybrid scores are query-relative, not confidence.
+A hit that the reranker ordered shows its rerank score and keeps its fused
+score: `Score: 0.877 (rerank; fused 0.031)`. The rank bars use the rerank
+scores when the reranker ordered every hit. When the server skipped the rerank
+(`X-Semctx-Rerank: none`) or the reranker failed (`degraded`), the search adds
+one `note:` line with the reason, and the hits are in their fused order.
 Search source binding requires a local byte snapshot to match the ready
 content-plane full-file hash, plus exact snippet bytes and supplied byte/line
 coordinates in that snapshot. It does not verify semantic symbol/focus identity

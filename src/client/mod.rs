@@ -26,6 +26,7 @@ use crate::session::{CredentialScope, CredentialSource, SessionContext};
 mod failure;
 mod graph_state;
 mod loading_memo;
+mod result_headers;
 mod retry;
 #[cfg(test)]
 pub(crate) mod stub;
@@ -37,6 +38,7 @@ use retry::Idempotency;
 
 pub(crate) use failure::{ApiFailure, LoadingKind};
 pub(crate) use graph_state::{PartialAnswer, PartialAnswers};
+pub(crate) use result_headers::{Rerank, RerankStatus, ResultHeaders};
 pub(crate) use retry::DEADLINE_MARGIN;
 pub(crate) use transport::HttpTransport;
 pub(crate) use truncation::ResultTruncation;
@@ -457,12 +459,12 @@ impl Client {
         unwrap_envelope(resp, "GET", &url).await
     }
 
-    /// Like [`Self::get`], also returning the truncation reported by the server
-    /// for a result shortened by its content budget.
-    pub async fn get_budgeted<T: DeserializeOwned>(
+    /// Like [`Self::get`], also returning the result headers: the truncation
+    /// of a result shortened by its content budget, and the rerank stage.
+    pub(crate) async fn get_budgeted<T: DeserializeOwned>(
         &self,
         path: &str,
-    ) -> Result<(T, Option<ResultTruncation>)> {
+    ) -> Result<(T, ResultHeaders)> {
         let (resp, url) = self
             .send(reqwest::Method::GET, path, None, Idempotency::Idempotent)
             .await?;
@@ -530,13 +532,13 @@ impl Client {
     }
 
     /// Like [`Self::post_read`], for a search result that the content budget
-    /// of the server can shorten. Also returns the truncation that the answer
-    /// reports, if any.
-    pub async fn post_read_budgeted<B: Serialize, T: DeserializeOwned>(
+    /// of the server can shorten. Also returns the result headers: the
+    /// truncation and the rerank stage that the answer reports.
+    pub(crate) async fn post_read_budgeted<B: Serialize, T: DeserializeOwned>(
         &self,
         path: &str,
         body: &B,
-    ) -> Result<(T, Option<ResultTruncation>)> {
+    ) -> Result<(T, ResultHeaders)> {
         let body = serde_json::to_value(body).context("serialize POST body")?;
         let (resp, url) = self
             .send(
@@ -618,14 +620,14 @@ async fn unwrap_envelope<T: DeserializeOwned>(
         .ok_or_else(|| anyhow!("{method} {url} -> {status}: success but no data"))
 }
 
-/// [`unwrap_envelope`], with the truncation that the headers report.
+/// [`unwrap_envelope`], with the result headers.
 async fn unwrap_budgeted<T: DeserializeOwned>(
     resp: reqwest::Response,
     method: &str,
     url: &str,
-) -> Result<(T, Option<ResultTruncation>)> {
-    let truncation = ResultTruncation::from_headers(resp.headers());
-    Ok((unwrap_envelope(resp, method, url).await?, truncation))
+) -> Result<(T, ResultHeaders)> {
+    let headers = ResultHeaders::from_headers(resp.headers());
+    Ok((unwrap_envelope(resp, method, url).await?, headers))
 }
 
 /// Read one envelope answer. A failure by status or by the envelope's own flag
