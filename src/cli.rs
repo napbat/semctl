@@ -8,6 +8,8 @@ use clap::{Parser, Subcommand};
 
 use crate::commands;
 
+pub(crate) mod values;
+
 /// Top-level CLI. Subcommands live in [`crate::commands`]; flags shared
 /// by every subcommand (server URL, active tenant override) hang off the
 /// root struct so users can set them once per invocation.
@@ -23,20 +25,20 @@ pub struct Cli {
     /// e.g. `--server http://localhost:5200`. Falls back to the
     /// `SEMCTX_SERVER` environment variable, then the value in
     /// ~/.config/semctl/config.toml.
-    #[arg(long, env = "SEMCTX_SERVER", global = true)]
+    #[arg(long, env = "SEMCTX_SERVER", global = true, value_parser = values::server)]
     pub server: Option<String>,
 
     /// Override the active tenant for this invocation. Sent as the
     /// `X-Tenant-Id` header. Either the tenant slug or its Guid is
     /// accepted (the server resolves either).
-    #[arg(long, env = "SEMCTX_TENANT", global = true)]
+    #[arg(long, env = "SEMCTX_TENANT", global = true, value_parser = values::tenant)]
     pub tenant: Option<String>,
 
     /// The codebase id (Guid) the code/graph tools operate on. Optional —
     /// `semctl mcp` otherwise resolves the codebase from the canonical working
     /// directory recorded by `semctl index`. Set this (or `SEMCTX_CODEBASE`) to
     /// override that.
-    #[arg(long, env = "SEMCTX_CODEBASE", global = true)]
+    #[arg(long, env = "SEMCTX_CODEBASE", global = true, value_parser = values::codebase)]
     pub codebase: Option<String>,
 
     #[command(subcommand)]
@@ -78,8 +80,9 @@ pub enum Command {
     /// Wire semctl into your AI coding tools (Claude Code, Codex CLI, Oh My Pi,
     /// Cursor, VS Code, `OpenCode`, GitHub Copilot CLI). Interactive by default —
     /// the checklist shows the current wiring; check a tool to install it,
-    /// uncheck to remove it. Scriptable: `semctl install claude`,
-    /// `semctl install cursor`, `--all`, or `--none`.
+    /// uncheck to remove it. Scriptable: `semctl install claude` adds Claude
+    /// Code and leaves the other tools as they are; `--only` also removes the
+    /// tools not named; `--all` or `--none` sets every tool.
     #[command(alias = "setup")]
     Install(commands::install::InstallArgs),
 

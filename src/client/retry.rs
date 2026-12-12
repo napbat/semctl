@@ -245,6 +245,7 @@ impl Client {
                 return Ok((resp, url));
             }
 
+            let delay = retry_after(resp.headers());
             let response_body = resp
                 .text()
                 .await
@@ -265,6 +266,7 @@ impl Client {
                 method.as_str(),
                 &url,
                 status,
+                delay,
                 &response_body,
             ));
         }

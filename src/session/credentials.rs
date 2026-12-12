@@ -8,6 +8,8 @@
 
 use std::fmt;
 
+use anyhow::{Result, ensure};
+
 /// The environment variable that carries a headless access token.
 pub(super) const TOKEN_VAR: &str = "SEMCTX_TOKEN";
 
@@ -69,8 +71,9 @@ impl CredentialSource {
     /// Read `SEMCTX_TOKEN` for one session.
     ///
     /// Only [`super::SessionContext::from_process`] calls this. An unset,
-    /// empty, or whitespace-only value means the stored login.
-    pub(crate) fn from_environment() -> Self {
+    /// empty, or whitespace-only value means the stored login. Surrounding
+    /// whitespace is removed; see [`Self::from_token`].
+    pub(crate) fn from_environment() -> Result<Self> {
         Self::from_token(std::env::var(TOKEN_VAR).ok().as_deref())
     }
 
@@ -95,16 +98,34 @@ impl CredentialSource {
         }
     }
 
+    /// Where the access token of this source comes from, for an error message.
+    pub(crate) fn origin(&self) -> &'static str {
+        match self {
+            Self::Invocation(_) => TOKEN_VAR,
+            Self::Stored => "the stored login",
+        }
+    }
+
     /// The pure mapping behind [`Self::from_environment`].
     ///
     /// [`super::SessionContext::from_handshake`] uses it for the token an
     /// attach body carries, so one rule decides what counts as a credential
     /// however the session was invoked.
-    pub(super) fn from_token(value: Option<&str>) -> Self {
-        match value.filter(|token| !token.trim().is_empty()) {
-            Some(token) => Self::Invocation(Secret::new(token.to_string())),
-            None => Self::Stored,
-        }
+    ///
+    /// Surrounding whitespace is removed: a value copied from a file often
+    /// ends with a line break, which no access token contains. A space or a
+    /// control character inside the value is refused with an error that names
+    /// `SEMCTX_TOKEN` and does not show the value.
+    pub(super) fn from_token(value: Option<&str>) -> Result<Self> {
+        let Some(token) = value.map(str::trim).filter(|token| !token.is_empty()) else {
+            return Ok(Self::Stored);
+        };
+        ensure!(
+            crate::client::header::is_header_token(token),
+            "{TOKEN_VAR} holds a space, a line break, or another character that an access \
+             token cannot contain. Set it to the access token alone."
+        );
+        Ok(Self::Invocation(Secret::new(token.to_string())))
     }
 }
 
@@ -114,7 +135,7 @@ mod tests {
 
     #[test]
     fn an_invocation_token_replaces_the_stored_login() {
-        let source = CredentialSource::from_token(Some("header-token"));
+        let source = CredentialSource::from_token(Some("header-token")).unwrap();
 
         match source {
             CredentialSource::Invocation(secret) => assert_eq!(secret.expose(), "header-token"),
@@ -128,9 +149,36 @@ mod tests {
             assert!(
                 matches!(
                     CredentialSource::from_token(value),
-                    CredentialSource::Stored
+                    Ok(CredentialSource::Stored)
                 ),
                 "{value:?} must not be treated as a credential"
+            );
+        }
+    }
+
+    /// A token pasted from a file with Windows line endings ends with `\r`.
+    /// The header layer would refuse it with an error that names nothing.
+    #[test]
+    fn surrounding_whitespace_is_removed_from_a_token() {
+        for value in ["token\r", "token\r\n", " token ", "\ttoken\n"] {
+            match CredentialSource::from_token(Some(value)).unwrap() {
+                CredentialSource::Invocation(secret) => assert_eq!(secret.expose(), "token"),
+                CredentialSource::Stored => panic!("{value:?} holds a token"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_token_with_an_inner_control_character_is_refused_by_name() {
+        for value in ["zq\rxy", "zq xy", "zq\u{7f}xy"] {
+            let error = CredentialSource::from_token(Some(value))
+                .err()
+                .unwrap_or_else(|| panic!("{value:?} must be refused"))
+                .to_string();
+            assert!(error.contains("SEMCTX_TOKEN"), "{error}");
+            assert!(
+                !error.contains("zq"),
+                "the error must not show the value: {error}"
             );
         }
     }
@@ -138,12 +186,18 @@ mod tests {
     /// The scope tells two authorizations apart without carrying either one.
     #[test]
     fn a_scope_identifies_credentials_without_exposing_them() {
-        let first = CredentialSource::from_token(Some("first-token")).scope();
-        let second = CredentialSource::from_token(Some("second-token")).scope();
+        let first = CredentialSource::from_token(Some("first-token"))
+            .unwrap()
+            .scope();
+        let second = CredentialSource::from_token(Some("second-token"))
+            .unwrap()
+            .scope();
 
         assert_eq!(
             first,
-            CredentialSource::from_token(Some("first-token")).scope(),
+            CredentialSource::from_token(Some("first-token"))
+                .unwrap()
+                .scope(),
             "one token must always map to one scope"
         );
         assert_ne!(first, second);

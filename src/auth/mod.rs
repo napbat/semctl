@@ -115,7 +115,10 @@ pub async fn fetch_tenants(
     let url = format!("{}/v1/tenants", identity_url.trim_end_matches('/'));
     let resp = http
         .get(&url)
-        .bearer_auth(token)
+        .header(
+            reqwest::header::AUTHORIZATION,
+            crate::client::header::bearer(token, "the stored login")?,
+        )
         .send()
         .await
         .with_context(|| format!("GET {url}"))?;
