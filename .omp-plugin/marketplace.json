@@ -1,0 +1,20 @@
+{
+  "name": "semctx",
+  "description": "Single-plugin marketplace for semctx (semantic code search).",
+  "owner": {
+    "name": "Jon-Luke Biddle",
+    "url": "https://github.com/napbat"
+  },
+  "plugins": [
+    {
+      "name": "semctx",
+      "source": {
+        "source": "git-subdir",
+        "url": "napbat/semctl",
+        "path": "plugins/semctx"
+      },
+      "description": "MCP server + codebase-retrieval skill + native OMP extension for prompt context, search routing, edit caller notes, and missing-path rescue.",
+      "homepage": "https://github.com/napbat/semctl"
+    }
+  ]
+}

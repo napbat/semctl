@@ -19,6 +19,18 @@ const MARKETPLACE_SLUG: &str = "napbat/semctl"; // owner/repo for `marketplace a
 const MARKETPLACE_NAME: &str = "semctx"; // marketplace name for `marketplace update`
 const PLUGIN: &str = "semctx@semctx"; // <plugin>@<marketplace>
 
+/// The Oh My Pi marketplace source: the catalog file, not the repository.
+///
+/// Oh My Pi 19.4.11 and earlier cannot add or update a git marketplace on
+/// Windows. They rename the fresh clone at once, and the rename fails with
+/// `EPERM` while an antivirus scanner holds the new files. Oh My Pi fetches a
+/// catalog URL without a clone. The catalog names the plugin directory with a
+/// `git-subdir` source, so `plugins/semctx` stays the one plugin source. When
+/// a fixed Oh My Pi release is the minimum, [`MARKETPLACE_SLUG`] can replace
+/// this URL.
+const OMP_MARKETPLACE_SOURCE: &str =
+    "https://raw.githubusercontent.com/napbat/semctl/main/.omp-plugin/marketplace.json";
+
 /// Claude Code, wired via its own plugin system so semctl arrives as the full
 /// plugin (MCP server + `codebase-retrieval` skill + hooks), not a bare MCP
 /// server. We drive the `claude` CLI rather than editing config by hand, so the
@@ -306,14 +318,16 @@ impl Host for Omp {
     fn install(&self) -> Result<()> {
         // `marketplace add` rejects an existing source; tolerate it, then refresh
         // the catalog so a re-run always sees the current plugin version.
-        OMP.register_marketplace(MARKETPLACE_SLUG);
+        OMP.register_marketplace(OMP_MARKETPLACE_SOURCE);
         OMP.tolerate(&["plugin", "marketplace", "update", MARKETPLACE_NAME]);
         OMP.checked(&["plugin", "install", PLUGIN, "--scope", "user"])
     }
 
     fn update(&self) -> Result<()> {
-        // A removed marketplace would fail the upgrade; `add` restores it.
-        OMP.register_marketplace(MARKETPLACE_SLUG);
+        // A removed marketplace would fail the upgrade; `add` restores it. A
+        // marketplace that an earlier semctl added from the repository keeps
+        // its source, because `add` rejects an existing name.
+        OMP.register_marketplace(OMP_MARKETPLACE_SOURCE);
         OMP.tolerate(&["plugin", "marketplace", "update", MARKETPLACE_NAME]);
         // OMP preserves a plugin's disabled state across upgrades. A checked
         // host is the desired active wiring, so repair that state first; the
@@ -328,7 +342,7 @@ impl Host for Omp {
 
     fn manual_install_hint(&self) -> Option<String> {
         Some(format!(
-            "Install Oh My Pi, then:\n    omp plugin marketplace add {MARKETPLACE_SLUG}\n    \
+            "Install Oh My Pi, then:\n    omp plugin marketplace add {OMP_MARKETPLACE_SOURCE}\n    \
              omp plugin install {PLUGIN} --scope user"
         ))
     }
@@ -428,5 +442,55 @@ mod tests {
         let unrelated =
             br#"{"npm":[],"marketplace":[{"id":"other@tools","scope":"user","entries":[]}]}"#;
         assert!(!omp_user_plugin_installed(unrelated).expect("parse unrelated install"));
+    }
+
+    #[test]
+    fn omp_catalog_url_names_the_shared_plugin_without_a_relative_source() {
+        assert_eq!(
+            OMP_MARKETPLACE_SOURCE,
+            format!(
+                "https://raw.githubusercontent.com/{MARKETPLACE_SLUG}/main/.omp-plugin/marketplace.json"
+            )
+        );
+        let omp: serde_json::Value =
+            serde_json::from_str(include_str!("../../../.omp-plugin/marketplace.json"))
+                .expect("parse the OMP catalog");
+        let claude: serde_json::Value =
+            serde_json::from_str(include_str!("../../../.claude-plugin/marketplace.json"))
+                .expect("parse the Claude Code catalog");
+        assert_eq!(omp["name"], MARKETPLACE_NAME);
+
+        let [plugin] = omp["plugins"]
+            .as_array()
+            .expect("OMP catalog plugins")
+            .as_slice()
+        else {
+            panic!("the OMP catalog must list exactly one plugin");
+        };
+        assert_eq!(
+            format!(
+                "{}@{MARKETPLACE_NAME}",
+                plugin["name"].as_str().unwrap_or_default()
+            ),
+            PLUGIN
+        );
+        // OMP rejects a relative plugin source in a catalog that it fetches by
+        // URL, so the plugin source names the repository and its directory.
+        let source = &plugin["source"];
+        assert_eq!(source["source"], "git-subdir");
+        assert_eq!(source["url"], MARKETPLACE_SLUG);
+        let directory = source["path"].as_str().expect("git-subdir path");
+        assert_eq!(
+            claude["plugins"][0]["source"],
+            format!("./{directory}"),
+            "both catalogs must name the one shared plugin directory"
+        );
+        assert!(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join(directory)
+                .join("package.json")
+                .is_file(),
+            "the OMP plugin directory must hold the package.json that declares the extension"
+        );
     }
 }

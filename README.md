@@ -556,11 +556,6 @@ Use `.semctlignore` to exclude repository files from indexing. The legacy
 source cannot be read or changes during the scan. This includes Git global
 exclusions, included configuration, and worktree `info/exclude` files.
 
-A sync of a Git checkout skips each nested repository and linked worktree, as
-Git does. A nested directory with its own `.git` file or directory is another
-checkout, so its files never enter this checkout's upload. A folder that is not
-a checkout, such as a folder of several repositories, indexes all of them.
-
 | Setting         | Flag         | Env               |
 | --------------- | ------------ | ----------------- |
 | Server base URL | `--server`   | `SEMCTX_SERVER`   |

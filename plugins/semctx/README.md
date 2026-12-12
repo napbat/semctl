@@ -24,6 +24,15 @@ Each coding agent keeps only the adapter material that cannot be shared:
 - its host-specific lifecycle adapter, install/update commands, and configuration
   syntax.
 
+`semctl install omp` adds the OMP marketplace from the URL of
+`.omp-plugin/marketplace.json`, not from the repository. Oh My Pi 19.4.11 and
+earlier cannot add or update a git marketplace on Windows: the rename of the
+fresh clone fails with `EPERM` while an antivirus scanner holds the new files.
+OMP fetches a catalog URL without a clone. That catalog names this directory
+with a `git-subdir` source, because OMP rejects a relative source in a catalog
+that it fetches by URL. When a fixed Oh My Pi release is the minimum, the
+install can add the `napbat/semctl` repository again.
+
 To add another coding agent, point its marketplace at this plugin root and its
 adapter at `skills/` and the shared hooks wherever its plugin format allows. OMP
 instead loads `adapters/omp/index.ts`: its native events invoke `semctl hook` and
