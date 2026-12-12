@@ -10,6 +10,10 @@ use super::render::{markdown_cell, markdown_code, render_fenced, source_language
 use super::source::{fetch_source, verified_local_window};
 use super::{FailureKind, ToolError, bound_codebase, render_hits, urlencode};
 
+mod type_hierarchy;
+
+pub use type_hierarchy::type_hierarchy;
+
 const CODEBASE_PAGE_SIZE: u32 = 500;
 const MAX_CODEBASE_PAGES: u32 = 100;
 
@@ -317,34 +321,6 @@ pub async fn search_symbols(
     }
 }
 
-pub async fn type_hierarchy(
-    client: &Client,
-    symbol: &str,
-    direction: &str,
-    depth: u32,
-    presentation: super::QueryPresentation,
-) -> Result<super::QueryOutput, ToolError> {
-    let cb = bound_codebase(client, "type_hierarchy")?;
-    let url = format!(
-        "/v1/codebases/{cb}/graph/type-hierarchy?symbol={}&direction={}&depth={}",
-        urlencode(symbol),
-        urlencode(direction),
-        depth.clamp(1, 16)
-    );
-    match client.get::<api::TypeHierarchy>(&url).await {
-        Ok(hierarchy) => Ok(super::graph_output(
-            client,
-            render_type_hierarchy(&hierarchy),
-            super::display::GraphInput::Types {
-                symbol,
-                hierarchy: &hierarchy,
-            },
-            presentation,
-        )),
-        Err(error) => Err(ToolError::from_client("type_hierarchy", &error)),
-    }
-}
-
 pub async fn call_graph(
     client: &Client,
     symbol: &str,
@@ -541,39 +517,6 @@ fn enum_label(value: &serde_json::Value, numeric: &[&str]) -> String {
                 .map(str::to_string)
         })
         .unwrap_or_else(|| value.to_string())
-}
-
-fn render_type_hierarchy(hierarchy: &api::TypeHierarchy) -> String {
-    let mut out = format!(
-        "roots: {}\ncomplete: {}{}\n",
-        hierarchy.roots.join(", "),
-        hierarchy.complete,
-        hierarchy
-            .caveat
-            .as_deref()
-            .map_or_default(|caveat| format!(" ({caveat})"))
-    );
-    writeln!(out, "nodes ({})", hierarchy.nodes.len()).expect("writing to a String cannot fail");
-    for node in &hierarchy.nodes {
-        let location = node.path.as_deref().map_or_else(
-            || "external".into(),
-            |path| api::located(path, node.anchor()),
-        );
-        writeln!(out, "  {}  {}  {}", node.identity, node.kind, location)
-            .expect("writing to a String cannot fail");
-    }
-    writeln!(out, "edges ({})", hierarchy.edges.len()).expect("writing to a String cannot fail");
-    for edge in &hierarchy.edges {
-        writeln!(
-            out,
-            "  {} -> {}  {} {} depth={}",
-            edge.subtype, edge.supertype, edge.relation, edge.origin, edge.depth
-        )
-        .expect("writing to a String cannot fail");
-    }
-    let mut rendered = String::new();
-    render_fenced(&mut rendered, &out, None);
-    rendered
 }
 
 async fn graph_clusters(

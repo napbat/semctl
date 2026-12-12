@@ -20,6 +20,7 @@ use tracing::{info, warn};
 use super::budget::{call_budget, deadline_result};
 use super::profile::{McpClient, ToolSelection};
 use super::{McpServer, envelope, registry, steering};
+use crate::client::PartialAnswer;
 use crate::query::{FailureKind, ToolError};
 
 impl McpServer {
@@ -172,7 +173,18 @@ impl ServerHandler for McpServer {
             Err(_) => deadline_result(op, tool_deadline),
         };
         let record = budget.take_record();
-        let partial = budget.take_partial_answers();
+        let mut partial = budget.take_partial_answers();
+        if let Some(subject) = &record.subject
+            && partial.iter().any(PartialAnswer::needs_local_sync)
+            && let Some(progress) = self
+                .checkout_status(subject)
+                .await
+                .and_then(|status| status.sync_progress)
+        {
+            for answer in &mut partial {
+                answer.set_local_sync(&progress);
+            }
+        }
         let freshness = match &record.subject {
             Some(subject) if result.is_error != Some(true) => {
                 self.freshness(subject, &budget).await
