@@ -16,7 +16,7 @@ use std::{path::PathBuf, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 
-use crate::cli::{Cli, Command};
+use crate::cli::{Cli, Command, values};
 use crate::config::McpToolConfig;
 use crate::ipc::handshake::{SessionRequest, Token};
 use crate::mcp::profile::McpToolFlags;
@@ -124,7 +124,7 @@ impl SessionContext {
         // `current_dir` returns an absolute path, which is the `cwd` invariant.
         let cwd = std::env::current_dir().context("read working directory")?;
         let environment = Environment {
-            credentials: CredentialSource::from_environment(),
+            credentials: CredentialSource::from_environment()?,
             resync_secs: std::env::var(RESYNC_SECS_VAR).ok(),
             tool_deadline_secs: std::env::var(TOOL_DEADLINE_VAR).ok(),
             update_check: std::env::var(UPDATE_CHECK_VAR).ok(),
@@ -147,12 +147,13 @@ impl SessionContext {
         );
         Ok(Self {
             cwd: request.cwd,
-            server: request.server,
-            tenant: request.tenant,
-            codebase: request.codebase,
+            // External data: the same rules as the flags of this process.
+            server: present(values::checked(values::server, request.server)?),
+            tenant: present(values::checked(values::tenant, request.tenant)?),
+            codebase: present(values::checked(values::codebase, request.codebase)?),
             // One rule decides what counts as a credential, whether the token
             // came from this process or from an attach body.
-            credentials: CredentialSource::from_token(request.token.as_ref().map(Token::expose)),
+            credentials: CredentialSource::from_token(request.token.as_ref().map(Token::expose))?,
             // External data, clamped exactly as the environment value is.
             resync_secs: clamp_resync_secs(request.resync_secs),
             tool_deadline: tool_deadline_from_secs(request.tool_deadline_secs),
@@ -195,10 +196,12 @@ impl SessionContext {
         Self {
             cwd,
             // clap already folded `SEMCTX_SERVER`, `SEMCTX_TENANT`, and
-            // `SEMCTX_CODEBASE` into these fields.
-            server: cli.server.clone(),
-            tenant: cli.tenant.clone(),
-            codebase: cli.codebase.clone(),
+            // `SEMCTX_CODEBASE` into these fields and checked them with
+            // `crate::cli::values`. A value that was only whitespace is blank
+            // and falls through to the next configured source.
+            server: present(cli.server.clone()),
+            tenant: present(cli.tenant.clone()),
+            codebase: present(cli.codebase.clone()),
             credentials: environment.credentials,
             resync_secs: parse_resync_secs(environment.resync_secs.as_deref()),
             tool_deadline: tool_deadline_from_secs(parse_tool_deadline_secs(
@@ -306,6 +309,12 @@ fn tool_deadline_from_secs(secs: Option<u64>) -> Duration {
         Some(secs) => secs.clamp(MIN_TOOL_DEADLINE_SECS, MAX_TOOL_DEADLINE_SECS),
     };
     Duration::from_secs(secs)
+}
+
+/// An override that holds a value. A blank override falls through to the
+/// next configured source.
+fn present(value: Option<String>) -> Option<String> {
+    value.filter(|value| !value.trim().is_empty())
 }
 
 /// Only the exact value `0` turns the update check off.
