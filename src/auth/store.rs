@@ -130,7 +130,7 @@ impl CredentialStore {
     }
 }
 
-pub(super) fn now_unix() -> u64 {
+pub(crate) fn now_unix() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |duration| duration.as_secs())

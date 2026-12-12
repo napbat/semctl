@@ -24,6 +24,7 @@ pub use session::{
     AuthenticatedSession, authenticated_session, begin_login, clear_tokens, finish_login,
     get_valid_access_token, normalize_server_url, set_active_tenant,
 };
+pub(crate) use store::now_unix;
 pub use store::{SessionStamp, TokenSet, load_tokens};
 
 /// Discovery and refresh can run while the login state lock is held.

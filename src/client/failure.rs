@@ -18,6 +18,8 @@ mod guidance;
 
 use guidance::{AccessDenial, describe_errors};
 
+use crate::session::EnvToken;
+
 const LOADING_RETRY_MIN_DELAY: Duration = Duration::from_secs(1);
 const LOADING_RETRY_MAX_DELAY: Duration = Duration::from_secs(5);
 const LOADING_WINDOW_MIN: Duration = Duration::from_secs(15);
@@ -57,6 +59,10 @@ pub(crate) struct ApiFailure {
     /// What a member of the tenant may know about a codebase that they may
     /// not read. Present only on `CodebaseAccessDenied`.
     access: Option<AccessDenial>,
+    /// The state of the token of `SEMCTX_TOKEN` that authorized the request,
+    /// when one did. A refused one has its own next step: a new login does
+    /// not replace it.
+    env_token: Option<EnvToken>,
 }
 
 impl ApiFailure {
@@ -74,6 +80,7 @@ impl ApiFailure {
             retry_after,
             reason,
             access: None,
+            env_token: None,
         }
     }
 
@@ -99,6 +106,11 @@ impl ApiFailure {
             access,
             ..Self::new(status, code, retry_after, reason)
         }
+    }
+
+    /// Record that the token of `SEMCTX_TOKEN` authorized the request.
+    pub(super) fn set_env_token(&mut self, token: EnvToken) {
+        self.env_token = Some(token);
     }
 
     /// The status of the failed response.
@@ -144,6 +156,11 @@ impl ApiFailure {
     /// `None` when the failure itself does not tell it, for example a server
     /// error. The caller then gives its own next step.
     pub(crate) fn next_step(&self) -> Option<String> {
+        if let Some(token) = self.env_token
+            && self.status == StatusCode::UNAUTHORIZED
+        {
+            return Some(token.next_step());
+        }
         guidance::next_step(
             self.status,
             self.code.as_deref(),
@@ -255,6 +272,7 @@ pub(super) fn gateway_error(
         retry_after,
         reason: hint.to_owned(),
         access: None,
+        env_token: None,
     })
 }
 

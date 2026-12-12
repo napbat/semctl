@@ -417,6 +417,63 @@ async fn unrelated_pinned_codebase_cannot_apply_to_the_working_directory() {
     assert_eq!(server.requests().len(), 1);
 }
 
+fn unauthorized() -> Server {
+    Server::start_with_status(
+        "401 Unauthorized",
+        |_| json!({"success": false, "errors": [{"code": "Unauthorized", "message": "expired"}]}),
+    )
+}
+
+#[tokio::test]
+async fn a_refused_env_token_names_the_variable_instead_of_a_login() {
+    let checkout = Checkout::new();
+    let server = unauthorized();
+    let output = checkout
+        .run(
+            &server,
+            &checkout.root,
+            &["--codebase", "A", "graph", "who-calls", "remote"],
+        )
+        .await;
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("next: The server refused the access token in `SEMCTX_TOKEN`."),
+        "{stderr}"
+    );
+    assert!(stderr.contains("unset `SEMCTX_TOKEN`"), "{stderr}");
+    assert!(!stderr.contains("Sign in again"), "{stderr}");
+}
+
+#[tokio::test]
+async fn whoami_reports_an_expired_env_token_and_how_to_replace_it() {
+    use base64::Engine as _;
+
+    let checkout = Checkout::new();
+    let server = unauthorized();
+    let claims =
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"sub":"ci","exp":1000000000}"#);
+    let child = checkout
+        .command(&server, &checkout.root, &["auth", "whoami"])
+        .env("SEMCTX_TOKEN", format!("eyJhbGciOiJub25lIn0.{claims}.sig"))
+        .spawn()
+        .unwrap();
+    let output = tokio::time::timeout(Duration::from_secs(15), child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("source: SEMCTX_TOKEN (overrides the stored login)"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("next: The access token in `SEMCTX_TOKEN` expired"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("Sign in again"), "{stdout}");
+}
+
 #[tokio::test]
 async fn a_loading_graph_exits_nonzero_with_guidance_before_http_details() {
     let checkout = Checkout::new();

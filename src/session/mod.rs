@@ -21,7 +21,7 @@ use crate::config::McpToolConfig;
 use crate::ipc::handshake::{SessionRequest, Token};
 use crate::mcp::profile::McpToolFlags;
 
-pub(crate) use credentials::{CredentialScope, CredentialSource};
+pub(crate) use credentials::{CredentialScope, CredentialSource, EnvToken};
 
 /// Seconds between periodic re-syncs. Unset means the built-in default.
 const RESYNC_SECS_VAR: &str = "SEMCTX_MCP_RESYNC_SECS";

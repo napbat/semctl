@@ -355,7 +355,9 @@ async fn a_command_error_gets_the_next_step_of_its_api_failure() {
     assert_eq!(
         reported.to_string(),
         "list the files: Authentication is required. (HTTP 401 Unauthorized, Unauthorized)\n\
-         next: Sign in again with `semctl auth login`."
+         next: The server refused the access token in `SEMCTX_TOKEN`. `SEMCTX_TOKEN` overrides \
+         the stored login, so `semctl auth login` does not change it: set `SEMCTX_TOKEN` to a \
+         fresh access token, or unset `SEMCTX_TOKEN` to use the stored login."
     );
     assert!(!reported.to_string().contains(&url));
     let plain = anyhow::anyhow!("no codebase for this directory");

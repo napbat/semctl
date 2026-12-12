@@ -241,6 +241,9 @@ impl Client {
                     self.partial_answers.as_ref(),
                 );
             }
+            if let Some(token) = self.refused_env_token(status) {
+                return Err(refused_env_token(resp, permit, &method, &url, token).await);
+            }
             if status != StatusCode::FORBIDDEN {
                 return Ok((resp, url));
             }
@@ -327,6 +330,15 @@ impl Client {
         }
     }
 
+    /// The state of the token of `SEMCTX_TOKEN`, when it authorized a request
+    /// that the server refused with `status` 401.
+    fn refused_env_token(&self, status: StatusCode) -> Option<crate::session::EnvToken> {
+        if status != StatusCode::UNAUTHORIZED {
+            return None;
+        }
+        self.credentials.env_token(crate::auth::now_unix())
+    }
+
     /// Claim the one gateway retry of a request, when the request is safe to
     /// repeat and the deadline leaves time for it.
     fn take_gateway_retry(&self, idempotency: Idempotency, used: &mut bool) -> bool {
@@ -360,6 +372,32 @@ fn transport_error(
         error
     };
     error.context(format!("{method} {url}"))
+}
+
+/// The failure of a request that the server refused with `401` while the
+/// token of `SEMCTX_TOKEN` authorized it. A new login does not replace that
+/// token, so the failure carries the token's state for its next step.
+async fn refused_env_token(
+    resp: Response,
+    permit: Option<OwnedSemaphorePermit>,
+    method: &Method,
+    url: &str,
+    token: crate::session::EnvToken,
+) -> anyhow::Error {
+    drop(permit);
+    let status = resp.status();
+    let delay = retry_after(resp.headers());
+    let body = match resp.text().await {
+        Ok(body) => body,
+        Err(error) => {
+            return anyhow::Error::new(error).context(format!("{method} {url}: read body"));
+        }
+    };
+    let mut error = envelope_failure(method.as_str(), url, status, delay, &body);
+    if let Some(failure) = error.downcast_mut::<ApiFailure>() {
+        failure.set_env_token(token);
+    }
+    error
 }
 
 #[cfg(test)]
