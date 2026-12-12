@@ -138,7 +138,7 @@ impl Cli {
         // immutably alongside the moved subcommand args.
         let command = std::mem::replace(&mut self.command, Command::Upgrade);
 
-        match command {
+        let result = match command {
             Command::Auth(cmd) => commands::auth::run(cmd, &self).await,
             Command::Search(args) => commands::search::run(args, &self).await,
             Command::Index(args) => commands::index::run(args, &self).await,
@@ -166,7 +166,8 @@ impl Cli {
             Command::Mcp(flags) => crate::mcp::run(&self, flags).await,
             Command::Daemon(cmd) => commands::daemon::run(cmd).await,
             Command::Hook(args) => commands::hook::run(args, &self).await,
-        }
+        };
+        result.map_err(crate::client::with_next_step)
     }
 }
 

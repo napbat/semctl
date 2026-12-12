@@ -3,10 +3,20 @@
 //! Every non-success answer reaches the caller as an [`ApiFailure`] inside the
 //! returned `anyhow::Error`. A caller that must act on the cause reads the typed
 //! status, code, and `Retry-After` delay. It never matches on the message text.
+//!
+//! The display text is for a person: the reason that the server gave, the
+//! status, and the code. The request and the raw body go only to the debug
+//! log. [`ApiFailure::next_step`] says what the person can do about the
+//! failure, when the failure tells that.
 
 use std::{fmt, time::Duration};
 
 use reqwest::StatusCode;
+use tracing::debug;
+
+mod guidance;
+
+use guidance::{AccessDenial, describe_errors};
 
 const LOADING_RETRY_MIN_DELAY: Duration = Duration::from_secs(1);
 const LOADING_RETRY_MAX_DELAY: Duration = Duration::from_secs(5);
@@ -42,27 +52,33 @@ pub(crate) struct ApiFailure {
     /// any status. The value is as the response sent it. A caller that waits
     /// bounds it first; see [`Self::loading_delay`].
     retry_after: Option<Duration>,
-    /// The text that a person reads: the request, the status, and the reason.
-    message: String,
+    /// The text that a person reads: the reason that the server gave.
+    reason: String,
+    /// What a member of the tenant may know about a codebase that they may
+    /// not read. Present only on `CodebaseAccessDenied`.
+    access: Option<AccessDenial>,
 }
 
 impl ApiFailure {
+    /// A failure with `reason` as the text that a person reads.
     pub(crate) fn new(
         status: StatusCode,
         code: Option<String>,
         retry_after: Option<Duration>,
-        message: String,
+        reason: String,
     ) -> Self {
         Self {
             status,
             response: FailureResponse::Api,
             code,
             retry_after,
-            message,
+            reason,
+            access: None,
         }
     }
 
-    /// A failure that the server reported in its own JSON envelope.
+    /// A failure that the server reported as an `errors` array, in its JSON
+    /// envelope or as a bare error object.
     pub(super) fn from_errors(
         method: &str,
         url: &str,
@@ -70,12 +86,19 @@ impl ApiFailure {
         retry_after: Option<Duration>,
         errors: &[serde_json::Value],
     ) -> Self {
-        Self::new(
-            status,
-            first_error_code(errors),
-            retry_after,
-            format!("{method} {url} -> {status}: {}", summarize_errors(errors)),
-        )
+        debug!(
+            request = format!("{method} {url}"),
+            %status,
+            errors = %serde_json::Value::from(errors.to_vec()),
+            "the server refused the request"
+        );
+        let code = first_error_code(errors);
+        let access = errors.first().and_then(AccessDenial::from_error);
+        let reason = describe_errors(code.as_deref(), access.as_ref(), errors);
+        Self {
+            access,
+            ..Self::new(status, code, retry_after, reason)
+        }
     }
 
     /// The status of the failed response.
@@ -117,6 +140,18 @@ impl ApiFailure {
             .map(|delay| delay.clamp(LOADING_RETRY_MIN_DELAY, LOADING_RETRY_MAX_DELAY))
     }
 
+    /// What the person can do about this failure, as one sentence or more.
+    /// `None` when the failure itself does not tell it, for example a server
+    /// error. The caller then gives its own next step.
+    pub(crate) fn next_step(&self) -> Option<String> {
+        guidance::next_step(
+            self.status,
+            self.code.as_deref(),
+            self.retry_after,
+            self.access.as_ref(),
+        )
+    }
+
     /// How long later calls should avoid waiting for the same codebase again.
     pub(crate) fn loading_window(&self) -> Duration {
         self.retry_after()
@@ -127,7 +162,11 @@ impl ApiFailure {
 
 impl fmt::Display for ApiFailure {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.message)
+        write!(formatter, "{} (HTTP {}", self.reason, self.status)?;
+        if let Some(code) = &self.code {
+            write!(formatter, ", {code}")?;
+        }
+        formatter.write_str(")")
     }
 }
 
@@ -145,17 +184,6 @@ fn first_error_code(errors: &[serde_json::Value]) -> Option<String> {
             .as_str()
             .map(str::to_owned)
     })
-}
-
-pub(super) fn summarize_errors(errors: &[serde_json::Value]) -> String {
-    if errors.is_empty() {
-        return "request failed".to_string();
-    }
-    errors
-        .iter()
-        .map(std::string::ToString::to_string)
-        .collect::<Vec<_>>()
-        .join("; ")
 }
 
 /// Preserve a structured JSON failure even when it is not wrapped in the
@@ -177,11 +205,12 @@ pub(super) fn response_body_error(
         .get("errors")
         .and_then(serde_json::Value::as_array)
         .map_or(std::slice::from_ref(&parsed), Vec::as_slice);
-    anyhow::Error::new(ApiFailure::new(
+    anyhow::Error::new(ApiFailure::from_errors(
+        method,
+        url,
         status,
-        first_error_code(errors),
         retry_after,
-        format!("{method} {url} -> {status}: {body}"),
+        errors,
     ))
 }
 
@@ -209,17 +238,39 @@ pub(super) fn gateway_error(
         530 => "the gateway could not route the request to the server",
         _ => "the response was not the API's JSON envelope",
     };
-    // A short excerpt only: an HTML error page is pages long and none of it is
-    // the diagnosis, but a truncated peek still distinguishes "HTML page" from
-    // "empty body" when someone needs it.
+    // A short excerpt only, and only in the debug log: an HTML error page is
+    // pages long and none of it is the diagnosis, but a truncated peek still
+    // distinguishes "HTML page" from "empty body" when someone needs it.
     let excerpt: String = body.trim().chars().take(120).collect();
+    debug!(
+        request = format!("{method} {url}"),
+        %status,
+        excerpt,
+        "the response was not the API's JSON envelope"
+    );
     anyhow::Error::new(ApiFailure {
         status,
         response: FailureResponse::Unexpected,
         code: None,
         retry_after,
-        message: format!("{method} {url} -> {status}: {hint} (unexpected response: {excerpt:?})"),
+        reason: hint.to_owned(),
+        access: None,
     })
+}
+
+/// `error` with the next step of its API failure on a last line of its own,
+/// `next: …`. An error without an API failure, or whose failure tells no next
+/// step, stays as it is. A command calls this once, on the error that it
+/// reports.
+pub(crate) fn with_next_step(error: anyhow::Error) -> anyhow::Error {
+    let Some(next) = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<ApiFailure>())
+        .and_then(ApiFailure::next_step)
+    else {
+        return error;
+    };
+    anyhow::Error::msg(format!("{error:#}\nnext: {next}"))
 }
 
 /// Read a `Retry-After` header in its delta-seconds form. The HTTP-date form

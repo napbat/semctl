@@ -72,8 +72,8 @@ async fn a_loading_conflict_carries_its_code_and_delay() {
     assert_eq!(failure.loading_kind(), Some(LoadingKind::Graph));
     assert_eq!(
         error.to_string(),
-        format!("GET {url} -> 409 Conflict: {{\"code\":\"GraphLoading\",\"message\":\"loading\"}}"),
-        "the human text keeps its wording"
+        "loading (HTTP 409 Conflict, GraphLoading)",
+        "the human text is the server's reason, without the request or the JSON"
     );
 }
 
@@ -250,7 +250,7 @@ async fn a_gateway_page_is_a_typed_failure_without_a_code() {
     assert_eq!(failure.code, None);
     assert!(
         failure
-            .message
+            .reason
             .contains("the gateway could not reach the server")
     );
 }
@@ -438,7 +438,7 @@ fn a_gateway_error_names_its_status_in_the_typed_failure() {
     );
 
     assert_eq!(typed(&error).status, StatusCode::GATEWAY_TIMEOUT);
-    assert!(typed(&error).message.contains("gateway timed out"));
+    assert!(typed(&error).reason.contains("gateway timed out"));
 }
 
 #[test]

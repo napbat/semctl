@@ -39,7 +39,7 @@ mod truncation;
 use failure::gateway_error;
 use retry::Idempotency;
 
-pub(crate) use failure::{ApiFailure, LoadingKind};
+pub(crate) use failure::{ApiFailure, LoadingKind, with_next_step};
 pub(crate) use partial::{PartialAnswer, PartialAnswers};
 pub(crate) use result_headers::{Rerank, RerankStatus, ResultHeaders};
 pub(crate) use retry::DEADLINE_MARGIN;

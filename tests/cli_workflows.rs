@@ -448,7 +448,10 @@ async fn a_loading_graph_exits_nonzero_with_guidance_before_http_details() {
         ),
         "{stderr}"
     );
-    assert!(stderr.contains("Caused by:\n    GET "), "{stderr}");
+    assert!(
+        stderr.contains("Caused by:\n    loading (HTTP 409 Conflict, GraphLoading)"),
+        "{stderr}"
+    );
 }
 
 fn readiness_server(

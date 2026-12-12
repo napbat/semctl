@@ -15,7 +15,7 @@ fn api_failure(
         status,
         code.map(str::to_owned),
         retry_after,
-        format!("GET https://example/v1/x -> {status}: failed"),
+        "failed".to_owned(),
     ))
 }
 
@@ -130,7 +130,7 @@ fn a_failure_keeps_its_class_through_context_layers() {
     assert!(
         tool_error
             .detail
-            .starts_with("can't resolve codebase: GET https://example/v1/x -> 404")
+            .starts_with("can't resolve codebase: failed (HTTP 404 Not Found)")
     );
 }
 
@@ -209,7 +209,7 @@ fn graph_loading_guidance_puts_text_search_before_a_later_graph_call() {
     assert_eq!(
         text,
         "find_definition: the server is still loading the code graph for this codebase \
-         (GraphLoading).\ndetail: GET https://example/v1/x -> 409 Conflict: failed\n\
+         (GraphLoading).\ndetail: failed (HTTP 409 Conflict, GraphLoading)\n\
          next: use search_codebase or grep now; they do not need the graph. \
          Try graph tools again in about 20 s. sync_status reports index state."
     );
@@ -223,7 +223,7 @@ fn file_loading_guidance_refers_to_the_requested_file_and_revision() {
     assert_eq!(
         tool_error.to_string(),
         "read_source: the server is still loading the requested file (FileLoading).\n\
-         detail: GET https://example/v1/x -> 409 Conflict: failed\n\
+         detail: failed (HTTP 409 Conflict, FileLoading)\n\
          next: use local Read if the requested revision is available. \
          Try the file request again in about 15 s."
     );
@@ -236,7 +236,7 @@ fn file_loading_guidance_refers_to_the_requested_file_and_revision() {
     );
     assert_eq!(
         cli_error.root_cause().to_string(),
-        "GET https://example/v1/x -> 409 Conflict: failed"
+        "failed (HTTP 409 Conflict, FileLoading)"
     );
 }
 
@@ -273,4 +273,94 @@ fn a_tool_that_returns_text_gives_an_mcp_success_result() {
 
     assert_eq!(result.is_error, Some(false));
     assert_eq!(result.content[0].as_text().unwrap().text, "no results");
+}
+
+/// One read of `/v1/codebases/c/files` from a server that answers `status`
+/// with `body`.
+async fn refused(status: &'static str, body: &str) -> (anyhow::Error, String) {
+    let stub = crate::client::stub::Stub::serve(vec![crate::client::stub::Reply::Answer {
+        status,
+        headers: Vec::new(),
+        body: body.to_owned(),
+    }])
+    .await;
+    let error = crate::client::Client::for_test_server(&stub.url)
+        .get::<serde_json::Value>("/v1/codebases/c/files")
+        .await
+        .expect_err("the server refuses the read");
+    (error, stub.url)
+}
+
+#[tokio::test]
+async fn a_denied_codebase_says_the_user_lacks_access_and_how_to_request_it() {
+    let (error, url) = refused(
+        "403 Forbidden",
+        r#"{"success":false,"errors":[{"code":"CodebaseAccessDenied",
+            "message":"You do not have access to this codebase.",
+            "access":{"codebaseName":"Payments service","ownerName":"Ada",
+                      "canRequestAccess":true,"accessRequested":false,"linkProvider":null,
+                      "portalUrl":"https://semctx.example/codebases/c"}}]}"#,
+    )
+    .await;
+
+    let tool_error = ToolError::from_client("list_files", &error);
+    let expected = "list_files failed: You do not have access to the codebase \"Payments \
+                    service\". Ada owns it. (HTTP 403 Forbidden, CodebaseAccessDenied)\n\
+                    next: Request access on https://semctx.example/codebases/c. Ada or a \
+                    tenant administrator can share the codebase with you.";
+    assert_eq!(tool_error.to_string(), expected);
+    assert!(!expected.contains(&url), "no request URL");
+    assert_eq!(tool_error.into_cli_error().to_string(), expected);
+}
+
+#[tokio::test]
+async fn a_codebase_of_another_tenant_reads_as_not_found() {
+    let (error, url) = refused(
+        "404 Not Found",
+        r#"{"success":false,"errors":[{"code":"CodebaseNotFound",
+            "message":"The specified codebase was not found.",
+            "details":"0199a2b3-0000-7000-8000-000000000001"}]}"#,
+    )
+    .await;
+
+    let tool_error = ToolError::from_client("list_files", &error);
+    assert_eq!(tool_error.kind, FailureKind::InvalidArgument);
+    let text = tool_error.to_string();
+    assert_eq!(
+        text,
+        "list_files failed: The codebase 0199a2b3-0000-7000-8000-000000000001 was not found. It \
+         does not exist, or it belongs to another tenant. (HTTP 404 Not Found, \
+         CodebaseNotFound)\n\
+         next: Check the codebase id. A codebase of another tenant needs that tenant: run \
+         `semctl auth tenants` to list your tenants, and select one with `semctl auth tenants \
+         --switch <tenant>` or `--tenant <tenant>`."
+    );
+    assert!(
+        !text.contains(&url) && !text.contains('{'),
+        "no URL or JSON: {text}"
+    );
+}
+
+#[tokio::test]
+async fn a_command_error_gets_the_next_step_of_its_api_failure() {
+    let (error, url) = refused(
+        "401 Unauthorized",
+        r#"{"success":false,"errors":[{"code":"Unauthorized",
+            "message":"Authentication is required."}]}"#,
+    )
+    .await;
+
+    let reported = crate::client::with_next_step(error.context("list the files"));
+
+    assert_eq!(
+        reported.to_string(),
+        "list the files: Authentication is required. (HTTP 401 Unauthorized, Unauthorized)\n\
+         next: Sign in again with `semctl auth login`."
+    );
+    assert!(!reported.to_string().contains(&url));
+    let plain = anyhow::anyhow!("no codebase for this directory");
+    assert_eq!(
+        crate::client::with_next_step(plain).to_string(),
+        "no codebase for this directory"
+    );
 }

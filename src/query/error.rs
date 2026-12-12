@@ -36,6 +36,9 @@ pub struct ToolError {
     op: &'static str,
     kind: FailureKind,
     detail: String,
+    /// The next step that the server's answer tells, such as how to request
+    /// access. It replaces the general next step of `kind`.
+    next: Option<String>,
 }
 
 impl ToolError {
@@ -44,17 +47,21 @@ impl ToolError {
             op,
             kind,
             detail: detail.into(),
+            next: None,
         }
     }
 
     /// Classify an error from the HTTP client by its typed cause. The detail is
     /// the full error chain, as a user reads it.
     pub fn from_client(op: &'static str, error: &anyhow::Error) -> Self {
-        let kind = error
+        let failure = error
             .chain()
-            .find_map(|cause| cause.downcast_ref::<ApiFailure>())
-            .map_or(FailureKind::Unavailable, classify);
-        Self::new(op, kind, format!("{error:#}"))
+            .find_map(|cause| cause.downcast_ref::<ApiFailure>());
+        let kind = failure.map_or(FailureKind::Unavailable, classify);
+        Self {
+            next: failure.and_then(ApiFailure::next_step),
+            ..Self::new(op, kind, format!("{error:#}"))
+        }
     }
 
     /// The leading line of the error, without HTTP details for loading failures.
@@ -86,7 +93,12 @@ impl ToolError {
                  Try the file request again in about {} s.",
                 seconds(after)
             ),
-            _ => return anyhow::Error::msg(summary),
+            _ => {
+                return match self.next {
+                    Some(next) => anyhow::Error::msg(format!("{summary}\nnext: {next}")),
+                    None => anyhow::Error::msg(summary),
+                };
+            }
         };
         anyhow::Error::msg(self.detail).context(format!("{summary}\nnext: {next}"))
     }
@@ -121,6 +133,9 @@ impl fmt::Display for ToolError {
             write!(formatter, "\ndetail: {}", self.detail)?;
         }
         formatter.write_str("\nnext: ")?;
+        if let Some(next) = &self.next {
+            return formatter.write_str(next);
+        }
         match self.kind {
             FailureKind::GraphLoading { after } => write!(
                 formatter,
