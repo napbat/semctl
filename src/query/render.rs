@@ -18,6 +18,8 @@ use super::completeness::write_expansion_marker;
 use super::inspection::GRAPH_LIST_CAP;
 use super::source::HitSource;
 
+mod score;
+
 /// The codebase that a result answers about. Source verification reads local
 /// bytes only for hits of the selected checkout. The renderer labels a hit of
 /// any other codebase, because each path is relative to its own codebase root.
@@ -319,7 +321,7 @@ pub(super) fn render_hits_inner(
         }
         render_hit_metadata(&mut out, h, context.foreign(h));
         if show_score {
-            writeln!(out, "Score: {:.3}", h.score).expect("writing to a String cannot fail");
+            writeln!(out, "{}", score::line(h)).expect("writing to a String cannot fail");
         }
         if let Some(source) = sources.get(index) {
             if matches!(
@@ -344,9 +346,7 @@ pub(super) fn render_hits_inner(
 
 /// Rank rows summarize the same evidence retained in the source previews below.
 fn render_search_table(out: &mut String, hits: &[api::SearchHit], sources: &[HitSource]) {
-    // Both scales match the native inspector and are query-relative, not confidence.
-    // Nonnegative scores use ratios; signed scores use the result set's range.
-    let scale = score_scale(hits);
+    let bars = score::bars(hits);
     out.push_str("\n| | Match | Source |\n| --- | --- | --- |\n");
     for (index, hit) in hits.iter().enumerate() {
         let binding = match sources.get(index) {
@@ -360,7 +360,7 @@ fn render_search_table(out: &mut String, hits: &[api::SearchHit], sources: &[Hit
             out,
             "| {}\u{a0}{} | {} — {}",
             index + 1,
-            score_bar(hit.score, scale),
+            bars[index],
             markdown_code(&hit_location(hit)).replace('|', "\\|"),
             markdown_code(&format!("{}{}", hit_symbol(hit), write_marker(hit))).replace('|', "\\|"),
         )
@@ -368,40 +368,6 @@ fn render_search_table(out: &mut String, hits: &[api::SearchHit], sources: &[Hit
         write_expansion_marker(out, hit);
         writeln!(out, " | {binding} |").expect("writing to a String cannot fail");
     }
-}
-
-#[derive(Clone, Copy)]
-enum ScoreScale {
-    Ratio(f64),
-    Range { min: f64, max: f64 },
-}
-
-fn score_scale(hits: &[api::SearchHit]) -> Option<ScoreScale> {
-    let mut min = f64::INFINITY;
-    let mut max = f64::NEG_INFINITY;
-    for hit in hits {
-        if !hit.score.is_finite() {
-            return None;
-        }
-        min = min.min(hit.score);
-        max = max.max(hit.score);
-    }
-    if min >= 0.0 {
-        (max > 0.0).then_some(ScoreScale::Ratio(max))
-    } else {
-        (max - min > 1e-12).then_some(ScoreScale::Range { min, max })
-    }
-}
-
-fn score_bar(score: f64, scale: Option<ScoreScale>) -> &'static str {
-    const BARS: [&str; 6] = ["▱▱▱▱▱", "▰▱▱▱▱", "▰▰▱▱▱", "▰▰▰▱▱", "▰▰▰▰▱", "▰▰▰▰▰"];
-    scale.map_or("—", |scale| {
-        let strength = match scale {
-            ScoreScale::Ratio(max) => score / max,
-            ScoreScale::Range { min, max } => 0.1 + 0.9 * (score - min) / (max - min),
-        };
-        BARS[[0.0, 0.2, 0.4, 0.6, 0.8].partition_point(|threshold| strength > *threshold)]
-    })
 }
 
 fn render_hit_heading(out: &mut String, hit: &api::SearchHit) {
@@ -616,6 +582,7 @@ mod tests {
             domain_id: "code".into(),
             id: id.into(),
             score: 0.0,
+            rerank_score: None,
             path: Some(path.into()),
             range: None,
             name_range: None,
@@ -654,61 +621,6 @@ mod tests {
 
     fn expanded(hits: &[api::SearchHit]) -> String {
         render_hits_inner(hits, "none", HitContext::selected(None), true, &[], true)
-    }
-
-    fn assert_score_bars(scores: &[f64], bars: &[&str]) {
-        assert_eq!(scores.len(), bars.len());
-        let hits: Vec<_> = scores
-            .iter()
-            .map(|&score| {
-                let mut hit = node("result", "source.rs");
-                hit.score = score;
-                hit
-            })
-            .collect();
-        let mut output = String::new();
-        super::render_search_table(&mut output, &hits, &[]);
-        for (index, bar) in bars.iter().enumerate() {
-            assert!(
-                output.contains(&format!("| {}\u{a0}{bar} |", index + 1)),
-                "{output}"
-            );
-        }
-    }
-
-    #[test]
-    fn search_bars_keep_nonnegative_ratio_thresholds() {
-        assert_score_bars(
-            &[1.0, 0.8, 0.6, 0.4, 0.2, 0.0],
-            &["▰▰▰▰▰", "▰▰▰▰▱", "▰▰▰▱▱", "▰▰▱▱▱", "▰▱▱▱▱", "▱▱▱▱▱"],
-        );
-        assert_score_bars(&[2.0, 1.0], &["▰▰▰▰▰", "▰▰▰▱▱"]);
-    }
-
-    #[test]
-    fn search_bars_scale_all_negative_scores_across_the_result_range() {
-        assert_score_bars(&[-1.59, -3.865, -6.14], &["▰▰▰▰▰", "▰▰▰▱▱", "▰▱▱▱▱"]);
-    }
-
-    #[test]
-    fn search_bars_scale_mixed_scores_across_the_result_range() {
-        assert_score_bars(&[2.0, 0.0, -2.0], &["▰▰▰▰▰", "▰▰▰▱▱", "▰▱▱▱▱"]);
-    }
-
-    #[test]
-    fn search_bars_are_unavailable_for_every_hit_when_any_score_is_nonfinite() {
-        for score in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            assert_score_bars(&[1.0, score, -2.0], &["—", "—", "—"]);
-        }
-    }
-
-    #[test]
-    fn search_bars_are_unavailable_without_a_nonzero_scale() {
-        assert_score_bars(&[0.0, 0.0], &["—", "—"]);
-        assert_score_bars(&[-2.0, -2.0], &["—", "—"]);
-        assert_score_bars(&[-2.0], &["—"]);
-        assert_score_bars(&[-2.0, -2.0 + 5e-13], &["—", "—"]);
-        assert_score_bars(&[-2.0, -2.0 + 2e-12], &["▰▱▱▱▱", "▰▰▰▰▰"]);
     }
 
     /// The hits of a Symbol search as the server sends them: one expanded hit,

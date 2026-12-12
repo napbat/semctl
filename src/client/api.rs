@@ -73,7 +73,14 @@ pub struct SearchRequestBody<'a> {
 pub struct SearchHit {
     pub domain_id: String,
     pub id: String,
+    /// The fused score of the hybrid search. It orders the hits that the
+    /// reranker did not order.
     pub score: f64,
+    /// The score of the reranker, when the reranker ordered this hit. Larger
+    /// is more relevant. Absent for a hit after the rerank candidates and for
+    /// a search without a rerank.
+    #[serde(default)]
+    pub rerank_score: Option<f64>,
     pub path: Option<String>,
     /// The whole declaration of a definition, or the occurrence of a
     /// reference. For an expanded search hit, the declaration of

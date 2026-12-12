@@ -2,7 +2,7 @@
 
 use std::fmt::Write;
 
-use crate::client::{ResultTruncation, api};
+use crate::client::{Rerank, RerankStatus, ResultTruncation, api};
 
 #[derive(Clone, Copy)]
 pub(super) enum BudgetedResult {
@@ -32,6 +32,22 @@ pub(super) fn budget_note(result: BudgetedResult, truncation: &ResultTruncation)
             truncation.header()
         ),
     }
+}
+
+/// One status line for a search that the reranker did not order, or `None`
+/// when the reranker ordered it. Without a rerank, the hits are in their fused
+/// order and show their fused scores.
+pub(super) fn rerank_note(rerank: &Rerank) -> Option<String> {
+    let reason = rerank.reason.as_deref().unwrap_or("no reason given");
+    let what = match &rerank.status {
+        RerankStatus::Applied => return None,
+        RerankStatus::Skipped => format!("the search skipped the rerank ({reason})"),
+        RerankStatus::Degraded => format!("the reranker failed ({reason})"),
+        RerankStatus::Other(status) => format!("the rerank status is {status} ({reason})"),
+    };
+    Some(format!(
+        "note: {what}; the hits are in their fused order, not reranked.\n"
+    ))
 }
 
 pub(super) fn write_expansion_marker(out: &mut String, hit: &api::SearchHit) {
