@@ -366,6 +366,39 @@ async fn a_tool_result_notes_the_partial_graph_answers_of_its_own_call_only() {
     );
 }
 
+/// A search from a checkout whose copy still indexes answers from the
+/// published copy. The tool result says so in one note, and the call is not
+/// complete.
+#[tokio::test]
+async fn a_search_from_a_checkout_still_indexing_notes_the_published_copy() {
+    let stub = Stub::serve(vec![Reply::ok_with(
+        vec![
+            ("X-Semctx-Copy", "copy-1"),
+            ("X-Semctx-Copy-Fallback", "checkout-indexing"),
+            ("X-Semctx-Checkout-Progress", "12/40 files"),
+        ],
+        "[]",
+    )])
+    .await;
+    let client = Client::for_test_server(&stub.url).with_codebase("codebase".into());
+    let mut host = Host::connect(server_with(client, DEADLINE)).await;
+
+    let result = host
+        .call_tool("search_codebase", json!({"query": "wip"}))
+        .await;
+    let note = "the copy of this checkout is still indexing (12/40 files indexed on the server), \
+                so the answer comes from the published copy copy-1";
+
+    assert_ne!(result["isError"], true, "{result}");
+    let texts = texts_of(&result);
+    assert_eq!(
+        texts.last().copied(),
+        Some(format!("note: {note}").as_str())
+    );
+    assert_eq!(result["_meta"]["semctlWarnings"], json!([note]));
+    assert_eq!(result["_meta"]["semctlFreshness"]["complete"], false);
+}
+
 #[tokio::test]
 async fn graph_warnings_preserve_the_original_model_content_and_native_display() {
     let graph = r#"{"nodes":[{"domainId":"code","id":"a","score":1.0,"path":"src/lib.rs",

@@ -64,12 +64,18 @@ pub struct RenameArgs {
     target: TargetArgs,
     /// New identifier spelling.
     new_name: String,
+    /// Also rename the old spelling in grammar-classified comments.
     #[arg(long)]
     include_comments: bool,
+    /// Also rename the old spelling in grammar-classified string literals.
     #[arg(long)]
     include_strings: bool,
+    /// Also rename unresolved textual matches. Review the plan before you
+    /// apply it: these matches are not proven references.
     #[arg(long)]
     include_unresolved_text: bool,
+    /// Permit candidates that the server cannot prove. Without it, an
+    /// uncertain candidate refuses the rename.
     #[arg(long)]
     allow_uncertain: bool,
 }
@@ -78,11 +84,16 @@ pub struct RenameArgs {
 pub struct SafeDeleteArgs {
     #[command(flatten)]
     target: TargetArgs,
+    /// Permit uncertain dynamic use sites. Without it, an uncertain site
+    /// refuses the delete.
     #[arg(long)]
     allow_uncertain: bool,
+    /// Permit the delete of a public declaration when no consumers are known.
     #[arg(long)]
     allow_public_without_known_consumers: bool,
-    #[arg(long = "reflection-pattern")]
+    /// A reflection or dynamic-use pattern to check before the delete.
+    /// Repeatable.
+    #[arg(long = "reflection-pattern", value_name = "PATTERN")]
     reflection_patterns: Vec<String>,
 }
 

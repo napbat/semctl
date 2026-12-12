@@ -13,6 +13,7 @@ use tracing::debug;
 use super::status::{DaemonStatus, StopAck};
 use crate::ipc::handshake::{self, Request};
 use crate::ipc::{self, Endpoint, Stream};
+use crate::sync::SyncProgress;
 
 /// What both commands report when the endpoint has no daemon.
 ///
@@ -64,6 +65,25 @@ pub(crate) async fn indexed_paths(root: &Path, file_name: &str) -> Option<Vec<St
     serde_json::from_slice::<handshake::IndexedPaths>(&line)
         .ok()?
         .paths
+}
+
+/// The progress of the local sync of the checkout at `root`, from the
+/// running daemon. `None` when no daemon runs, when it does not keep that
+/// checkout, or when no sync of it runs now. A failure here is an absent
+/// answer, never an error: the progress only adds detail to a note.
+pub(crate) async fn checkout_sync(root: &Path) -> Option<SyncProgress> {
+    let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut stream = open().await.ok()?;
+    let line = exchange(&mut stream, &Request::status(), "status")
+        .await
+        .map_err(|error| debug!(error = format!("{error:#}"), "no status answer"))
+        .ok()?;
+    serde_json::from_slice::<DaemonStatus>(&line)
+        .ok()?
+        .coordinators
+        .into_iter()
+        .find(|coordinator| coordinator.root == root)?
+        .sync_progress
 }
 
 /// Connect to this configuration's endpoint, without starting a daemon.

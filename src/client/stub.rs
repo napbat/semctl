@@ -36,6 +36,15 @@ impl Reply {
         }
     }
 
+    /// `200 OK` with the server's JSON envelope around `data`, and `headers`.
+    pub(crate) fn ok_with(headers: Vec<(&'static str, &'static str)>, data: &str) -> Self {
+        Self::Answer {
+            status: "200 OK",
+            headers,
+            body: format!(r#"{{"success":true,"data":{data}}}"#),
+        }
+    }
+
     /// The `409` answer of a server that is restoring its graph.
     pub(crate) fn loading(retry_after: &'static str) -> Self {
         Self::Answer {

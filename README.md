@@ -89,6 +89,19 @@ When the repair state is `none` (for example `providers-unavailable` or
 repair state is `pending` (for example `providers-loading`), the text says that
 a later call can return more.
 
+A checkout has its own copy of the codebase. Until that copy has published an
+index, the server answers a read from the checkout with the published copy of
+the project. It names that copy in `X-Semctx-Copy` and sets
+`X-Semctx-Copy-Fallback: checkout-indexing`. `X-Semctx-Checkout-Progress`
+gives the progress of the index job of the checkout copy. semctl shows this as
+one more partial answer, in the same places:
+`the copy of this checkout is still indexing (12/40 files indexed on the
+server; local sync: uploading 3/10 files), so the answer comes from the
+published copy <id>`. The local sync part comes from the daemon that syncs the
+checkout, and is absent when no sync of it runs. A search that left out the
+checkout copy (`X-Semctx-Result-Unindexed`) says that no published copy can
+answer yet, so an empty search result has a reason.
+
 While the server restores the code graph or a file, it answers `409` with the
 typed code `GraphLoading` or `FileLoading` and a `Retry-After` delay. One call
 waits for that delay, bounded to 1–5 s, within a 5 s budget and the call
