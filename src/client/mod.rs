@@ -25,6 +25,7 @@ use crate::session::{CredentialScope, CredentialSource, SessionContext};
 
 mod failure;
 mod graph_state;
+pub(crate) mod header;
 mod loading_memo;
 mod result_headers;
 mod retry;
@@ -337,13 +338,26 @@ impl Client {
         let token =
             auth::get_valid_access_token(&self.http, &self.base_url, &self.credentials).await?;
         let url = self.url(path);
-        let mut req = self.http.request(method, &url).bearer_auth(&token);
+        let mut req = self.http.request(method, &url).header(
+            reqwest::header::AUTHORIZATION,
+            header::bearer(&token, self.credentials.origin())?,
+        );
         let tenant = self.tenant.read().await.clone();
         if let Some(t) = &tenant {
-            req = req.header(TENANT_HEADER, t);
+            req = req.header(
+                TENANT_HEADER,
+                header::token_value(
+                    TENANT_HEADER,
+                    "the active tenant (--tenant, SEMCTX_TENANT, or config.toml)",
+                    t,
+                )?,
+            );
         }
         if let Some(source) = &self.checkout_source_id {
-            req = req.header(CHECKOUT_HEADER, source);
+            req = req.header(
+                CHECKOUT_HEADER,
+                header::token_value(CHECKOUT_HEADER, "the checkout identity", source)?,
+            );
         }
         Ok((req, url, tenant))
     }
@@ -671,7 +685,8 @@ struct ApiEnvelope<T> {
 }
 
 /// Failed responses use the common API envelope, even when the requested
-/// success shape is a page or its payload cannot deserialize as `T`.
+/// success shape is a page or its payload cannot deserialize as `T`. A failed
+/// status with a bare JSON error object keeps its code and delay too.
 fn envelope_failure(
     method: &str,
     url: &str,
@@ -691,7 +706,19 @@ fn envelope_failure(
         )
         .into();
     }
+    if !status.is_success() && serde_json::from_str::<BareError>(body).is_ok() {
+        return failure::response_body_error(method, url, status, retry_after, body);
+    }
     gateway_error(method, url, status, retry_after, body)
+}
+
+/// A bare API error object, `{ "code": …, "message": …, "details": … }`, as
+/// middleware writes it outside the envelope. Only a typed code makes a body
+/// an API failure: a gateway can also answer with JSON.
+#[derive(serde::Deserialize)]
+struct BareError {
+    #[serde(rename = "code")]
+    _code: String,
 }
 
 /// Unwrap a flat paginated envelope (`PaginatedApiResponse<T>` —

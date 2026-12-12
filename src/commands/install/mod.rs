@@ -83,9 +83,9 @@ fn running_from_cargo_bin() -> bool {
 
 #[derive(Debug, Args)]
 pub struct InstallArgs {
-    /// Hosts to enable, e.g. `semctl install claude`. Reconciles to exactly this
-    /// set — hosts you omit are uninstalled if present. Leave empty for the
-    /// interactive picker.
+    /// Hosts to install or update, e.g. `semctl install claude`. Other
+    /// installed hosts stay as they are; add `--only` to remove them. Leave
+    /// empty for the interactive picker.
     pub hosts: Vec<String>,
 
     /// Enable every available host (non-interactive).
@@ -95,6 +95,11 @@ pub struct InstallArgs {
     /// Disable every host — uninstall all present integrations (non-interactive).
     #[arg(long, conflicts_with_all = ["all", "hosts"])]
     pub none: bool,
+
+    /// With host names: remove every installed host that is not named, so the
+    /// named hosts are the only ones wired.
+    #[arg(long, requires = "hosts")]
+    pub only: bool,
 }
 
 /// A tool semctl can wire itself into (an editor, an agent CLI, …). Every method
@@ -403,6 +408,20 @@ fn ensure_semctl_on_path() {
     }
 }
 
+/// The end state of a scripted `semctl install <host>…`: the named hosts plus
+/// every host that is installed now. With `--only`, the named hosts alone.
+fn scripted_desired(args: &InstallArgs, snap: &[(&dyn Host, HostStatus)]) -> HashSet<String> {
+    let mut desired: HashSet<String> = args.hosts.iter().cloned().collect();
+    if !args.only {
+        desired.extend(
+            snap.iter()
+                .filter(|(_, status)| matches!(status, HostStatus::Installed))
+                .map(|(host, _)| host.id().to_string()),
+        );
+    }
+    desired
+}
+
 /// Resolve the target end-state (ids that should be installed). `Ok(None)` means
 /// the user cancelled the interactive picker — do nothing.
 fn resolve_desired(
@@ -426,7 +445,7 @@ fn resolve_desired(
         return Ok(Some(HashSet::new()));
     }
     if !args.hosts.is_empty() {
-        return Ok(Some(args.hosts.iter().cloned().collect()));
+        return Ok(Some(scripted_desired(args, snap)));
     }
 
     // Interactive picker — needs a TTY.
@@ -698,8 +717,40 @@ mod tests {
             hosts: vec!["unknown-test-host".into()],
             all: false,
             none: false,
+            only: false,
         };
         let error = run(&args).unwrap_err();
         assert!(error.to_string().starts_with("unknown host"));
+    }
+
+    /// `semctl install omp` used to remove the Claude Code plugin, because a
+    /// scripted install reconciled to the named hosts only.
+    #[test]
+    fn a_scripted_install_keeps_other_installed_hosts_unless_only_is_set() {
+        let (claude, _) = fake_host("claude", HostStatus::Installed, false);
+        let (omp, _) = fake_host("omp", HostStatus::NotInstalled, false);
+        let (codex, _) = fake_host("codex", HostStatus::NotInstalled, false);
+        let hosts = [claude, omp, codex];
+        let snap: Vec<(&dyn Host, HostStatus)> = hosts
+            .iter()
+            .map(|host| (host.as_ref(), host.status().unwrap()))
+            .collect();
+        let mut args = InstallArgs {
+            hosts: vec!["omp".into()],
+            all: false,
+            none: false,
+            only: false,
+        };
+
+        assert_eq!(
+            scripted_desired(&args, &snap),
+            HashSet::from(["claude".to_string(), "omp".to_string()])
+        );
+
+        args.only = true;
+        assert_eq!(
+            scripted_desired(&args, &snap),
+            HashSet::from(["omp".to_string()])
+        );
     }
 }
