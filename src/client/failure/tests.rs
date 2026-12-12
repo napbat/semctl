@@ -361,15 +361,23 @@ fn a_structured_denial_keeps_its_code() {
         "GET",
         url,
         StatusCode::FORBIDDEN,
+        None,
         r#"{"success":false,"errors":[{"code":"TenantBindingDenied"}]}"#,
     );
     let bare = response_body_error(
         "GET",
         url,
         StatusCode::FORBIDDEN,
+        Some(Duration::from_secs(4)),
         r#"{"code":"TenantBindingDenied","message":"denied"}"#,
     );
-    let page = response_body_error("GET", url, StatusCode::FORBIDDEN, "<html>forbidden</html>");
+    let page = response_body_error(
+        "GET",
+        url,
+        StatusCode::FORBIDDEN,
+        None,
+        "<html>forbidden</html>",
+    );
 
     assert_eq!(
         typed(&enveloped).code.as_deref(),
@@ -378,6 +386,45 @@ fn a_structured_denial_keeps_its_code() {
     assert_eq!(typed(&bare).code.as_deref(), Some("TenantBindingDenied"));
     assert_eq!(typed(&page).code, None);
     assert_eq!(typed(&page).status, StatusCode::FORBIDDEN);
+    assert_eq!(typed(&bare).retry_after(), Some(Duration::from_secs(4)));
+}
+
+/// Middleware can answer with a bare error object instead of the envelope.
+/// Its code and its delay must reach the caller, whatever success shape the
+/// endpoint has.
+#[tokio::test]
+async fn a_bare_loading_error_keeps_its_code_and_delay() {
+    let body = r#"{"code":"GraphLoading","details":"The native graph is not ready.","message":"This code graph is still loading from storage. Retry shortly."}"#;
+    for paged in [false, true] {
+        let (response, url) = answered("409 Conflict", &[("Retry-After", "3")], body).await;
+        let error = if paged {
+            unwrap_page::<serde_json::Value>(response, "GET", &url)
+                .await
+                .unwrap_err()
+        } else {
+            unwrap_envelope::<serde_json::Value>(response, "GET", &url)
+                .await
+                .unwrap_err()
+        };
+
+        let failure = typed(&error);
+        assert_eq!(failure.status(), StatusCode::CONFLICT);
+        assert_eq!(failure.code.as_deref(), Some("GraphLoading"));
+        assert!(failure.is_api_response());
+        assert_eq!(failure.retry_after(), Some(Duration::from_secs(3)));
+    }
+}
+
+/// A gateway can answer with JSON too. Without a typed code, the body is not
+/// the API's, so it cannot attribute the failure to the arguments.
+#[tokio::test]
+async fn a_json_body_without_a_code_stays_a_gateway_failure() {
+    let (response, url) = answered("404 Not Found", &[], r#"{"message":"no route"}"#).await;
+    let error = unwrap_envelope::<serde_json::Value>(response, "GET", &url)
+        .await
+        .unwrap_err();
+
+    assert!(!typed(&error).is_api_response());
 }
 
 #[test]
