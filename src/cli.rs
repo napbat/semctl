@@ -78,8 +78,9 @@ pub enum Command {
     /// Wire semctl into your AI coding tools (Claude Code, Codex CLI, Oh My Pi,
     /// Cursor, VS Code, `OpenCode`, GitHub Copilot CLI). Interactive by default —
     /// the checklist shows the current wiring; check a tool to install it,
-    /// uncheck to remove it. Scriptable: `semctl install claude`,
-    /// `semctl install cursor`, `--all`, or `--none`.
+    /// uncheck to remove it. Scriptable: `semctl install claude` adds Claude
+    /// Code and leaves the other tools as they are; `--only` also removes the
+    /// tools not named; `--all` or `--none` sets every tool.
     #[command(alias = "setup")]
     Install(commands::install::InstallArgs),
 
