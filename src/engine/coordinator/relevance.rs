@@ -39,9 +39,7 @@ pub(super) async fn relevance(
         let Ok(mut policy) = SourcePolicy::load(&root, &cancellation) else {
             return Ok((true, observed));
         };
-        let relevant = events
-            .iter()
-            .any(|event| is_interesting(event, &mut policy));
+        let relevant = is_interesting(&events, &mut policy);
         let mut observed = observed;
         observed.extend(policy.observed_sources());
         Ok((relevant, observed))
@@ -79,12 +77,17 @@ pub(super) async fn refresh_external_watches(coordinator: &Arc<CheckoutCoordinat
     }
 }
 
+/// Whether any tree change of `events` can change the manifest. The policy
+/// decides the batch at once, so a checkout costs one Git query for it.
 /// Filesystem errors wake the authoritative scanner, which fails closed.
-pub(super) fn is_interesting(event: &Event, policy: &mut SourcePolicy) -> bool {
-    can_change_tree(event)
-        && event.paths.iter().any(|path| {
-            policy
-                .event_is_relevant(path, path.is_dir(), &blocking::Cancellation::default())
-                .unwrap_or(true)
-        })
+pub(super) fn is_interesting(events: &[Event], policy: &mut SourcePolicy) -> bool {
+    let paths: Vec<PathBuf> = events
+        .iter()
+        .filter(|event| can_change_tree(event))
+        .flat_map(|event| event.paths.iter().cloned())
+        .collect();
+    !paths.is_empty()
+        && policy
+            .any_relevant(&paths, &blocking::Cancellation::default())
+            .unwrap_or(true)
 }

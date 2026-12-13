@@ -54,7 +54,12 @@ impl Server {
                 }
                 let mut bytes = vec![0; length];
                 reader.read_exact(&mut bytes).unwrap();
-                let request: Value = serde_json::from_slice(&bytes).unwrap();
+                // A `GET` (the capability probe of `/v1/whoami`) has no body.
+                let request: Value = if bytes.is_empty() {
+                    Value::Null
+                } else {
+                    serde_json::from_slice(&bytes).unwrap()
+                };
                 recorded
                     .lock()
                     .unwrap()
@@ -261,31 +266,25 @@ fn manifests_hash_current_bytes_after_timestamp_preserving_edits() {
     }
 }
 
+/// A server without the `binary-content` capability takes text only. A file
+/// that becomes text with an edit that keeps its size and timestamp enters
+/// the next manifest, because every scan classifies the current bytes.
 #[test]
-fn cached_exclusions_require_the_current_content_hash() {
-    for (before, after) in [
-        (
-            b"// @generated\nfn old() {}\n".as_slice(),
-            b"// maintained\nfn new() {}\n".as_slice(),
-        ),
-        (
-            b"\xffn main() {}\n".as_slice(),
-            b"fn main() {}\n".as_slice(),
-        ),
-    ] {
-        assert_eq!(before.len(), after.len());
-        let checkout = Checkout::new();
-        let file = checkout.root.join("main.rs");
-        fs::write(&file, before).unwrap();
-        let server = Server::start(|| {});
-        checkout.success(&server);
-        assert_eq!(server.bodies("POST")[0]["files"], json!([]));
-        let modified = fs::metadata(&file).unwrap().modified().unwrap();
-        fs::write(&file, after).unwrap();
-        restore_mtime(&file, modified);
-        checkout.success(&server);
-        assert_eq!(server.bodies("POST")[1]["files"][0]["path"], "main.rs");
-    }
+fn a_text_only_server_gets_a_file_once_its_current_bytes_are_text() {
+    let before = b"\xffn main() {}\n".as_slice();
+    let after = b"fn main() {}\n".as_slice();
+    assert_eq!(before.len(), after.len());
+    let checkout = Checkout::new();
+    let file = checkout.root.join("main.rs");
+    fs::write(&file, before).unwrap();
+    let server = Server::start(|| {});
+    checkout.success(&server);
+    assert_eq!(server.bodies("POST")[0]["files"], json!([]));
+    let modified = fs::metadata(&file).unwrap().modified().unwrap();
+    fs::write(&file, after).unwrap();
+    restore_mtime(&file, modified);
+    checkout.success(&server);
+    assert_eq!(server.bodies("POST")[1]["files"][0]["path"], "main.rs");
 }
 
 #[test]
@@ -325,10 +324,17 @@ fn manifests_apply_inherited_global_included_and_repository_rules() {
     }
     let server = Server::start(|| {});
     checkout.success(&server);
+    // In a checkout only Git's rules apply: an inherited `.ignore` and the
+    // project `.semctlignore` do not, as the server pull of a commit reads
+    // neither.
     let manifests = server.bodies("POST");
-    let files = manifests[0]["files"].as_array().unwrap();
-    assert_eq!(files.len(), 1);
-    assert_eq!(files[0]["path"], "allowed.txt");
+    let paths: Vec<_> = manifests[0]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(paths, [".semctlignore", "inherited-private.txt"]);
 }
 
 #[test]
@@ -365,7 +371,6 @@ fn unreadable_policy_sources_abort_before_manifest_submission() {
         "system",
         "include",
         "excludes",
-        "inherited",
         "repository",
         "local-config",
     ] {
@@ -380,8 +385,6 @@ fn unreadable_policy_sources_abort_before_manifest_submission() {
         .unwrap();
         fs::write(&checkout.global, "[include]\npath = included.config\n").unwrap();
         fs::write(&excludes, "private.txt\n").unwrap();
-        let inherited = checkout.directory.path().join(".ignore");
-        fs::write(&inherited, "private.txt\n").unwrap();
         let repository = checkout.root.join(".git/info/exclude");
         fs::write(&repository, "private.txt\n").unwrap();
         let local = checkout.root.join(".git/config");
@@ -390,7 +393,6 @@ fn unreadable_policy_sources_abort_before_manifest_submission() {
             "system" => &checkout.system,
             "include" => &included,
             "excludes" => &excludes,
-            "inherited" => &inherited,
             "repository" => &repository,
             _ => &local,
         };

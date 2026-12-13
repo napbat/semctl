@@ -598,21 +598,42 @@ The codebase cache of `config.toml` belongs to one account. A login of another
 account clears it, because a codebase id that one account may sync is stale for
 another. A login of the same account keeps it.
 
-`sync-cache/` stores non-secret per-checkout hashes and content-filter decisions.
-Every scan reads and hashes current file bytes. Matching hashes permit reuse of
-filter decisions. Equal file sizes and timestamps never prove unchanged content.
-Source contents are never written to this cache, and `semctl uninstall --purge`
-removes it with the rest of the semctl config directory.
+`sync-cache/` stores non-secret per-checkout content hashes of the last scan.
+Every scan reads and hashes current file bytes. Equal file sizes and timestamps
+never prove unchanged content. Source contents are never written to this cache,
+and `semctl uninstall --purge` removes it with the rest of the semctl config
+directory.
 
-Use `.semctlignore` to exclude repository files from indexing. The legacy
-`.semctxignore` name remains supported. Both files use Git ignore syntax. A sync aborts when any effective exclusion
-source cannot be read or changes during the scan. This includes Git global
-exclusions, included configuration, and worktree `info/exclude` files.
+A sync of a Git checkout uploads Git's view of the working tree, which is the
+file set of the server's pull of the same commit. This is every tracked file,
+also a hidden file or a file that an ignore rule matches, and every untracked
+file that no Git exclusion matches (`.gitignore`, `.git/info/exclude`, and
+`core.excludesFile`). The sync asks Git for this list (`git ls-files`), and the
+file watcher asks Git (`git check-ignore`) whether a changed file is in it. A
+change that only Git's index records, such as `git add --force` of an ignored
+file, waits for the next periodic sync.
 
 A sync of a Git checkout skips each nested repository and linked worktree, as
 Git does. A nested directory with its own `.git` file or directory is another
-checkout, so its files never enter this checkout's upload. A folder that is not
-a checkout, such as a folder of several repositories, indexes all of them.
+checkout, so its files never enter this checkout's upload.
+
+A folder that is not a checkout, such as a folder of several repositories,
+indexes all of them by its own rules: `.gitignore` files, and `.semctlignore`
+files (the legacy `.semctxignore` name remains supported) with Git ignore
+syntax. Only these ignore files exclude a file. No built-in name excludes a
+file: no build directory of a language (such as `target/` or `node_modules/`),
+no hidden file, and no lock file. These ignore files have no effect in a Git
+checkout, because the server's pull does not read them. A folder uploads
+everything its ignore files allow, and the server decides which files are
+build output. A sync aborts when any effective exclusion source cannot be read or
+changes during the scan. This includes Git global exclusions, included
+configuration, and worktree `info/exclude` files.
+
+No rule looks at file content. Generated, minified, lock, empty, and binary
+files are uploaded like other files, and the server ranks them for both copies
+alike. A server that does not report the `binary-content` capability stores
+uploads as text only, so semctl does not offer it a binary file. Both copies
+leave out a file larger than 16 MiB.
 
 | Setting         | Flag         | Env               |
 | --------------- | ------------ | ----------------- |

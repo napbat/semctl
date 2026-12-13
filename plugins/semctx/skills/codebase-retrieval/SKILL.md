@@ -195,7 +195,8 @@ that did not exist. Leave the block out if you did not use semctx; do not pad it
 - A known local file or range needs current working-tree bytes.
 - A narrow literal or filename check targets one known file.
 - Semctx tools are unavailable (plugin not installed, disabled, or degraded).
-- The target is excluded from the index: gitignored, `.semctlignore` or legacy
-  `.semctxignore` matches, lockfiles, build output, generated/minified files,
-  test fixtures, or files over 1 MB. Markdown docs ARE indexed — search them with
+- The target is excluded from the index: an untracked file that Git ignores,
+  build output, a file that `.semctlignore` or legacy `.semctxignore` matches
+  in a folder that is not a Git checkout, or a file over 16 MiB. Markdown docs
+  ARE indexed — search them with
   `prefer: "docs"`.

@@ -98,6 +98,18 @@ the OIDC (OpenID Connect) device-code flow.
 - Fail closed when an operation can corrupt, delete, or misidentify indexed
   state.
 - Do not log credentials, tokens, private source, or other secrets.
+- The upload file set of a Git checkout is Git's view of the working tree:
+  every tracked file and every untracked file that no Git exclusion matches,
+  without nested checkouts. Ask Git for it (`git ls-files`, `git check-ignore`).
+- The upload file set of a folder that is not a checkout is every file except
+  those that the ignore files present in the tree exclude (`.gitignore`,
+  `.ignore`, `.semctlignore`). Do not add a built-in exclusion by name, such as
+  `target/`, `node_modules/`, `bin/`, a hidden file, or a lock file: not every
+  repository is in one language. A folder uploads everything its ignore files
+  allow, and the server decides which files are build output.
+- The client does not decide by content. Generated, minified, lock, empty, and
+  binary files upload like other files. The one shared rule is on the server
+  (`SourceFiles` of semctx, the size limit) and in docstore (the file class).
 
 ## Toolchain
 

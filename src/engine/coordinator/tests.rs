@@ -680,7 +680,7 @@ fn scan_access_does_not_schedule_another_sync() {
         )),
     ] {
         assert!(
-            !is_interesting(&event(kind), &mut policy),
+            !is_interesting(&[event(kind)], &mut policy),
             "accepted {kind:?}"
         );
     }
@@ -700,7 +700,7 @@ fn mutations_still_schedule_a_sync() {
         EventKind::Remove(RemoveKind::File),
     ] {
         assert!(
-            is_interesting(&event(kind), &mut policy),
+            is_interesting(&[event(kind)], &mut policy),
             "rejected {kind:?}"
         );
     }
@@ -713,7 +713,7 @@ fn vcs_events_remain_ignored() {
     let event =
         Event::new(EventKind::Modify(ModifyKind::Any)).add_path(PathBuf::from(".git/index"));
 
-    assert!(!is_interesting(&event, &mut policy));
+    assert!(!is_interesting(&[event], &mut policy));
 }
 
 #[test]
@@ -724,7 +724,7 @@ fn both_project_ignore_files_filter_watcher_events() {
         let mut policy = test_policy(temp.path());
         let event = Event::new(EventKind::Modify(ModifyKind::Any))
             .add_path(temp.path().join("private.txt"));
-        assert!(!is_interesting(&event, &mut policy));
+        assert!(!is_interesting(&[event], &mut policy));
     }
 }
 
@@ -739,7 +739,7 @@ fn ignore_file_changes_always_schedule_a_scan() {
     let mut policy = test_policy(temp.path());
     for name in crate::sync::walker::IGNORE_FILES {
         let event = Event::new(EventKind::Modify(ModifyKind::Any)).add_path(temp.path().join(name));
-        assert!(is_interesting(&event, &mut policy));
+        assert!(is_interesting(&[event], &mut policy));
     }
 }
 

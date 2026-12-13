@@ -282,8 +282,8 @@ pub(crate) fn edit_history_dir() -> Result<PathBuf> {
     Ok(config_dir()?.join("edit-history"))
 }
 
-/// Non-secret per-checkout file stamps, hashes, and content-filter decisions
-/// used to avoid rereading unchanged files across `semctl index` runs.
+/// Non-secret per-checkout content hashes of the last scan, which tell
+/// unchanged files from changed ones across `semctl index` runs.
 pub(crate) fn sync_cache_dir() -> Result<PathBuf> {
     Ok(config_dir()?.join("sync-cache"))
 }
