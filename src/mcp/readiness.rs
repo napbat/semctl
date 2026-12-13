@@ -17,7 +17,7 @@ use tokio::time::Instant;
 
 use super::CallBudget;
 use crate::engine::coordinator::ProgressSlot;
-use crate::engine::{CheckoutKey, CoordinatorLease};
+use crate::engine::registry::{CheckoutKey, CoordinatorLease};
 use crate::query::{FailureKind, ToolError};
 
 /// The longest a bounded call waits for a first index. A small codebase

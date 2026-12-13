@@ -1,19 +1,44 @@
 [workspace]
 
+# The lint block of napbat/standards (`standards/rust/lints.md`). The levels
+# say what they mean: denied `warnings` would make a `warn` an error anyway.
+# `scripts/check_policy.py` checks that these levels stay.
 [workspace.lints.rust]
 warnings = { level = "deny", priority = -2 }
 unused = { level = "deny", priority = -1 }
 nonstandard_style = { level = "deny", priority = -1 }
 rust_2018_idioms = { level = "deny", priority = -1 }
 future_incompatible = { level = "deny", priority = -1 }
+missing_docs = "deny"
+# Each public type implements `Debug` (AGENTS.md); a type whose fields must
+# not print, such as a token, uses a manual `Debug` that redacts them.
+missing_debug_implementations = "deny"
+# Denied by default. An item that needs unsafe code (a Win32 or libc call)
+# carries `#[expect(unsafe_code, reason = "...")]`, and each unsafe block has
+# a `// SAFETY:` comment with its invariant (AGENTS.md).
+unsafe_code = "deny"
 
 [workspace.lints.clippy]
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
 correctness = { level = "deny", priority = -1 }
 suspicious = { level = "deny", priority = -1 }
-style = { level = "warn", priority = -1 }
-complexity = { level = "warn", priority = -1 }
-perf = { level = "warn", priority = -1 }
-pedantic = { level = "warn", priority = -1 }
+style = { level = "deny", priority = -1 }
+complexity = { level = "deny", priority = -1 }
+perf = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+undocumented_unsafe_blocks = "deny"
+# Module `foo` lives in `foo.rs` with its children in `foo/`, never in
+# `foo/mod.rs`. An integration test with several files is
+# `tests/<name>/main.rs` or `tests/<name>.rs` with `tests/<name>/`.
+mod_module_files = "deny"
+# Product code returns an error instead of a panic, and keeps no temporary
+# diagnostics (AGENTS.md). `expect` stays allowed for a proven invariant that
+# its message states. `clippy.toml` lets a test unwrap.
+unwrap_used = "deny"
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
 
 [workspace.lints.rustdoc]
 all = { level = "warn", priority = -1 }

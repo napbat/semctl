@@ -1,3 +1,5 @@
+//! The hook trace records each decision and no private input.
+
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;

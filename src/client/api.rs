@@ -1,10 +1,13 @@
 //! Hand-typed bindings for the server's REST surface. Field shapes mirror the
 //! C# records 1:1 (`Semctx.Server.Api.V1.*`).
 //!
-//! `dead_code` is allowed module-wide: several fields exist purely to match the
-//! wire shape (so deserialization doesn't drop data and the types stay an honest
-//! mirror of the server) even when no command prints them yet.
-#![allow(dead_code)]
+//! Several fields exist only to match the wire shape, so deserialization
+//! keeps the data and the types stay a true mirror of the server, even when
+//! no command prints them yet.
+#![expect(
+    dead_code,
+    reason = "wire fields mirror the server records before a command reads them"
+)]
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -529,7 +532,10 @@ pub struct SymbolTargetRequest {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-#[allow(clippy::struct_excessive_bools)] // Independent server protocol options.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent server protocol options"
+)]
 pub struct RenameSymbolRequest {
     pub target: SymbolTargetRequest,
     pub new_name: String,

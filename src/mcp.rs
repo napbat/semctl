@@ -28,7 +28,9 @@ use tracing::{debug, info, warn};
 
 use crate::cli::Cli;
 use crate::client::{self, Client};
-use crate::engine::{CheckoutKey, CoordinatorStatus, Engine, EngineSettings, Trigger};
+use crate::engine::coordinator::{CoordinatorStatus, Trigger};
+use crate::engine::registry::CheckoutKey;
+use crate::engine::{Engine, EngineSettings};
 use crate::query::{self, FailureKind, ToolError};
 use crate::session::SessionContext;
 
@@ -63,7 +65,6 @@ mod tests;
 #[derive(Clone)]
 pub struct McpServer {
     shared: Arc<Shared>,
-    #[allow(dead_code)] // The `tool_handler` macro reads this field.
     tool_router: ToolRouter<Self>,
 }
 

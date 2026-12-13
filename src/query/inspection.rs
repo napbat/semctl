@@ -7,7 +7,7 @@ use super::render::{
     render_tree, strip_verbatim_prefix, truncation_note,
 };
 use super::{Client, ToolError, api, bound_codebase, urlencode};
-use crate::engine::CoordinatorStatus;
+use crate::engine::coordinator::CoordinatorStatus;
 use crate::mcp::readiness::FirstIndexPhase;
 use crate::sync::SyncProgress;
 

@@ -1,3 +1,7 @@
+//! The command-line workflows against a fake semctx server: edits with apply
+//! and undo, the checkout that a command selects, and the reports of an
+//! environment token.
+
 use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};

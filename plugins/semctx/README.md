@@ -793,7 +793,7 @@ generate it from the canonical skill and verify parity in CI.
 Then add the host in four registries:
 
 1. implement the Rust `Host` adapter and append it to `hosts()` in
-   `src/commands/install/mod.rs`;
+   `src/commands/install.rs`;
 2. add its command builder and optional preflight to `HOST_ADAPTERS` in
    `scripts/run_skill_evals.py`;
 3. add the host id to the skill's `evals.json`; and

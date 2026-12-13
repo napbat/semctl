@@ -42,7 +42,11 @@ pub use inspection::{
 pub use search::{SearchOpts, search};
 pub(crate) use source::{HitSource, hit_sources};
 
-pub use advanced::*;
+pub use advanced::{
+    SymbolSearchOptions, call_graph, current_context, cycles, duplicates, list_codebases,
+    plan_insert, plan_rename, plan_replace_body, plan_safe_delete, read_source, render_edit_plan,
+    search_symbols, type_hierarchy, unused,
+};
 
 use completeness::{BudgetedResult, budget_note};
 pub use render::render_projects;

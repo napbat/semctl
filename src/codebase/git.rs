@@ -228,6 +228,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    #[expect(unsafe_code, reason = "GetConsoleWindow is a Win32 call")]
     fn git_child_has_no_console() {
         if std::env::var_os("SEMCTL_TEST_GIT_CONSOLE").is_none() {
             return;

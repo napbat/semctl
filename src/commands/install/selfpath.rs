@@ -202,6 +202,7 @@ fn windows_add_user_path(dir: &Path) -> Result<bool> {
 /// non-responsive window must not turn a successful PATH update into a reported
 /// install failure.
 #[cfg(windows)]
+#[expect(unsafe_code, reason = "SendMessageTimeoutW is a Win32 call")]
 fn broadcast_environment_change() {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         HWND_BROADCAST, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTINGCHANGE,

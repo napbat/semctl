@@ -1,3 +1,6 @@
+//! The MCP server lists its tools and reports an invalid source range as a
+//! tool error.
+
 use std::process::Stdio;
 use std::time::Duration;
 

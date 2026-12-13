@@ -14,8 +14,8 @@ use serde::Serialize;
 use tokio::task::JoinHandle;
 use tracing::debug;
 
-use crate::engine::coordinator::CheckoutCoordinator;
-use crate::engine::{CheckoutKey, CoordinatorStatus};
+use crate::engine::coordinator::{CheckoutCoordinator, CoordinatorStatus};
+use crate::engine::registry::CheckoutKey;
 
 const METHOD: &str = "notifications/semctl/sync_status";
 

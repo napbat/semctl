@@ -58,7 +58,10 @@ impl TargetArgs {
 }
 
 #[derive(Debug, Args)]
-#[allow(clippy::struct_excessive_bools)] // Independent command-line switches.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent command-line switches"
+)]
 pub struct RenameArgs {
     #[command(flatten)]
     target: TargetArgs,

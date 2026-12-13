@@ -33,6 +33,7 @@ const LAST_BACKOFF: Duration = Duration::from_millis(200);
 /// `geteuid` is the right identity to compare against: a file this process
 /// creates is owned by the effective user id, and both `SO_PEERCRED` on Linux
 /// and `getpeereid` on macOS report a peer's effective user id.
+#[expect(unsafe_code, reason = "geteuid is a libc call")]
 pub(super) fn current_uid() -> u32 {
     unsafe extern "C" {
         fn geteuid() -> u32;

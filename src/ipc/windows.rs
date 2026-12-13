@@ -96,6 +96,7 @@ fn wide(value: &str) -> Vec<u16> {
 /// An open handle to another process.
 struct Process(HANDLE);
 
+#[expect(unsafe_code, reason = "OpenProcess is a Win32 call")]
 impl Process {
     /// Open `pid` with the least privilege that reads its token.
     fn open(pid: u32) -> Result<Self> {
@@ -111,6 +112,7 @@ impl Process {
     }
 }
 
+#[expect(unsafe_code, reason = "CloseHandle is a Win32 call")]
 impl Drop for Process {
     fn drop(&mut self) {
         // SAFETY: the handle came from `OpenProcess` and is closed once,
@@ -122,6 +124,10 @@ impl Drop for Process {
 /// An open access token for one process.
 struct ProcessToken(HANDLE);
 
+#[expect(
+    unsafe_code,
+    reason = "the token functions are Win32 calls that write through raw pointers"
+)]
 impl ProcessToken {
     /// Open this process's token for reading.
     fn open() -> Result<Self> {
@@ -182,6 +188,7 @@ impl ProcessToken {
     }
 }
 
+#[expect(unsafe_code, reason = "CloseHandle is a Win32 call")]
 impl Drop for ProcessToken {
     fn drop(&mut self) {
         // SAFETY: the handle came from `OpenProcessToken` and is closed once,
@@ -193,6 +200,10 @@ impl Drop for ProcessToken {
 /// A UTF-16 string the system allocated with `LocalAlloc`.
 struct LocalString(PWSTR);
 
+#[expect(
+    unsafe_code,
+    reason = "the string is a raw NUL-terminated buffer that the system allocated"
+)]
 impl LocalString {
     /// Copy the string into owned storage.
     fn to_os_string(&self) -> OsString {
@@ -209,6 +220,7 @@ impl LocalString {
     }
 }
 
+#[expect(unsafe_code, reason = "LocalFree is a Win32 call")]
 impl Drop for LocalString {
     fn drop(&mut self) {
         // SAFETY: the pointer came from a call that allocates with
@@ -223,6 +235,7 @@ pub(super) fn current_user_sid() -> Result<String> {
 }
 
 /// The security identifier string of the user that serves `pipe`.
+#[expect(unsafe_code, reason = "GetNamedPipeServerProcessId is a Win32 call")]
 fn server_user_sid(pipe: &NamedPipeClient) -> Result<String> {
     let mut pid: u32 = 0;
     // SAFETY: the handle is a live named pipe this process owns, and `pid` is
@@ -249,6 +262,7 @@ fn verify_server_user(pipe: &NamedPipeClient, sid: &str) -> Result<()> {
 }
 
 /// Format a security identifier in its string form.
+#[expect(unsafe_code, reason = "ConvertSidToStringSidW is a Win32 call")]
 fn sid_to_string(sid: PSID) -> Result<String> {
     let mut text: PWSTR = ptr::null_mut();
     // SAFETY: `sid` points at a valid security identifier inside a live
@@ -266,13 +280,19 @@ fn sid_to_string(sid: PSID) -> Result<String> {
 /// A security descriptor the system allocated with `LocalAlloc`.
 struct SecurityDescriptor(PSECURITY_DESCRIPTOR);
 
+#[expect(unsafe_code, reason = "the descriptor pointer is not Send by itself")]
 // SAFETY: the value owns the only pointer to its descriptor. The descriptor is
 // never written after construction, and its only reader is the named pipe
 // creation call, which takes it through a `SECURITY_ATTRIBUTES` structure.
 unsafe impl Send for SecurityDescriptor {}
+#[expect(unsafe_code, reason = "the descriptor pointer is not Sync by itself")]
 // SAFETY: see the `Send` implementation. Shared access is read only.
 unsafe impl Sync for SecurityDescriptor {}
 
+#[expect(
+    unsafe_code,
+    reason = "ConvertStringSecurityDescriptorToSecurityDescriptorW is a Win32 call"
+)]
 impl SecurityDescriptor {
     /// Grant full access to one security identifier and to nobody else.
     ///
@@ -308,6 +328,7 @@ impl SecurityDescriptor {
     }
 }
 
+#[expect(unsafe_code, reason = "LocalFree is a Win32 call")]
 impl Drop for SecurityDescriptor {
     fn drop(&mut self) {
         // SAFETY: the pointer came from a call that allocates with
@@ -317,6 +338,10 @@ impl Drop for SecurityDescriptor {
 }
 
 /// Create one listening pipe instance.
+#[expect(
+    unsafe_code,
+    reason = "a pipe with a security descriptor needs the raw tokio constructor"
+)]
 fn create_instance(
     name: &str,
     descriptor: &SecurityDescriptor,
