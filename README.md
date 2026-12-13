@@ -432,6 +432,19 @@ delay. Retries continue when `SEMCTX_MCP_RESYNC_SECS=0` disables periodic sync.
 Explicit index requests run immediately. `semctl daemon status` reports the
 remaining retry delay for each checkout.
 
+A background sync with no local change sends no manifest. After the scan, the
+sync compares the manifest with the last manifest that the server accepted for
+the checkout, and sends it only when it is different. It sends the manifest
+again when that acceptance is older than 10 minutes, so the server cannot keep
+another state for longer than that. The first sync of a session, an explicit
+index request, a new codebase binding, and the first sync after a pause (see
+below) always send the manifest. The sync reads the Git status with
+`git --no-optional-locks status`, so it never writes the Git index, and the
+watcher ignores the own modification of a directory. In 0.4.6 and earlier,
+these two behaviors started the next sync about every 1.3 seconds on Windows:
+the Git status of a sync rewrote the index, and Windows reported the change of
+`.git`.
+
 A refused background sync does not retry. When the server answers
 `404 CodebaseNotFound` or `403 CodebaseAccessDenied` for the codebase of the
 checkout, semctl drops the cached codebase of the checkout and looks the
@@ -547,6 +560,50 @@ initialization, tool listing/calls, and client EOF have also been
 smoke-tested. The macOS daemon path remains compile-checked without runtime
 measurements.
 
+### One version syncs a configuration
+
+Each semctl version sends the file set that its own file rules select, and the
+server deletes each file that a manifest leaves out. Two versions that sync one
+checkout therefore delete each other's files on every sync. One daemon runs for
+each version, and an old session keeps an old daemon alive after an upgrade, so
+only one version may sync the checkouts of one configuration directory.
+
+The file `sync-owner.json` in the configuration directory names the version
+that owns local sync and the executable that it runs from. Before each sync, a
+daemon, a `semctl mcp` process that serves its own session, and `semctl index`
+apply these rules, in this order:
+
+1. A process whose executable file was replaced on disk, for example by
+   `semctl upgrade` or by an installer, does not sync again.
+2. A process of the recorded version syncs.
+3. A process of a newer version than the record takes the record and syncs.
+4. A process of an older version takes the record only when the recorded
+   executable is gone, or when it runs from the recorded path (a downgrade in
+   place). Otherwise it does not sync.
+
+So the newest installed version wins. A downgrade works when the older version
+replaces the newer executable at the same path, or when the newer executable
+is removed: rule 1 stops the processes of the newer version, and rule 4 lets
+the older version take the record. Ownership never goes back to an old process
+on its own while the newer version stays installed, because an old process
+that an open session keeps alive cannot tell itself apart from a deliberate
+downgrade, and a wrong guess deletes indexed files.
+
+A process that does not sync keeps serving its sessions. It checks the rules
+again every 10 seconds and syncs again when they let it. `semctl daemon
+status`, `sync_status`, and the daemon log report the pause, the owner, and the
+next step, usually to restart the agent session so that it runs the installed
+version. `semctl index` reports the same reason and exits with status 1.
+
+Versions 0.2.0 to 0.4.6 cannot read the record. When a newer process syncs for
+the first time, and every 5 minutes after that, it asks the daemon of each of
+these versions for the same configuration to stop (`semctl daemon stop`). The
+stop also ends the sessions of that daemon, and their hosts start `semctl mcp`
+again from the installed executable. `semctl upgrade` sends the same request
+after it installs a new version. A `semctl mcp` of these versions that serves
+its own session (`SEMCTX_MCP_DAEMON=off`, or the fallback of `auto`) has no
+endpoint: restart its agent session.
+
 ## Updating
 
 ```sh
@@ -560,7 +617,10 @@ re-run `cargo install … --force` instead of clobbering it. In both cases,
 `upgrade` refreshes each installed integration through the same update path as
 `semctl install`. This refresh can update hooks, skills, and MCP configuration.
 The refresh also runs when the binary is already current. It does not install or
-remove an integration.
+remove an integration. After `upgrade` installs a new version, it asks the
+daemons of semctl 0.2.0 to 0.4.6 to stop, because they cannot hand local sync
+to the new version (see [One version syncs a
+configuration](#one-version-syncs-a-configuration)).
 
 Release maintainers must run an asset rebuild from the existing version tag.
 The workflow refuses a rebuild when the selected commit differs from that tag.

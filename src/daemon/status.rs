@@ -146,6 +146,7 @@ mod tests {
                 }),
                 embedding: None,
                 refusal: None,
+                paused: None,
             }],
         }
     }

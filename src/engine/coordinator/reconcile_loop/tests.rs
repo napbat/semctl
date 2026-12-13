@@ -1,5 +1,5 @@
-//! Paused-time checks of automatic failure retries, refusals, and immediate
-//! requests.
+//! Paused-time checks of automatic failure retries, refusals, sync owner
+//! pauses, and immediate requests.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -13,11 +13,14 @@ use tokio::sync::{Semaphore, mpsc};
 use crate::client::{ApiFailure, Client};
 use crate::engine::coordinator::{
     BindingEvidence, CheckoutCoordinator, CoordinatorSetup, EvidenceRead, JobAwaited,
-    ReconcileError, ReconcileRun, Reconciled, Reconciler, TRIGGER_CAPACITY, Trigger,
+    OwnershipRead, ReconcileError, ReconcileRun, Reconciled, Reconciler, TRIGGER_CAPACITY, Trigger,
+    manifest_post,
 };
 use crate::engine::registry::CheckoutKey;
 use crate::mcp::readiness::InitialIndexGate;
-use crate::sync::{SyncLimits, SyncOutcome, SyncRefusal, SyncTarget, UploadFailure};
+use crate::sync::{
+    ManifestPost, SyncLimits, SyncOutcome, SyncPause, SyncRefusal, SyncTarget, UploadFailure,
+};
 
 #[derive(Clone, Copy)]
 enum Outcome {
@@ -39,6 +42,10 @@ struct ScriptedReconciler {
     targets: Mutex<Vec<SyncTarget>>,
     /// What the coordinator reads as its local binding evidence.
     evidence: Mutex<BindingEvidence>,
+    /// The manifest policy of each reconcile, in order.
+    posts: Mutex<Vec<ManifestPost>>,
+    /// What the sync owner check answers. `None` admits the run.
+    pause: Mutex<Option<SyncPause>>,
 }
 
 impl ScriptedReconciler {
@@ -47,6 +54,20 @@ impl ScriptedReconciler {
             .lock()
             .expect("test target lock must not be poisoned")
             .clone()
+    }
+
+    fn posts(&self) -> Vec<ManifestPost> {
+        self.posts
+            .lock()
+            .expect("test post lock must not be poisoned")
+            .clone()
+    }
+
+    fn set_pause(&self, pause: Option<SyncPause>) {
+        *self
+            .pause
+            .lock()
+            .expect("test pause lock must not be poisoned") = pause;
     }
 
     fn set_login(&self, generation: u64) {
@@ -72,6 +93,10 @@ impl Reconciler for ScriptedReconciler {
             .lock()
             .expect("test target lock must not be poisoned")
             .push(run.target);
+        self.posts
+            .lock()
+            .expect("test post lock must not be poisoned")
+            .push(run.post);
         let _ = self.starts.send(());
         let outcome = self
             .outcomes
@@ -128,6 +153,15 @@ impl Reconciler for ScriptedReconciler {
             .clone();
         Box::pin(std::future::ready(evidence))
     }
+
+    fn ownership(&self) -> OwnershipRead {
+        let pause = self
+            .pause
+            .lock()
+            .expect("test pause lock must not be poisoned")
+            .clone();
+        Box::pin(std::future::ready(pause.map_or(Ok(()), Err)))
+    }
 }
 
 struct Fixture {
@@ -156,6 +190,8 @@ impl Fixture {
                 login: Some(1),
                 cached: Some("codebase".to_string()),
             }),
+            posts: Mutex::new(Vec::new()),
+            pause: Mutex::new(None),
         });
         let client = Client::for_test("codebase", None);
         let (_sender, batches) = mpsc::channel(4);
@@ -458,4 +494,68 @@ async fn a_new_first_index_runs_a_refused_checkout() {
         Some(&SyncTarget::Bound("registered".to_string()))
     );
     assert!(fixture.coordinator.status().await.refusal.is_none());
+}
+
+/// The incident: a process of an older semctl version kept syncing after a
+/// newer version took over. A paused process sends nothing, whatever asks it,
+/// and syncs again by itself once the owner rules admit it. Its first run
+/// after the pause sends the manifest even without a change, because the
+/// other version may have changed what the server holds.
+#[tokio::test(start_paused = true)]
+async fn a_paused_process_sends_nothing_and_resumes_when_it_owns_sync_again() {
+    let mut fixture = Fixture::new([Outcome::Complete]).await;
+    let pause = SyncPause {
+        reason: "semctl 0.5.0 owns local sync for this configuration.".to_string(),
+        next: "Restart the agent session.".to_string(),
+    };
+    fixture.reconciler.set_pause(Some(pause.clone()));
+    fixture.coordinator.trigger(Trigger::Startup);
+    fixture.assert_no_start().await;
+    let status = fixture.coordinator.status().await;
+    assert_eq!(status.paused, Some(pause));
+    assert!(
+        status
+            .to_string()
+            .contains("next: Restart the agent session."),
+        "{status}"
+    );
+
+    for _ in 0..6 {
+        fixture.coordinator.trigger(Trigger::Watch);
+        fixture.coordinator.trigger(Trigger::Explicit);
+        tokio::time::advance(Duration::from_secs(10)).await;
+        fixture.assert_no_start().await;
+    }
+
+    fixture.reconciler.set_pause(None);
+    tokio::time::advance(Duration::from_secs(10)).await;
+    fixture.assert_start().await;
+    assert_eq!(fixture.coordinator.status().await.paused, None);
+    assert_eq!(fixture.reconciler.posts(), [ManifestPost::Always]);
+}
+
+#[test]
+fn only_an_automatic_run_into_a_bound_codebase_may_skip_an_accepted_manifest() {
+    let bound = SyncTarget::Bound("codebase".to_string());
+    let rebind = SyncTarget::Rebind("codebase".to_string());
+    for (trigger, target, resumed, expected) in [
+        (Trigger::Watch, &bound, false, ManifestPost::WhenChanged),
+        (Trigger::Periodic, &bound, false, ManifestPost::WhenChanged),
+        (Trigger::Startup, &bound, false, ManifestPost::Always),
+        (Trigger::Explicit, &bound, false, ManifestPost::Always),
+        (Trigger::Watch, &rebind, false, ManifestPost::Always),
+        (
+            Trigger::Watch,
+            &SyncTarget::Register,
+            false,
+            ManifestPost::Always,
+        ),
+        (Trigger::Periodic, &bound, true, ManifestPost::Always),
+    ] {
+        assert_eq!(
+            manifest_post(trigger, target, resumed),
+            expected,
+            "{trigger:?} {target:?} resumed {resumed}"
+        );
+    }
 }

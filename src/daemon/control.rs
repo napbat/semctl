@@ -1,6 +1,7 @@
-//! The `semctl daemon status` and `semctl daemon stop` client.
+//! The `semctl daemon status` and `semctl daemon stop` client, and the stop
+//! request to the daemons of legacy versions.
 //!
-//! Both commands are one connection, one request line, one answer line. They
+//! Every request is one connection, one request line, one answer line. They
 //! never elect and never spawn: asking a daemon that is not there is an
 //! answer, not a reason to start one.
 
@@ -8,12 +9,22 @@ use std::path::Path;
 use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow};
-use tracing::debug;
+use tracing::{debug, warn};
 
+use super::VERSION;
 use super::status::{DaemonStatus, StopAck};
 use crate::ipc::handshake::{self, Request};
 use crate::ipc::{self, Endpoint, Stream};
 use crate::sync::SyncProgress;
+
+/// The semctl versions whose daemon cannot read the sync owner record (see
+/// [`crate::sync::SyncOwner`]), so it cannot stop its own sync when a newer
+/// version runs. The shared daemon came with 0.2.0. The list is closed: every
+/// later version reads the record.
+const LEGACY_VERSIONS: &[&str] = &[
+    "0.2.0", "0.2.1", "0.2.2", "0.2.3", "0.2.4", "0.3.0", "0.4.0", "0.4.1", "0.4.2", "0.4.3",
+    "0.4.4", "0.4.5", "0.4.6",
+];
 
 /// What both commands report when the endpoint has no daemon.
 ///
@@ -48,6 +59,66 @@ pub(crate) async fn stop() -> Result<()> {
         ack.pid, ack.version
     );
     Ok(())
+}
+
+/// Ask the daemon of each legacy version for this configuration to stop, and
+/// return the daemons that acknowledged.
+///
+/// A legacy daemon syncs with its own file rules until its last session ends,
+/// and the server deletes every file that its manifest leaves out. Stopping
+/// it also ends its sessions. Their hosts start `semctl mcp` again from the
+/// installed executable. Best effort: a version with no daemon answers
+/// nothing, and a failed request is logged, because the next sweep asks again.
+pub(crate) async fn stop_legacy_daemons() -> Vec<StopAck> {
+    match crate::config::config_dir() {
+        Ok(config_dir) => stop_daemons_of(&config_dir, LEGACY_VERSIONS).await,
+        Err(error) => {
+            debug!(
+                error = format!("{error:#}"),
+                "no configuration directory; no legacy daemon to stop"
+            );
+            Vec::new()
+        }
+    }
+}
+
+/// Ask the daemon of each of `versions` for `config_dir` to stop. A daemon of
+/// this build is never asked.
+async fn stop_daemons_of(config_dir: &Path, versions: &[&str]) -> Vec<StopAck> {
+    let mut stopped = Vec::new();
+    for version in versions.iter().filter(|version| **version != VERSION) {
+        match stop_version(config_dir, version).await {
+            Ok(Some(ack)) => {
+                warn!(
+                    pid = ack.pid,
+                    version = %ack.version,
+                    "stopped the daemon of a legacy semctl version: it cannot stop its own sync, and its file rules delete indexed files"
+                );
+                stopped.push(ack);
+            }
+            Ok(None) => {}
+            Err(error) => debug!(
+                version,
+                error = format!("{error:#}"),
+                "the legacy daemon did not acknowledge the stop request"
+            ),
+        }
+    }
+    stopped
+}
+
+/// Ask the daemon of `version` to stop. `None` when no daemon answers.
+async fn stop_version(config_dir: &Path, version: &str) -> Result<Option<StopAck>> {
+    let endpoint = Endpoint::serving(config_dir, version)?;
+    // A failed connection means that no daemon of this version runs, which is
+    // the usual answer and not an error.
+    let Ok(mut stream) = ipc::connect(&endpoint, Instant::now()).await else {
+        return Ok(None);
+    };
+    let line = exchange(&mut stream, &Request::stop(), "stop").await?;
+    serde_json::from_slice(&line)
+        .context("decode the daemon stop answer")
+        .map(Some)
 }
 
 /// The indexable files of the checkout at `root` named `file_name`, from the
@@ -127,15 +198,56 @@ async fn exchange(stream: &mut Stream, request: &Request, name: &str) -> Result<
         .map_err(|error| no_daemon(error, format!("read the {name} answer")))
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use super::{NO_DAEMON, exchange};
+    use super::{StopAck, stop_daemons_of};
+    #[cfg(unix)]
     use crate::ipc::Stream;
-    use crate::ipc::handshake::Request;
+    use crate::ipc::handshake::{self, Request};
+    use crate::ipc::{Election, Endpoint, Listener};
+
+    /// The incident: a daemon of an old version keeps syncing after an
+    /// upgrade. A legacy daemon cannot read the sync owner record, so a newer
+    /// semctl asks it to stop, and only the daemons that answer are reported.
+    #[tokio::test]
+    async fn the_daemon_of_a_legacy_version_is_asked_to_stop() {
+        let config = tempfile::tempdir().expect("a temporary configuration directory");
+        let endpoint = Endpoint::serving(config.path(), "0.4.3").expect("the legacy endpoint");
+        let Election::Won(listener) = Listener::bind(&endpoint).expect("bind the endpoint") else {
+            panic!("no other daemon serves a new temporary endpoint");
+        };
+        let daemon = tokio::spawn(async move {
+            let mut stream = listener.accept().await.expect("accept the stop request");
+            let line = handshake::read_line_async(&mut stream)
+                .await
+                .expect("read the request");
+            let request = handshake::decode_request(&line).expect("decode the request");
+            let ack = StopAck {
+                pid: 7,
+                version: "0.4.3".to_string(),
+            };
+            handshake::write_answer_async(&mut stream, &ack)
+                .await
+                .expect("answer the request");
+            request
+        });
+
+        let stopped = stop_daemons_of(config.path(), &["0.4.3", "0.4.4"]).await;
+
+        assert!(matches!(
+            daemon.await.expect("the fake daemon"),
+            Request::Stop { .. }
+        ));
+        assert_eq!(stopped.len(), 1, "{stopped:?}");
+        assert_eq!((stopped[0].pid, stopped[0].version.as_str()), (7, "0.4.3"));
+    }
 
     /// A daemon that is exiting can accept from its listen queue and then
     /// close. The request write then fails with a broken pipe or the answer
     /// read sees end of file, depending on the platform. Both mean no daemon.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_daemon_that_closes_before_it_answers_is_no_daemon() {
         let (client, daemon) = tokio::net::UnixStream::pair().expect("a socket pair");

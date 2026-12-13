@@ -772,6 +772,48 @@ async fn the_relevance_check_applies_the_source_policy() {
     assert!(relevant, "a source edit must schedule a reconcile");
 }
 
+/// The incident loop on Windows: `git status` in a sync rewrites the index,
+/// Windows reports the own modification of `.git`, and that event started the
+/// next sync about once a second. A directory's own modification never
+/// changes the manifest, but a new nested repository still does.
+#[tokio::test]
+async fn the_own_modification_of_a_directory_does_not_schedule_a_sync() {
+    let temp = tempfile::tempdir().expect("temporary checkout");
+    let root = std::fs::canonicalize(temp.path()).expect("canonical checkout");
+    let status = std::process::Command::new("git")
+        .args(["init", "--quiet"])
+        .current_dir(&root)
+        .status()
+        .expect("run git init");
+    assert!(status.success());
+    std::fs::create_dir_all(root.join("nested/.git")).expect("create a nested repository");
+
+    for (name, kind, path, expected) in [
+        (
+            "the .git directory",
+            EventKind::Modify(ModifyKind::Any),
+            root.join(".git"),
+            false,
+        ),
+        (
+            "the checkout root",
+            EventKind::Modify(ModifyKind::Any),
+            root.clone(),
+            false,
+        ),
+        (
+            "a new nested repository",
+            EventKind::Create(CreateKind::Folder),
+            root.join("nested/.git"),
+            true,
+        ),
+    ] {
+        let (relevant, _) =
+            relevance(&root, vec![Event::new(kind).add_path(path)], HashSet::new()).await;
+        assert_eq!(relevant, expected, "{name}");
+    }
+}
+
 /// A private scratch file must not even cost a policy load.
 #[tokio::test]
 async fn private_scratch_events_are_never_relevant() {

@@ -137,7 +137,14 @@ fn render_sync_recovery(
     let first_failed = checkout
         .is_some_and(|status| matches!(status.first_index, Some(FirstIndexPhase::Failed { .. })));
     let local_failed = checkout.is_some_and(|status| status.last_error.is_some());
-    if first_failed {
+    if let Some(pause) = checkout.and_then(|status| status.paused.as_ref()) {
+        writeln!(
+            out,
+            "Automatic sync paused: {}  \nnext: {}  ",
+            pause.reason, pause.next
+        )
+        .expect("writing to a String cannot fail");
+    } else if first_failed {
         out.push_str("Correct the reported failure, then call `index_codebase` for this codebase to retry the failed first index.  \n");
     } else if let Some(refusal) = checkout.and_then(|status| status.refusal.as_ref()) {
         writeln!(
@@ -430,6 +437,9 @@ pub(super) fn sync_summary(
     let first = checkout.and_then(|status| status.first_index.as_ref());
     if matches!(first, Some(FirstIndexPhase::Failed { .. })) {
         return "**First index failed — retrieval not ready**";
+    }
+    if checkout.is_some_and(|status| status.paused.is_some()) {
+        return "**Local sync paused — this semctl does not sync the checkout**";
     }
     if checkout.is_some_and(|status| status.refusal.is_some()) {
         return "**Local sync stopped — indexed results may be stale**";

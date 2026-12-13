@@ -119,7 +119,7 @@ impl CheckoutRegistry {
             hub,
             scan_permits: scheduler.scan_permits(),
             limits: SyncLimits::new(scheduler.upload_permits()),
-            reconciler: Arc::new(SyncReconciler),
+            reconciler: Arc::new(SyncReconciler::new()),
             idle_grace,
         }
     }

@@ -15,6 +15,7 @@
 mod binding;
 pub(crate) mod blocking;
 mod cache;
+mod owner;
 pub(crate) mod policy;
 mod scan;
 mod source;
@@ -25,10 +26,12 @@ pub(crate) mod walker;
 
 pub(crate) use binding::{REFUSAL_RESUMES, SyncRefusal, SyncTarget, refusal};
 pub(crate) use cache::SyncCache;
+pub(crate) use owner::{SyncOwner, SyncPause};
 
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -37,6 +40,7 @@ use tracing::{debug, warn};
 
 use crate::client::{Client, api};
 use binding::Binding;
+use cache::AcceptedManifest;
 use scan::ScanResult;
 pub(crate) use upload::UploadFailure;
 
@@ -60,6 +64,26 @@ impl SyncLimits {
     async fn upload_permit(&self) -> Option<OwnedSemaphorePermit> {
         crate::engine::scheduler::permit(&self.upload).await
     }
+}
+
+/// How long the server may keep a manifest of this checkout without a local
+/// change before a sync sends the manifest again. The server can lose or
+/// replace what it holds without a local change: another client of the
+/// checkout can send another manifest, or a person can delete files on the
+/// server. Ten minutes costs one manifest for each checkout every ten minutes
+/// while nothing changes.
+const RECONCILE_EVERY: Duration = Duration::from_mins(10);
+
+/// When a sync sends its manifest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ManifestPost {
+    /// Always send it: a first sync, a new binding, or the request of a person.
+    Always,
+    /// Send it only when it differs from the last manifest that the server
+    /// accepted from this cache, or when that acceptance is older than
+    /// [`RECONCILE_EVERY`]. An automatic sync with no local change then sends
+    /// no request after the scan.
+    WhenChanged,
 }
 
 /// What [`sync_with_progress`] queued, for the caller to report on.
@@ -145,6 +169,9 @@ pub(crate) struct LastJob {
 /// `on_progress`. A caller that does not show progress passes a closure that
 /// ignores it.
 ///
+/// `post` decides whether a manifest that the server already accepted is sent
+/// again (see [`ManifestPost`]).
+///
 /// Holds the `cache` lock for the whole call: that gives exclusive cache access
 /// *and* serializes overlapping syncs to one codebase into one job at a time.
 /// Step-by-step progress is logged at `debug`; callers emit the `info`-level
@@ -153,6 +180,7 @@ pub(crate) async fn sync_with_progress<F>(
     client: &Client,
     dir: &Path,
     target: SyncTarget,
+    post: ManifestPost,
     cache: &Mutex<SyncCache>,
     limits: &SyncLimits,
     on_progress: F,
@@ -167,7 +195,7 @@ where
     let dir = crate::codebase::working_copy_root(dir).await;
     let binding = Binding::resolve(client, &dir, target).await?;
     let source_id = crate::codebase::checkout_source_id(&dir).context("identify local checkout")?;
-    let cache = cache.lock().await;
+    let mut cache = cache.lock().await;
     debug!(codebase_id = %binding.codebase(), dir = %dir.display(), "indexing codebase");
     on_progress(&SyncProgress::Scanning { root: dir.clone() });
 
@@ -187,11 +215,32 @@ where
         cached_files,
     });
 
-    let request = api::SyncManifestRequest {
+    let mut request = api::SyncManifestRequest {
         files: manifest,
         source_id: source_id.clone(),
         vcs: crate::codebase::checkout_state(&dir).await,
     };
+    // The server reads the manifest as a set. One order makes equal sets
+    // equal digests.
+    request
+        .files
+        .sort_unstable_by(|left, right| left.path.cmp(&right.path));
+    let digest = manifest_digest(binding.codebase(), &request)?;
+    if post == ManifestPost::WhenChanged
+        && let Some(accepted) = cache
+            .accepted
+            .as_ref()
+            .filter(|accepted| accepted.digest == digest && accepted.at.elapsed() < RECONCILE_EVERY)
+    {
+        debug!(codebase_id = %accepted.codebase_id, "the server already holds this manifest");
+        return Ok(SyncOutcome {
+            codebase_id: accepted.codebase_id.clone(),
+            job_id: accepted.job_id.clone(),
+            uploaded: 0,
+            to_delete: 0,
+            failed: Vec::new(),
+        });
+    }
     let policy = blocking::run(move |cancellation| {
         policy.verify(&cancellation)?;
         Ok(policy)
@@ -227,6 +276,14 @@ where
         &on_progress,
     )
     .await?;
+    // A partial delivery must not let a later sync skip the files that the
+    // server still asks for.
+    cache.accepted = delivery.failed.is_empty().then(|| AcceptedManifest {
+        digest,
+        codebase_id: codebase_id.clone(),
+        job_id: plan.job_id.clone(),
+        at: tokio::time::Instant::now(),
+    });
     Ok(SyncOutcome {
         codebase_id,
         job_id: plan.job_id,
@@ -234,4 +291,14 @@ where
         to_delete: plan.to_delete.len(),
         failed: delivery.failed,
     })
+}
+
+/// The digest of a manifest for `codebase`. Two syncs with equal digests send
+/// equal requests to the same codebase.
+fn manifest_digest(codebase: &str, request: &api::SyncManifestRequest) -> Result<blake3::Hash> {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(codebase.as_bytes());
+    hasher.update(&[0]);
+    serde_json::to_writer(&mut hasher, request).context("encode the manifest digest")?;
+    Ok(hasher.finalize())
 }
