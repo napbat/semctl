@@ -31,6 +31,7 @@ mod loading_memo;
 mod partial;
 mod result_headers;
 mod retry;
+mod selection;
 #[cfg(test)]
 pub(crate) mod stub;
 mod transport;
@@ -43,6 +44,7 @@ pub(crate) use failure::{ApiFailure, LoadingKind, with_next_step};
 pub(crate) use partial::{PartialAnswer, PartialAnswers};
 pub(crate) use result_headers::{Rerank, RerankStatus, ResultHeaders};
 pub(crate) use retry::DEADLINE_MARGIN;
+pub(crate) use selection::{for_cwd, select, with_selection};
 pub(crate) use transport::HttpTransport;
 pub(crate) use truncation::ResultTruncation;
 
@@ -824,33 +826,15 @@ pub(crate) fn from_context(
 /// it its own transport, and build its client. Long-lived callers that serve
 /// several sessions build the context and the transport themselves and use
 /// [`from_context`].
+///
+/// The codebase selector stays as configured. Use it only when the command
+/// selects the codebase itself or needs none; [`with_selection`] resolves a
+/// selector that names a directory.
 pub fn from_cli(cli: &crate::cli::Cli) -> Result<Client> {
     let context = SessionContext::from_process(cli)?;
     // A one-shot command sends one interactive request at a time, so it needs
     // no remote bound. Its uploads are bounded by the sync limits it builds.
     from_context(&context, &HttpTransport::new()?, None)
-}
-
-/// Like [`from_cli`], but ensures a codebase is set — resolving the session's
-/// working directory's codebase when one wasn't configured explicitly. For the
-/// codebase-scoped commands (`projects`, `graph …`) run inside a repo.
-pub async fn for_cwd(cli: &crate::cli::Cli) -> Result<Client> {
-    let context = SessionContext::from_process(cli)?;
-    let client = from_context(&context, &HttpTransport::new()?, None)?;
-    let dir = context.cwd;
-    if client.codebase_raw().is_some() {
-        return Ok(client.with_cached_local_root(Some(&dir)));
-    }
-    let id = crate::codebase::resolve(&client, &dir)
-        .await?
-        .map(|r| r.id)
-        .ok_or_else(|| {
-            anyhow!(
-                "no codebase for {} — run `semctl index` first",
-                dir.display()
-            )
-        })?;
-    Ok(client.with_codebase(id).with_cached_local_root(Some(&dir)))
 }
 
 #[cfg(test)]

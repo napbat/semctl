@@ -28,6 +28,7 @@ use tracing::{debug, info, warn};
 
 use crate::cli::Cli;
 use crate::client::{self, Client};
+use crate::codebase::selector::{self, Selector, SelectorError};
 use crate::engine::coordinator::{CoordinatorStatus, Trigger};
 use crate::engine::registry::CheckoutKey;
 use crate::engine::{Engine, EngineSettings};
@@ -331,7 +332,17 @@ impl McpServer {
         // launch cwd, which may be unrelated; only watch a cached root previously
         // recorded by an explicit index.
         if self.shared.pinned {
-            let c = attach_local_root(self.shared.base.clone(), &self.shared.context.cwd);
+            // A pinned selector can be a directory path (`--codebase .`). It
+            // resolves with the rules of a per-call selector.
+            let c = match self.pinned_directory(op, budget).await? {
+                Some(selected) => self
+                    .shared
+                    .base
+                    .clone()
+                    .with_codebase(selected.id)
+                    .with_local_root(Some(selected.root)),
+                None => attach_local_root(self.shared.base.clone(), &self.shared.context.cwd),
+            };
             *guard = Some(c.clone());
             drop(guard);
             self.watch_checkout_once(&c).await;
@@ -423,16 +434,15 @@ impl McpServer {
             budget.observe_subject(&client);
             return Ok(client);
         };
-        let candidate = PathBuf::from(raw);
-        let client = if selector_is_path_like(&self.shared.context.cwd, raw) {
-            let dir = canonical_directory(op, &self.shared.context.cwd, &candidate)?;
-            let dir = crate::codebase::working_copy_root(&dir).await;
-            self.await_initial_path(op, &dir, budget).await?;
-            let selector = dir.to_string_lossy().into_owned();
-            self.client_for_unchecked(op, Some(&selector), budget)
-                .await?
-        } else {
-            self.client_for_unchecked(op, Some(raw), budget).await?
+        let client = match Selector::parse(&self.shared.context.cwd, raw)
+            .map_err(|e| selector_error(op, e))?
+        {
+            Selector::Directory(dir) => {
+                let dir = crate::codebase::working_copy_root(&dir).await;
+                self.await_initial_path(op, &dir, budget).await?;
+                self.client_for_directory(op, &dir, budget).await?
+            }
+            Selector::Id(_) => self.client_for_unchecked(op, Some(raw), budget).await?,
         };
         self.await_initial_client(op, &client, budget).await?;
         budget.observe_subject(&client);
@@ -474,44 +484,13 @@ impl McpServer {
         let Some(raw) = selector.map(str::trim).filter(|s| !s.is_empty()) else {
             return self.bound_unchecked(op, budget).await;
         };
-        let candidate = PathBuf::from(raw);
-        if selector_is_path_like(&self.shared.context.cwd, raw) {
-            let dir = canonical_directory(op, &self.shared.context.cwd, &candidate)?;
-            let resolved = crate::codebase::resolve(&self.resolution_for(op, budget), &dir)
-                .await
-                .map_err(|e| {
-                    ToolError::from_client(
-                        op,
-                        &e.context(format!("can't resolve codebase for {}", dir.display())),
-                    )
-                })?
-                .ok_or_else(|| {
-                    ToolError::new(
-                        op,
-                        FailureKind::Unavailable,
-                        format!(
-                            "{} isn't indexed. Do not index it automatically: ask the user to \
-                             opt in, then call `index_codebase` with that path",
-                            dir.display()
-                        ),
-                    )
-                })?;
-            // Prefer the cached root that contains the supplied path. This matters
-            // for umbrella indexes and for ids with multiple local checkouts: using
-            // the MCP launch cwd here could watch/sync a different checkout.
-            let watch_dir = crate::config::load()
-                .ok()
-                .and_then(|cfg| cfg.codebase_root(&resolved.id, Some(&dir)))
-                .unwrap_or(dir);
-            let client = self
-                .shared
-                .base
-                .clone()
-                .with_codebase(resolved.id)
-                .with_local_root(Some(watch_dir.clone()));
-            self.watch_once(client.clone(), watch_dir).await;
-            return Ok(budget.for_call(client));
-        }
+        let id = match Selector::parse(&self.shared.context.cwd, raw)
+            .map_err(|e| selector_error(op, e))?
+        {
+            Selector::Directory(dir) => return self.client_for_directory(op, &dir, budget).await,
+            Selector::Id(id) => id,
+        };
+        let raw = id.as_str();
 
         match self
             .resolution_for(op, budget)
@@ -538,6 +517,50 @@ impl McpServer {
                 op,
                 &e.context(format!("can't resolve codebase id `{raw}`")),
             )),
+        }
+    }
+
+    /// The client of the indexed codebase that holds `dir`, a canonical
+    /// directory. The local checkout that holds `dir` is watched for the rest
+    /// of the session. Using the MCP launch directory instead could watch and
+    /// sync another checkout.
+    async fn client_for_directory(
+        &self,
+        op: &'static str,
+        dir: &Path,
+        budget: &CallBudget,
+    ) -> Result<Client, ToolError> {
+        let selected = selector::resolve_directory(&self.resolution_for(op, budget), dir)
+            .await
+            .map_err(|e| selector_error(op, e))?;
+        let client = self
+            .shared
+            .base
+            .clone()
+            .with_codebase(selected.id)
+            .with_local_root(Some(selected.root.clone()));
+        self.watch_once(client.clone(), selected.root).await;
+        Ok(budget.for_call(client))
+    }
+
+    /// The codebase of a pinned selector that names a directory. `None` when
+    /// the pinned selector is a codebase id.
+    async fn pinned_directory(
+        &self,
+        op: &'static str,
+        budget: &CallBudget,
+    ) -> Result<Option<selector::Selected>, ToolError> {
+        let Some(raw) = self.shared.base.codebase_raw() else {
+            return Ok(None);
+        };
+        match Selector::parse(&self.shared.context.cwd, raw).map_err(|e| selector_error(op, e))? {
+            Selector::Id(_) => Ok(None),
+            Selector::Directory(dir) => {
+                selector::resolve_directory(&self.resolution_for(op, budget), &dir)
+                    .await
+                    .map(Some)
+                    .map_err(|e| selector_error(op, e))
+            }
         }
     }
 
@@ -707,41 +730,36 @@ impl McpServer {
     }
 }
 
-/// Whether a selector names a directory rather than a codebase id.
-///
-/// A bare relative name is probed against the session's working directory, not
-/// against the process working directory. One process serves sessions invoked
-/// from several directories, and the daemon's own directory is not any
-/// session's.
-fn selector_is_path_like(cwd: &Path, raw: &str) -> bool {
-    let candidate = Path::new(raw);
-    candidate.is_absolute()
-        || raw == "."
-        || raw == ".."
-        || raw.contains('/')
-        || raw.contains('\\')
-        || cwd.join(candidate).is_dir()
+/// Resolve a path to a canonical directory for `op`. A relative path resolves
+/// against the session's working directory, not against the process working
+/// directory. One process can serve sessions invoked from different
+/// directories, and it must never move its own.
+fn canonical_directory(op: &'static str, cwd: &Path, path: &Path) -> Result<PathBuf, ToolError> {
+    selector::canonical_directory(cwd, path).map_err(|e| selector_error(op, e))
 }
 
-/// Resolve a selector path to a canonical directory. A path that does not name
-/// a directory is an invalid argument of `op`.
-///
-/// A relative selector resolves against the session's working directory, not
-/// against the process working directory. One process can serve sessions
-/// invoked from different directories, and it must never move its own.
-fn canonical_directory(op: &'static str, cwd: &Path, path: &Path) -> Result<PathBuf, ToolError> {
-    let invalid = |detail: String| ToolError::new(op, FailureKind::InvalidArgument, detail);
-    let absolute = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        cwd.join(path)
-    };
-    let dir = std::fs::canonicalize(&absolute)
-        .map_err(|e| invalid(format!("can't resolve directory {}: {e}", path.display())))?;
-    if !dir.is_dir() {
-        return Err(invalid(format!("{} is not a directory", dir.display())));
+/// The tool failure of a selector that names no usable codebase.
+fn selector_error(op: &'static str, error: SelectorError) -> ToolError {
+    match error {
+        SelectorError::Lookup { dir, source } => ToolError::from_client(
+            op,
+            &source.context(format!("can't resolve codebase for {}", dir.display())),
+        ),
+        SelectorError::NotIndexed(dir) => ToolError::new(
+            op,
+            FailureKind::Unavailable,
+            format!(
+                "{} isn't indexed. Do not index it automatically: ask the user to opt in, then \
+                 call `index_codebase` with that path",
+                dir.display()
+            ),
+        ),
+        error @ (SelectorError::Unreadable { .. }
+        | SelectorError::NotDirectory(_)
+        | SelectorError::InvalidId(_)) => {
+            ToolError::new(op, FailureKind::InvalidArgument, error.to_string())
+        }
     }
-    Ok(dir)
 }
 
 /// Entry point for the `semctl mcp` subcommand. Builds an authenticated

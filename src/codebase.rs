@@ -14,6 +14,7 @@
 mod checkout_path;
 mod git;
 mod identity;
+pub(crate) mod selector;
 
 use std::path::{Path, PathBuf};
 

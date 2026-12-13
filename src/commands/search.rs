@@ -1,6 +1,6 @@
 //! `semctl search` — cross-domain semantic search over the indexed codebase.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Args;
 
 use super::answer;
@@ -42,14 +42,17 @@ pub struct SearchArgs {
     #[arg(long, conflicts_with = "codebase_ids")]
     pub scope: Option<String>,
 
-    /// Search an explicit visible codebase id. Repeatable.
-    #[arg(long = "codebase-id", value_name = "ID", conflicts_with = "scope")]
+    /// Search an explicit visible codebase: its id, or the path of an indexed
+    /// local directory. Repeatable.
+    #[arg(long = "codebase-id", value_name = "ID|PATH", conflicts_with = "scope")]
     pub codebase_ids: Vec<String>,
 }
 
 pub async fn run(args: SearchArgs, cli: &Cli) -> Result<()> {
     let partial = PartialAnswers::default();
-    let mut client = client::from_cli(cli)?.with_partial_answers(partial.clone());
+    let mut client = client::with_selection(cli)
+        .await?
+        .with_partial_answers(partial.clone());
 
     // Opportunistically bind the cwd's codebase so `--expand` and the staleness
     // check can use the local checkout. Harmless if it stays unbound — search
@@ -60,7 +63,16 @@ pub async fn run(args: SearchArgs, cli: &Cli) -> Result<()> {
     {
         client = client.with_codebase(r.id);
     }
-    client = client.with_cached_local_root(std::env::current_dir().ok().as_deref());
+    // A directory selector already attached the checkout that holds it.
+    if client.local_root().is_none() {
+        client = client.with_cached_local_root(std::env::current_dir().ok().as_deref());
+    }
+
+    let cwd = std::env::current_dir().context("read the working directory")?;
+    let mut codebase_ids = Vec::with_capacity(args.codebase_ids.len());
+    for raw in &args.codebase_ids {
+        codebase_ids.push(client::select(&client, &cwd, raw).await?.0);
+    }
 
     // The command line applies the same tolerant rule as the MCP tools: an
     // unknown value is dropped with a warning that names the valid values.
@@ -70,7 +82,7 @@ pub async fn run(args: SearchArgs, cli: &Cli) -> Result<()> {
         kinds: query::choices::CHUNK_KIND.tolerant_list(&args.kinds, &mut ignored),
         expand: args.expand,
         scope: query::choices::SCOPE.tolerant(args.scope.as_deref(), &mut ignored),
-        codebase_ids: args.codebase_ids.clone(),
+        codebase_ids,
     };
     for argument in &ignored {
         crate::term::warn(&format!("ignored {argument}"));

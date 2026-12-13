@@ -355,3 +355,63 @@ async fn automatic_candidate_hints_do_not_silently_accept_pending_source() {
         "{text}"
     );
 }
+
+/// `--codebase` takes a codebase id or the path of an indexed directory, as
+/// the `codebase` argument of the MCP tools does. A path never reaches the
+/// server as a codebase id, and an unindexed path names `semctl index`.
+#[tokio::test]
+async fn a_codebase_selector_resolves_a_directory_path_to_its_codebase() {
+    const GUID: &str = "019ff540-4ff6-77c2-8171-9c0d1d078bcd";
+    let checkout = Checkout::new();
+    let parent = checkout.root.parent().unwrap().to_path_buf();
+    let unindexed = parent.join("unindexed");
+    fs::create_dir(&unindexed).unwrap();
+    let root = checkout.root.to_str().unwrap().to_owned();
+    for (name, cwd, selector, expected) in [
+        ("dot", &checkout.root, ".", "A"),
+        ("relative subdirectory", &parent, "checkout-a", "A"),
+        ("absolute path", &unindexed, root.as_str(), "A"),
+        ("codebase id", &checkout.root, GUID, GUID),
+    ] {
+        let server = Server::start(|request| match request.path.as_str() {
+            "/v1/codebases/A" => json!({"success": true, "data": super::summary("A")}),
+            "/v1/whoami" => json!({"capabilities": []}),
+            "/v1/search" => json!({"success": true, "data": []}),
+            _ => json!({"success": false, "errors": [{"code": "Unexpected"}]}),
+        });
+        let output = checkout
+            .run(&server, cwd, &["--codebase", selector, "search", "query"])
+            .await;
+        assert!(
+            output.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let requests = server.requests();
+        let search: Vec<_> = requests.iter().filter(|r| r.path == "/v1/search").collect();
+        assert_eq!(search.len(), 1, "{name}: {requests:?}");
+        assert_eq!(search[0].body["codebaseId"], json!(expected), "{name}");
+        assert_eq!(
+            server.request_count(&format!("/v1/codebases/{GUID}")),
+            0,
+            "{name}: a codebase id passes through without a lookup"
+        );
+    }
+
+    let server = Server::start(|request| match request.path.as_str() {
+        "/v1/whoami" => json!({"capabilities": []}),
+        _ => json!({"success": false, "errors": [{"code": "Unexpected"}]}),
+    });
+    let output = checkout
+        .run(
+            &server,
+            &parent,
+            &["--codebase", "unindexed", "search", "query"],
+        )
+        .await;
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("isn't indexed"), "{stderr}");
+    assert!(stderr.contains("semctl index "), "{stderr}");
+    assert_eq!(server.request_count("/v1/search"), 0, "{stderr}");
+}
