@@ -821,20 +821,6 @@ fn project_fields_remain_attached_to_their_project() {
 }
 
 #[tokio::test]
-async fn file_tree_retains_sibling_and_parent_relationships() {
-    let stub = Stub::serve(vec![Reply::ok(
-        r#"[{"name":"src","path":"src","isDirectory":true,"children":[{"name":"nested","path":"src/nested","isDirectory":true,"children":[{"name":"```","path":"src/nested/```","isDirectory":false}]},{"name":"sibling.rs","path":"src/sibling.rs","isDirectory":false}]},{"name":"root.rs","path":"root.rs","isDirectory":false}]"#,
-    )])
-    .await;
-    let client = Client::for_test_server(&stub.url).with_codebase("A".to_string());
-    let text = super::file_tree(&client).await.unwrap();
-    assert_eq!(
-        fenced_body(&text),
-        "src/\n  nested/\n    ```\n  sibling.rs\nroot.rs\n"
-    );
-}
-
-#[tokio::test]
 async fn source_windows_keep_original_bytes_and_truncation_identity() {
     let source = "\r\n    **literal**\t\r\n`````\r\n# not a heading\r\n";
     let stub = Stub::serve(vec![Reply::ok(
@@ -899,3 +885,5 @@ async fn sync_errors_cannot_hide_staleness_or_retry_information() {
     assert!(text.contains("may be stale"), "{text}");
     assert!(text.contains("next local sync attempt in 10 s"), "{text}");
 }
+
+mod skipped;

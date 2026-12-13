@@ -18,6 +18,15 @@ use sync_status::{
 
 pub(super) const FILES_PAGE_MAX: u32 = 1000;
 
+/// The persisted catalog: its file count, its bytes, and the index state of
+/// its files.
+#[derive(Debug)]
+pub(super) struct CatalogTotals {
+    pub(super) files: u32,
+    pub(super) bytes: i64,
+    pub(super) counts: api::CatalogCounts,
+}
+
 /// Safety bound on how many rows the graph-list tools (imports / symbol-edges /
 /// external-links) will accumulate across pages before stopping — keeps a
 /// pathological codebase from streaming an unbounded dump into the agent. The

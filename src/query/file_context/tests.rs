@@ -348,3 +348,83 @@ fn an_absolute_target_in_the_checkout_becomes_a_codebase_path() {
         );
     }
 }
+
+const CONTENT: &str = "GET /v1/codebases/c/files/content?";
+
+#[tokio::test]
+async fn a_skipped_file_gets_a_card_that_names_it_build_output_without_symbols() {
+    // #214: the outline is empty and the content read names the skip reason.
+    let stub = Stub::routes(vec![
+        (
+            "GET /v1/codebases/c/graph/outline?path=dist%2Fapp.js&",
+            outline("dist/app.js", &[]),
+        ),
+        (
+            CONTENT,
+            Reply::ok(
+                &json!({
+                    "path": "dist/app.js", "contentHash": "h", "content": "x",
+                    "encoding": "utf-8", "isBinary": false, "size": 9,
+                    "byteStart": 0, "byteEnd": 1, "truncated": true,
+                    "skipReason": "build_output"
+                })
+                .to_string(),
+            ),
+        ),
+    ])
+    .await;
+
+    let output = file_context(
+        &client(&stub),
+        &FileContextRequest::new(&targets(&["dist/app.js"]), &["outline"]),
+    )
+    .await
+    .expect("the call answers");
+
+    assert!(output.text.contains("## `dist/app.js`"), "{}", output.text);
+    assert!(
+        output.text.contains("skipped: build output"),
+        "{}",
+        output.text
+    );
+    assert!(
+        output.text.contains("no symbols and no chunks"),
+        "{}",
+        output.text
+    );
+    assert!(!output.text.contains("dropped_targets"), "{}", output.text);
+    assert!(
+        !stub
+            .request_lines()
+            .iter()
+            .any(|line| line.contains("/files?")),
+        "no catalog walk"
+    );
+}
+
+#[tokio::test]
+async fn a_file_with_an_outline_needs_no_content_read() {
+    // Today's server and #214 alike: an outlined file is not skipped.
+    let stub = Stub::routes(vec![(
+        OUTLINE_LIB,
+        outline("src/lib.rs", &[entry("run", 1, 0)]),
+    )])
+    .await;
+
+    let output = file_context(
+        &client(&stub),
+        &FileContextRequest::new(&targets(&["src/lib.rs"]), &["outline"]),
+    )
+    .await
+    .expect("the call answers");
+
+    assert!(!output.text.contains("skipped"), "{}", output.text);
+    assert!(
+        !stub
+            .request_lines()
+            .iter()
+            .any(|line| line.contains("/files")),
+        "{:?}",
+        stub.request_lines()
+    );
+}

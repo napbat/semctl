@@ -200,6 +200,17 @@ pub struct FileContent {
     pub line_start: Option<u32>,
     pub line_end: Option<u32>,
     pub truncated: bool,
+    /// Why the server derives nothing of a skipped file, for example
+    /// `build_output`. Absent from a server older than skipped files.
+    #[serde(default)]
+    pub skip_reason: Option<String>,
+}
+
+impl FileContent {
+    /// `skipped: build output` for a skipped file, else `None`.
+    pub(crate) fn skip_note(&self) -> Option<String> {
+        skip_note(None, self.skip_reason.as_deref())
+    }
 }
 
 /// One `POST .../graph/batch` result — a requested symbol + its hits.
@@ -222,6 +233,12 @@ pub struct FileTreeNode {
     pub size: Option<i64>,
     #[serde(default)]
     pub children: Option<Vec<FileTreeNode>>,
+    /// The index status of a file; absent for a directory and from a server
+    /// older than skipped files.
+    #[serde(default)]
+    pub status: Option<CatalogFileStatus>,
+    #[serde(default)]
+    pub skip_reason: Option<String>,
 }
 
 /// One `GET /v1/codebases/{id}/grep` match — file, 1-based line, line text.
@@ -272,6 +289,36 @@ pub struct CodebaseFile {
     /// (the staleness check keys on `content_hash`).
     #[serde(default)]
     pub embedded_at: Option<String>,
+    /// Why the server derives nothing of a `Skipped` file, for example
+    /// `build_output`. Absent from a server older than skipped files.
+    #[serde(default)]
+    pub skip_reason: Option<String>,
+}
+
+impl CodebaseFile {
+    /// `skipped: build output` for a skipped file: listed and readable, with
+    /// no symbol and no chunk. `None` for every other file.
+    pub(crate) fn skip_note(&self) -> Option<String> {
+        skip_note(self.status.as_ref(), self.skip_reason.as_deref())
+    }
+}
+
+impl FileTreeNode {
+    /// `skipped: build output` for a skipped file, else `None`.
+    pub(crate) fn skip_note(&self) -> Option<String> {
+        skip_note(self.status.as_ref(), self.skip_reason.as_deref())
+    }
+}
+
+/// The note of a file whose status is `Skipped` or that names a skip reason.
+fn skip_note(status: Option<&CatalogFileStatus>, reason: Option<&str>) -> Option<String> {
+    let skipped = matches!(status, Some(CatalogFileStatus::Name(name)) if name == "Skipped");
+    (skipped || reason.is_some()).then(|| {
+        format!(
+            "skipped: {}",
+            reason.unwrap_or("unknown reason").replace('_', " ")
+        )
+    })
 }
 
 /// Per-file catalog evidence. Unknown names and undocumented numeric values are
@@ -290,6 +337,7 @@ impl CatalogFileStatus {
             Self::Name(name) => match name.as_str() {
                 "Pending" => "pending",
                 "Embedded" => "ready",
+                "Skipped" => "skipped",
                 "Failed" => "failed",
                 _ => "unknown",
             },
@@ -836,6 +884,11 @@ pub struct JobStatus {
     #[serde(default)]
     pub files_deleted: Option<i64>,
     pub files_failed: i64,
+    /// Files of the plan that the server holds and derives nothing of, such as
+    /// build output. Complete, neither pending nor failed. Absent from a
+    /// server older than skipped files, read as 0.
+    #[serde(default)]
+    pub files_skipped: i64,
     /// The chunk count of the copy's published snapshot. Set when docstore
     /// completed the derivations of the job.
     #[serde(default)]
@@ -856,6 +909,22 @@ pub struct JobStatus {
     pub started_at: Option<String>,
     #[serde(default)]
     pub completed_at: Option<String>,
+}
+
+impl JobStatus {
+    /// The files of the plan that reached an end: embedded, skipped, or failed.
+    pub(crate) fn files_settled(&self) -> i64 {
+        self.files_embedded
+            .saturating_add(self.files_skipped)
+            .saturating_add(self.files_failed)
+    }
+
+    /// The planned files not yet settled; `None` when the plan is unknown. A
+    /// skipped file is complete, so it is never pending.
+    pub(crate) fn files_pending(&self) -> Option<i64> {
+        self.files_to_embed
+            .map(|planned| planned.saturating_sub(self.files_settled()).max(0))
+    }
 }
 
 /// Identity's `GET /v1/tenants` response. We hit identity directly for tenant
@@ -905,91 +974,8 @@ pub struct TenantDto {
     pub role_name: Option<String>,
 }
 
+mod catalog;
+pub use catalog::{CatalogCounts, CodebaseStats};
+
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A row shape shared by both cases below, so the assertions differ only in
-    /// where the rows were found.
-    #[derive(Debug, Deserialize, PartialEq)]
-    struct Row {
-        id: u32,
-    }
-
-    #[test]
-    fn a_page_reads_the_standard_envelope() {
-        let page: Page<Row> = serde_json::from_str(
-            r#"{"success":true,"httpStatusCode":200,"errors":null,
-                "data":[{"id":1}],"page":0,"pageSize":25,"count":1,"total":1,
-                "totalPages":1,"remainingItems":0,"remainingPages":0,"hasMore":false}"#,
-        )
-        .expect("the standard envelope must parse");
-
-        assert_eq!(page.items, vec![Row { id: 1 }]);
-        assert_eq!(page.total, 1);
-        assert_eq!(page.size, 25);
-    }
-
-    #[test]
-    fn a_page_still_reads_the_older_shape() {
-        // An installed semctl talks to whatever server it finds. Until every
-        // deployment has moved, that is sometimes one that still says `items`.
-        let page: Page<Row> = serde_json::from_str(
-            r#"{"success":true,"items":[{"id":1}],"total":1,"page":0,"pageSize":25}"#,
-        )
-        .expect("the older shape must still parse");
-
-        assert_eq!(page.items, vec![Row { id: 1 }]);
-    }
-
-    #[test]
-    fn tenants_read_the_standard_envelope() {
-        let envelope: TenantsEnvelope = serde_json::from_str(
-            r#"{"success":true,"data":[{"id":"t1","name":"Napbat","slug":"napbat"}],
-                "page":0,"pageSize":1000,"total":1}"#,
-        )
-        .expect("the standard envelope must parse");
-
-        let rows = envelope.data.map_or_default(TenantsPage::into_rows);
-
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].slug, "napbat");
-    }
-
-    #[test]
-    fn tenants_still_read_the_older_shape() {
-        // Tenant selection happens during `semctl auth login`. If this stopped
-        // parsing, the only fix available to the person holding the binary
-        // would be to upgrade it before they could authenticate.
-        let envelope: TenantsEnvelope = serde_json::from_str(
-            r#"{"success":true,"data":{"items":[{"id":"t1","name":"Napbat","slug":"napbat"}],
-                "total":1,"page":0,"pageSize":1000}}"#,
-        )
-        .expect("the older shape must still parse");
-
-        let rows = envelope.data.map_or_default(TenantsPage::into_rows);
-
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].slug, "napbat");
-    }
-
-    #[test]
-    fn catalog_status_uses_verified_names_and_keeps_legacy_or_future_values_unknown() {
-        for (status, expected) in [
-            (serde_json::json!("Pending"), "pending"),
-            (serde_json::json!("Embedded"), "ready"),
-            (serde_json::json!("Failed"), "failed"),
-            (serde_json::json!("NewBackendState"), "unknown"),
-            (serde_json::json!(0), "unknown"),
-            (serde_json::json!(999), "unknown"),
-        ] {
-            let file: CodebaseFile = serde_json::from_value(serde_json::json!({
-                "path":"a.rs", "size":1, "status":status
-            }))
-            .unwrap();
-            assert_eq!(file.status.unwrap().indexing(), expected);
-        }
-        let file: CodebaseFile = serde_json::from_str(r#"{"path":"a.rs","size":1}"#).unwrap();
-        assert!(file.status.is_none());
-    }
-}
+mod tests;
