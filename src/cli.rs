@@ -34,10 +34,10 @@ pub struct Cli {
     #[arg(long, env = "SEMCTX_TENANT", global = true, value_parser = values::tenant)]
     pub tenant: Option<String>,
 
-    /// The codebase id (Guid) the code/graph tools operate on. Optional —
-    /// `semctl mcp` otherwise resolves the codebase from the canonical working
-    /// directory recorded by `semctl index`. Set this (or `SEMCTX_CODEBASE`) to
-    /// override that.
+    /// The codebase the code/graph tools operate on: a codebase id, or the
+    /// path of an indexed local directory (such as `.`). Optional — commands
+    /// otherwise resolve the codebase from the working directory recorded by
+    /// `semctl index`. Set this (or `SEMCTX_CODEBASE`) to override that.
     #[arg(long, env = "SEMCTX_CODEBASE", global = true, value_parser = values::codebase)]
     pub codebase: Option<String>,
 

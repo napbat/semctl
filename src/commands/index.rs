@@ -64,7 +64,7 @@ fn terminal_result(job_id: &str, job: &api::JobStatus) -> Result<bool> {
 }
 
 pub async fn run(args: IndexArgs, cli: &Cli) -> Result<()> {
-    let client = client::from_cli(cli)?;
+    let client = client::with_selection(cli).await?;
     let dir = std::fs::canonicalize(&args.path)
         .with_context(|| format!("resolve path {}", args.path.display()))?;
     // Only one semctl version syncs the checkouts of one configuration: the

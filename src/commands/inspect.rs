@@ -41,7 +41,7 @@ pub async fn run(cmd: InspectCommand, cli: &Cli) -> Result<()> {
         InspectCommand::Context => {
             let client = match crate::client::for_cwd(cli).await {
                 Ok(client) => client,
-                Err(_) => crate::client::from_cli(cli)?,
+                Err(_) => crate::client::with_selection(cli).await?,
             };
             println!(
                 "{}",

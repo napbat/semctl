@@ -21,11 +21,11 @@ use super::tool_types::{
 };
 use super::{
     CallBudget, InitialIndexGate, McpServer, client, initial_gate_for_path, ready_for_codebases,
-    registry, selector_is_path_like,
+    registry,
 };
-use crate::engine::Engine;
 use crate::engine::coordinator::{CheckoutCoordinator, IdleReconciler};
 use crate::session::SessionContext;
+use crate::{codebase::selector::is_path_like as selector_is_path_like, engine::Engine};
 
 /// An MCP server for one throwaway session.
 ///

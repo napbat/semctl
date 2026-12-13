@@ -16,7 +16,6 @@ from __future__ import annotations
 # within 6% of the limit; the next change that touches one splits it by
 # responsibility.
 FILE_SIZE: dict[str, int] = {
-    "src/client.rs": 1003,
     "src/mcp/tests.rs": 1057,
 }
 

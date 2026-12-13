@@ -35,13 +35,15 @@ pub(crate) fn tenant(raw: &str) -> Result<String, String> {
 }
 
 /// The `--codebase` / `SEMCTX_CODEBASE` value, without surrounding whitespace.
-/// It becomes a segment of each request path, so it must be one token.
+/// It is a codebase id or a local directory path, so a space can be part of
+/// it. [`crate::codebase::selector::Selector`] reads it before any request.
 pub(crate) fn codebase(raw: &str) -> Result<String, String> {
     let value = raw.trim();
-    if !value.is_empty() && !crate::client::header::is_header_token(value) {
+    if value.chars().any(char::is_control) {
         return Err(
-            "--codebase / SEMCTX_CODEBASE holds a space, a line break, or another control \
-             character. Set it to the codebase id alone; `semctl inspect codebases` lists them."
+            "--codebase / SEMCTX_CODEBASE holds a line break or another control character. \
+             Set it to a codebase id or a local directory path; `semctl inspect codebases` \
+             lists the ids."
                 .into(),
         );
     }
@@ -89,7 +91,7 @@ mod tests {
             ),
             (tenant("nap bat").unwrap_err(), "SEMCTX_TENANT"),
             (tenant("nap\rbat").unwrap_err(), "SEMCTX_TENANT"),
-            (codebase("019ff540 4ff6").unwrap_err(), "SEMCTX_CODEBASE"),
+            (codebase("019ff540\r4ff6").unwrap_err(), "SEMCTX_CODEBASE"),
         ] {
             assert!(error.contains(name), "{error}");
         }
