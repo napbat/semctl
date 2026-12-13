@@ -264,12 +264,7 @@ pub async fn read_source(
         out.push_str(" · **truncated**");
     }
     out.push('\n');
-    // A failed lookup only drops the note; the content above is the answer.
-    if let Ok(Some(note)) =
-        super::inspection::catalog_file(client, &content.path, super::inspection::SKIP_LOOKUP_PAGES)
-            .await
-            .map(|file| file.and_then(|file| file.skip_note()))
-    {
+    if let Some(note) = content.skip_note() {
         writeln!(
             out,
             "{note}: the server holds this file and derives nothing of it, so it has no symbols and no chunks."

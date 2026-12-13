@@ -349,21 +349,26 @@ fn an_absolute_target_in_the_checkout_becomes_a_codebase_path() {
     }
 }
 
-const FILES: &str = "GET /v1/codebases/c/files?";
+const CONTENT: &str = "GET /v1/codebases/c/files/content?";
 
 #[tokio::test]
 async fn a_skipped_file_gets_a_card_that_names_it_build_output_without_symbols() {
-    // #214: the catalog row is `Skipped` with a reason; the outline is empty.
+    // #214: the outline is empty and the content read names the skip reason.
     let stub = Stub::routes(vec![
         (
             "GET /v1/codebases/c/graph/outline?path=dist%2Fapp.js&",
             outline("dist/app.js", &[]),
         ),
         (
-            FILES,
-            Reply::page(
-                r#"[{"path":"dist/app.js","size":9,"status":"Skipped","skipReason":"build_output"}]"#,
-                1,
+            CONTENT,
+            Reply::ok(
+                &json!({
+                    "path": "dist/app.js", "contentHash": "h", "content": "x",
+                    "encoding": "utf-8", "isBinary": false, "size": 9,
+                    "byteStart": 0, "byteEnd": 1, "truncated": true,
+                    "skipReason": "build_output"
+                })
+                .to_string(),
             ),
         ),
     ])
@@ -388,31 +393,38 @@ async fn a_skipped_file_gets_a_card_that_names_it_build_output_without_symbols()
         output.text
     );
     assert!(!output.text.contains("dropped_targets"), "{}", output.text);
+    assert!(
+        !stub
+            .request_lines()
+            .iter()
+            .any(|line| line.contains("/files?")),
+        "no catalog walk"
+    );
 }
 
 #[tokio::test]
-async fn a_file_without_an_outline_on_todays_server_is_not_called_skipped() {
-    // Today's server sends no `skipReason` and no `Skipped` status.
+async fn a_file_with_an_outline_needs_no_content_read() {
+    // Today's server and #214 alike: an outlined file is not skipped.
     let stub = Stub::routes(vec![(
-        FILES,
-        Reply::page(
-            r#"[{"path":"src/gone.rs","size":9,"status":"Embedded"}]"#,
-            1,
-        ),
+        OUTLINE_LIB,
+        outline("src/lib.rs", &[entry("run", 1, 0)]),
     )])
     .await;
 
     let output = file_context(
         &client(&stub),
-        &FileContextRequest::new(&targets(&["src/gone.rs"]), &["outline"]),
+        &FileContextRequest::new(&targets(&["src/lib.rs"]), &["outline"]),
     )
     .await
     .expect("the call answers");
 
     assert!(!output.text.contains("skipped"), "{}", output.text);
     assert!(
-        output.text.contains("not an indexed file"),
-        "{}",
-        output.text
+        !stub
+            .request_lines()
+            .iter()
+            .any(|line| line.contains("/files")),
+        "{:?}",
+        stub.request_lines()
     );
 }

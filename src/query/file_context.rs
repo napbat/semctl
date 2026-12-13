@@ -268,18 +268,14 @@ async fn answer_targets(
                 let path = codebase_path(root, target);
                 outlines.spawn(async move {
                     let outline = fetch_outline(&client, &path).await;
-                    // A skipped file has no outline; only then read its row.
+                    // A skipped file has no outline; only then ask its content
+                    // read (no bytes) for the skip reason.
                     let skip = match &outline {
                         Ok(found) if found.as_ref().is_none_or(|o| o.entries.is_empty()) => {
-                            super::inspection::catalog_file(
-                                &client,
-                                &path,
-                                super::inspection::SKIP_LOOKUP_PAGES,
-                            )
-                            .await
-                            .ok()
-                            .flatten()
-                            .and_then(|file| file.skip_note())
+                            super::source::fetch_source(&client, &path, None, Some((0, 1)), None)
+                                .await
+                                .ok()
+                                .and_then(|content| content.skip_note())
                         }
                         _ => None,
                     };

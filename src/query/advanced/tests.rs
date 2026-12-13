@@ -7,19 +7,18 @@ use crate::client::stub::{Reply, Stub};
 use crate::query::QueryPresentation;
 use crate::query::render::{markdown_cell, render_fenced, render_outline, source_language_hint};
 
-async fn read_with_catalog_row(row: &str) -> String {
-    let content = serde_json::json!({
+async fn read_with_skip_reason(skip: Option<&str>) -> (String, usize) {
+    let mut content = serde_json::json!({
         "path": "dist/app.js", "contentHash": "h", "content": "x=1\n",
         "encoding": "utf-8", "isBinary": false, "size": 4,
         "byteStart": 0, "byteEnd": 4, "truncated": false
     });
-    let stub = Stub::serve(vec![
-        Reply::ok(&content.to_string()),
-        Reply::page(&format!("[{row}]"), 1),
-    ])
-    .await;
+    if let Some(skip) = skip {
+        content["skipReason"] = skip.into();
+    }
+    let stub = Stub::serve(vec![Reply::ok(&content.to_string())]).await;
     let client = Client::for_test_server(&stub.url).with_codebase("A".into());
-    read_source(
+    let text = read_source(
         &client,
         "dist/app.js",
         None,
@@ -29,23 +28,22 @@ async fn read_with_catalog_row(row: &str) -> String {
     )
     .await
     .unwrap()
-    .text
+    .text;
+    (text, stub.requests())
 }
 
 #[tokio::test]
 async fn a_skipped_file_reads_with_a_note_that_it_has_no_symbols() {
-    let text = read_with_catalog_row(
-        r#"{"path":"dist/app.js","size":4,"status":"Skipped","skipReason":"build_output"}"#,
-    )
-    .await;
+    let (text, requests) = read_with_skip_reason(Some("build_output")).await;
     assert!(text.contains("x=1"), "{text}");
     assert!(text.contains("skipped: build output"), "{text}");
     assert!(text.contains("no symbols and no chunks"), "{text}");
-    // Today's server: no skip fields, no note.
-    let text =
-        read_with_catalog_row(r#"{"path":"dist/app.js","size":4,"status":"Embedded"}"#).await;
+    assert_eq!(requests, 1);
+    // Today's server: no skip reason, no note, no extra request.
+    let (text, requests) = read_with_skip_reason(None).await;
     assert!(text.contains("x=1"), "{text}");
     assert!(!text.contains("skipped"), "{text}");
+    assert_eq!(requests, 1);
 }
 
 #[tokio::test]
@@ -222,8 +220,7 @@ async fn source_results_keep_full_bodies_and_place_bounds_before_provenance() {
         let body_end = text.find(body).unwrap() + body.len();
         assert!(text[body_end..].contains("pinned-hash"));
         assert!(text[body_end..].contains("Codebase: `A`"));
-        // The content read, then the catalog lookup of its skip note.
-        assert_eq!(stub.requests(), 2);
+        assert_eq!(stub.requests(), 1);
         assert!(
             stub.request_lines()[0]
                 .contains(&format!("revision=pinned-hash&byteStart=20&byteEnd={end}"))

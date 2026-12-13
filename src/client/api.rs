@@ -200,6 +200,17 @@ pub struct FileContent {
     pub line_start: Option<u32>,
     pub line_end: Option<u32>,
     pub truncated: bool,
+    /// Why the server derives nothing of a skipped file, for example
+    /// `build_output`. Absent from a server older than skipped files.
+    #[serde(default)]
+    pub skip_reason: Option<String>,
+}
+
+impl FileContent {
+    /// `skipped: build output` for a skipped file, else `None`.
+    pub(crate) fn skip_note(&self) -> Option<String> {
+        skip_note(None, self.skip_reason.as_deref())
+    }
 }
 
 /// One `POST .../graph/batch` result — a requested symbol + its hits.
@@ -222,6 +233,12 @@ pub struct FileTreeNode {
     pub size: Option<i64>,
     #[serde(default)]
     pub children: Option<Vec<FileTreeNode>>,
+    /// The index status of a file; absent for a directory and from a server
+    /// older than skipped files.
+    #[serde(default)]
+    pub status: Option<CatalogFileStatus>,
+    #[serde(default)]
+    pub skip_reason: Option<String>,
 }
 
 /// One `GET /v1/codebases/{id}/grep` match — file, 1-based line, line text.
@@ -282,13 +299,26 @@ impl CodebaseFile {
     /// `skipped: build output` for a skipped file: listed and readable, with
     /// no symbol and no chunk. `None` for every other file.
     pub(crate) fn skip_note(&self) -> Option<String> {
-        let skipped =
-            matches!(&self.status, Some(CatalogFileStatus::Name(name)) if name == "Skipped");
-        (skipped || self.skip_reason.is_some()).then(|| {
-            let reason = self.skip_reason.as_deref().unwrap_or("unknown reason");
-            format!("skipped: {}", reason.replace('_', " "))
-        })
+        skip_note(self.status.as_ref(), self.skip_reason.as_deref())
     }
+}
+
+impl FileTreeNode {
+    /// `skipped: build output` for a skipped file, else `None`.
+    pub(crate) fn skip_note(&self) -> Option<String> {
+        skip_note(self.status.as_ref(), self.skip_reason.as_deref())
+    }
+}
+
+/// The note of a file whose status is `Skipped` or that names a skip reason.
+fn skip_note(status: Option<&CatalogFileStatus>, reason: Option<&str>) -> Option<String> {
+    let skipped = matches!(status, Some(CatalogFileStatus::Name(name)) if name == "Skipped");
+    (skipped || reason.is_some()).then(|| {
+        format!(
+            "skipped: {}",
+            reason.unwrap_or("unknown reason").replace('_', " ")
+        )
+    })
 }
 
 /// Per-file catalog evidence. Unknown names and undocumented numeric values are
@@ -894,16 +924,6 @@ impl JobStatus {
     pub(crate) fn files_pending(&self) -> Option<i64> {
         self.files_to_embed
             .map(|planned| planned.saturating_sub(self.files_settled()).max(0))
-    }
-
-    /// Every planned file settled (embedded, skipped, or failed) and every
-    /// planned deletion done. An unknown or empty plan covers nothing.
-    pub(crate) fn plan_covered(&self) -> bool {
-        self.files_to_embed
-            .is_some_and(|planned| planned > 0 && self.files_settled() >= planned)
-            && self
-                .files_to_delete
-                .is_none_or(|planned| self.files_deleted.unwrap_or(0) >= planned)
     }
 }
 

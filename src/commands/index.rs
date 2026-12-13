@@ -47,11 +47,8 @@ const PROGRESS_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
 /// A completed embed job is successful only when the worker reported neither a
 /// job-level error nor failed files. Keeping this separate from the upload
 /// result is deliberate: the catalog sync has already succeeded at this point.
-///
-/// The job also finishes once every planned file settled: embedded, skipped
-/// (build output, complete with no chunk), or failed.
 fn terminal_result(job_id: &str, job: &api::JobStatus) -> Result<bool> {
-    if job.completed_at.is_none() && !job.plan_covered() {
+    if job.completed_at.is_none() {
         return Ok(false);
     }
     if let Some(error) = job.error.as_deref() {
@@ -315,14 +312,13 @@ mod tests {
     }
 
     #[test]
-    fn skipped_files_settle_the_plan_without_a_completion_stamp() {
-        // #214: 12 planned, 7 embedded, 5 skipped build-output files.
+    fn a_covered_plan_still_waits_for_the_completion_of_the_job() {
+        // #214: 12 planned, 7 embedded, 5 skipped build-output files, graph pending.
         let mut covered = job(false, 0, None);
         covered.files_skipped = 5;
-        covered.files_deleted = Some(3);
         assert_eq!(covered.files_pending(), Some(0));
-        assert!(terminal_result("job-5", &covered).unwrap());
-        // Today's server sends no `filesSkipped`: 7 of 12 settled is pending.
+        assert!(!terminal_result("job-5", &covered).unwrap());
+        // Today's server sends no skipped counter: 7 of 12 settled is pending.
         let today: api::JobStatus = serde_json::from_value(serde_json::json!({
             "filesToEmbed": 12, "filesToDelete": 0, "filesEmbedded": 7, "filesFailed": 0,
             "startedAt": "s"
@@ -330,6 +326,5 @@ mod tests {
         .unwrap();
         assert_eq!(today.files_skipped, 0);
         assert_eq!(today.files_pending(), Some(5));
-        assert!(!terminal_result("job-6", &today).unwrap());
     }
 }

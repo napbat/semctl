@@ -2,41 +2,39 @@
 
 use super::*;
 
-const TREE: &str = r#"[{"name":"src","path":"src","isDirectory":true,"children":[{"name":"nested","path":"src/nested","isDirectory":true,"children":[{"name":"```","path":"src/nested/```","isDirectory":false}]},{"name":"sibling.rs","path":"src/sibling.rs","isDirectory":false}]},{"name":"root.rs","path":"root.rs","isDirectory":false}]"#;
-
-async fn tree_with_catalog(rows: &str) -> String {
-    let stub = Stub::routes(vec![
-        ("GET /v1/codebases/A/files/tree", Reply::ok(TREE)),
-        ("GET /v1/codebases/A/files?", Reply::page(rows, 2)),
-    ])
-    .await;
+async fn tree(sibling: &str) -> (String, usize) {
+    let tree = format!(
+        r#"[{{"name":"src","path":"src","isDirectory":true,"children":[{{"name":"nested","path":"src/nested","isDirectory":true,"children":[{{"name":"```","path":"src/nested/```","isDirectory":false}}]}},{sibling}]}},{{"name":"root.rs","path":"root.rs","isDirectory":false}}]"#
+    );
+    let stub = Stub::serve(vec![Reply::ok(&tree)]).await;
     let client = Client::for_test_server(&stub.url).with_codebase("A".to_string());
-    crate::query::inspection::file_tree(&client).await.unwrap()
+    let text = crate::query::inspection::file_tree(&client).await.unwrap();
+    (text, stub.requests())
 }
 
 #[tokio::test]
 async fn file_tree_retains_sibling_and_parent_relationships() {
-    // Today's server: no skip fields.
-    let text = tree_with_catalog(
-        r#"[{"path":"root.rs","size":1,"status":"Embedded"},{"path":"src/sibling.rs","size":1,"status":"Pending"}]"#,
-    )
-    .await;
+    // Today's server: no status or skip reason on tree nodes.
+    let (text, requests) =
+        tree(r#"{"name":"sibling.rs","path":"src/sibling.rs","isDirectory":false}"#).await;
     assert_eq!(
         fenced_body(&text),
         "src/\n  nested/\n    ```\n  sibling.rs\nroot.rs\n"
     );
+    assert_eq!(requests, 1);
 }
 
 #[tokio::test]
 async fn file_tree_marks_skipped_build_output() {
-    let text = tree_with_catalog(
-        r#"[{"path":"root.rs","size":1,"status":"Embedded"},{"path":"src/sibling.rs","size":1,"status":"Skipped","skipReason":"build_output"}]"#,
+    let (text, requests) = tree(
+        r#"{"name":"sibling.rs","path":"src/sibling.rs","isDirectory":false,"status":"Skipped","skipReason":"build_output"}"#,
     )
     .await;
     assert_eq!(
         fenced_body(&text),
         "src/\n  nested/\n    ```\n  sibling.rs (skipped: build output)\nroot.rs\n"
     );
+    assert_eq!(requests, 1);
 }
 
 #[tokio::test]

@@ -135,6 +135,8 @@ fn thousands_of_isolated_files_survive_beyond_the_mcp_carrier_budget() {
             is_directory: false,
             size: Some(0),
             children: None,
+            status: None,
+            skip_reason: None,
         })
         .collect();
     let empty = api::ProjectGraph {
@@ -163,6 +165,8 @@ fn oversized_nodes_edges_or_bytes_fail_instead_of_returning_partial_success() {
             is_directory: false,
             size: None,
             children: None,
+            status: None,
+            skip_reason: None,
         })
         .collect();
     assert!(
@@ -180,6 +184,8 @@ fn oversized_nodes_edges_or_bytes_fail_instead_of_returning_partial_success() {
                 is_directory: false,
                 size: None,
                 children: None,
+                status: None,
+                skip_reason: None,
             }
         })
         .collect();

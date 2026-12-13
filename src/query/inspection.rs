@@ -18,10 +18,6 @@ use sync_status::{
 
 pub(super) const FILES_PAGE_MAX: u32 = 1000;
 
-/// How many catalog pages a lookup of one file reads to find out whether it
-/// is skipped. A larger catalog leaves a file past them without its note.
-pub(crate) const SKIP_LOOKUP_PAGES: u32 = 4;
-
 /// The persisted catalog: its file count, its bytes, and the index state of
 /// its files.
 #[derive(Debug)]
@@ -57,28 +53,6 @@ pub(super) async fn fetch_files_page(
 ) -> anyhow::Result<api::Page<api::CodebaseFile>> {
     let path = format!("/v1/codebases/{cb}/files?page={page}&pageSize={page_size}");
     client.get_page::<api::CodebaseFile>(&path).await
-}
-
-/// The catalog row of `path` in the bound codebase, or `None` when the first
-/// `max_pages` catalog pages do not hold it.
-pub(crate) async fn catalog_file(
-    client: &Client,
-    path: &str,
-    max_pages: u32,
-) -> anyhow::Result<Option<api::CodebaseFile>> {
-    let codebase = client.codebase()?;
-    for page in 0..max_pages {
-        let rows = fetch_files_page(client, codebase, page, FILES_PAGE_MAX).await?;
-        let last = rows.items.is_empty()
-            || (page as usize + 1) * FILES_PAGE_MAX as usize >= rows.total as usize;
-        if let Some(file) = rows.items.into_iter().find(|file| file.path == path) {
-            return Ok(Some(file));
-        }
-        if last {
-            break;
-        }
-    }
-    Ok(None)
 }
 
 /// The catalogued paths of the bound codebase whose last component is
@@ -513,47 +487,20 @@ pub async fn batch_lookup(
     Ok(super::QueryOutput::new(out, display))
 }
 
-/// The codebase's files as an indented directory tree. The tree carries no
-/// status, so the catalog walk beside it marks each skipped file.
+/// The codebase's files as an indented directory tree.
 pub async fn file_tree(client: &Client) -> Result<String, ToolError> {
     let cb = bound_codebase(client, "file_tree")?;
     let url = format!("/v1/codebases/{cb}/files/tree");
-    let (nodes, skipped) = tokio::join!(
-        client.get::<Vec<api::FileTreeNode>>(&url),
-        skipped_notes(client, cb)
-    );
-    let nodes = nodes.map_err(|e| ToolError::from_client("file_tree", &e))?;
-    if nodes.is_empty() {
-        return Ok("(no files in the catalog for this codebase)".into());
-    }
-    let skipped = skipped.map_err(|e| ToolError::from_client("file_tree", &e))?;
-    let mut out = String::new();
-    render_tree(&nodes, &skipped, 0, &mut out);
-    let mut rendered = String::new();
-    render_fenced(&mut rendered, &out, None);
-    Ok(rendered)
-}
-
-/// The note of each skipped file of the catalog, keyed by path.
-async fn skipped_notes(
-    client: &Client,
-    cb: &str,
-) -> anyhow::Result<std::collections::HashMap<String, String>> {
-    let mut notes = std::collections::HashMap::new();
-    let mut page = 0u32;
-    loop {
-        let rows = fetch_files_page(client, cb, page, FILES_PAGE_MAX).await?;
-        let last = rows.items.is_empty()
-            || (page as usize + 1) * FILES_PAGE_MAX as usize >= rows.total as usize;
-        for file in rows.items {
-            if let Some(note) = file.skip_note() {
-                notes.insert(file.path, note);
-            }
+    match client.get::<Vec<api::FileTreeNode>>(&url).await {
+        Ok(nodes) if nodes.is_empty() => Ok("(no files in the catalog for this codebase)".into()),
+        Ok(nodes) => {
+            let mut out = String::new();
+            render_tree(&nodes, 0, &mut out);
+            let mut rendered = String::new();
+            render_fenced(&mut rendered, &out, None);
+            Ok(rendered)
         }
-        if last {
-            return Ok(notes);
-        }
-        page += 1;
+        Err(e) => Err(ToolError::from_client("file_tree", &e)),
     }
 }
 

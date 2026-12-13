@@ -243,21 +243,16 @@ pub(super) fn truncation_note(out: &mut String, shown: usize, total: u32) {
 }
 
 /// Render a file tree depth-first with two-space indentation; directories get a
-/// trailing `/`. A skipped file (keyed by path in `skipped`) carries its note.
-pub(super) fn render_tree(
-    nodes: &[api::FileTreeNode],
-    skipped: &std::collections::HashMap<String, String>,
-    depth: usize,
-    out: &mut String,
-) {
+/// trailing `/`. A skipped file carries its note.
+pub(super) fn render_tree(nodes: &[api::FileTreeNode], depth: usize, out: &mut String) {
     for n in nodes {
         let pad = "  ".repeat(depth);
         if n.is_directory {
             writeln!(out, "{pad}{}/", n.name).expect("writing to a String cannot fail");
             if let Some(children) = &n.children {
-                render_tree(children, skipped, depth + 1, out);
+                render_tree(children, depth + 1, out);
             }
-        } else if let Some(note) = skipped.get(&n.path) {
+        } else if let Some(note) = n.skip_note() {
             writeln!(out, "{pad}{} ({note})", n.name).expect("writing to a String cannot fail");
         } else {
             writeln!(out, "{pad}{}", n.name).expect("writing to a String cannot fail");
