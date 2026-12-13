@@ -3,7 +3,8 @@
 `semctl` is the command-line client for the **semctx** code-intelligence server —
 semantic + exact code search and a precise symbol/call/value-flow graph over your
 repositories, exposed both as a CLI and as an [MCP](https://modelcontextprotocol.io)
-stdio server for AI coding tools (Claude Code, Codex, Oh My Pi).
+stdio server for AI coding tools (Claude Code, Codex, Oh My Pi, Cursor, VS Code,
+OpenCode, GitHub Copilot CLI).
 
 It's a thin HTTP+JSON client: all indexing and retrieval happen server-side, so
 `semctl` links no engine code and has an entirely public dependency graph.
@@ -38,7 +39,7 @@ cargo install --git https://github.com/napbat/semctl --locked semctl
 Then sign in and index a repo:
 
 ```sh
-semctl install      # interactive: integrates Claude Code, Codex CLI, and Oh My Pi
+semctl install      # interactive: integrates the AI tools that it finds
 semctl auth login   # OIDC device-code sign-in
 semctl index        # register + sync the current repo for indexing
 ```
@@ -55,9 +56,12 @@ semctl index        # register + sync the current repo for indexing
 | `semctl inspect …`                                    | Projects/domains plus visible codebases and the effective server/tenant/index/graph context.                          |
 | `semctl mcp`                                          | Run as an MCP stdio server (launched by the host, not by hand).                                                       |
 | `semctl daemon status` / `stop`                       | Report or end the shared local daemon that serves the MCP sessions.                                                   |
-| `semctl install [<host>…] [--only]`                   | Add the editor/agent integrations (`--only` also removes the hosts not named; no host: interactive checklist).        |
+| `semctl install [<host>…] [--only \| --all \| --none]` | Add the editor/agent integrations (`--only` also removes the hosts not named; `--all` or `--none` sets every host; no host: interactive checklist). |
 | `semctl uninstall`                                    | Reverse `install`: unwire the tools, remove from PATH, delete the binary (`--purge` also drops config + credentials). |
-| `semctl upgrade` / `update`                           | Update the binary and refresh each installed editor/agent integration.                                                |
+| `semctl upgrade` / `update` / `self-update`           | Update the binary and refresh each installed editor/agent integration.                                                |
+| `semctl agents print-config <host>`                   | Print the MCP server entry for an MCP host.                                                                           |
+| `semctl doctor`                                       | Check the login and, for each agent host, its integration state, tool profile, and tool count.                        |
+| `semctl context write`                                | Write the agent-context block of AGENTS.md or CLAUDE.md from the index.                                               |
 | `semctl auth login` / `logout` / `whoami` / `tenants` | Account & session.                                                                                                    |
 
 `semctl index` uploads the requested files in batches. A failed batch does not
@@ -204,184 +208,16 @@ or guarantee that the file stays unchanged. Changed bytes, mismatched ranges,
 and unavailable verification stay distinct. Use local Read/Grep for current
 locations when binding is not established. Verification does not start a reindex.
 
-The semctl OMP adapter presents search, reference, source, and graph results in
-native tool cards. Compact results show the first six matches.
-The native tool header opens the complete result.
-A muted badge in the native tool header shows the codebase identity.
-The badge text is the display name. Canonical copies add `· canonical`.
-The badge tooltip shows the codebase ID, checkout path, and copy.
-A search with an index freshness warning adds an `index warning` badge to the
-header. The badge tooltip keeps the original diagnostic.
-Result bodies start with the match chips. The result-graph toggle trails the
-chips on their last row. Match chips
-use Read-style icons, path links, spacing, and independent previews. Scored
-matches use small native relevance bars; unscored matches reserve no bar space.
-Relevance rails sit 6 pixels from the location text.
-They use a rounded track and an accent fill that eases when values change.
-Native rails and MCP text bars use the same query-relative scale, not confidence.
-A result set with only nonnegative scores uses the ratio to its highest score.
-A result set with any negative score uses the range from its lowest to highest
-score, with a 10% floor for the lowest score.
-Range-bar tooltips describe position between the lowest and highest result
-scores, not confidence.
-When a result set has equal signed scores, a missing score, a non-finite score,
-or no usable ratio, its scored matches keep a neutral native rail and `—` in the
-MCP text table.
-Match chips fade and rise in with a short stagger on first appearance.
-Reduced-motion mode disables this result-card effect.
-Hover shows rank, score, or the verification diagnostic. A fixed-size composer
-indicator sits above the native composer controls. It shows one native progress
-circle for producer-backed sync and embedding counts. Unknown active work uses
-subtle motion that respects reduced-motion mode. Select the indicator for status,
-or use `/semctl` and `/semctl details`.
-`/semctl graph` opens a native OMP/Tern popup card. The default overview
-includes indexed files, directories, projects, imports, and resolved symbol
-bindings. Native dots support individual hover and selection. Group and node
-controls expose supplied relationships and metadata without a model turn.
-The overview title has the checkout name below it. `Partial graph` and
-`Relationship layers loading` are native badges. The line under the map shows
-group and route counts. A right-aligned hint tells you to select a dot.
-Graph drawings sit in a soft canvas well and are centered in it.
-Uncolored dots use a soft neutral tone. Every dot has a thin ring in the canvas
-color that separates it from links. A hovered dot grows slightly.
-Links are thin, low-contrast lines.
-Containment and project-association routes stay faint until selected or hovered.
-In the compact popup, arrowheads appear only on links of the selected or
-hovered node.
-The compact toolbar uses native icons. Grouped analysis tabs and diagnostics
-share a stable viewing area. Switching views preserves the selected node.
-Shared graph colors identify the same source consistently across graph views.
-Validated concepts also color match chips. Source-directory colors fill gaps
-without claiming semantic similarity.
-Concept groups use Markdown documentation from the local checkout.
-Document titles name the groups. Explicit file paths and distinctive identifiers
-connect documentation to catalog files. Reference and folder evidence can extend
-an assignment. Broad index documents and ambiguous mentions do not seed concepts.
-The map keeps source-directory groups where the evidence is insufficient.
-Group details name the source document. Group labels distinguish projects with
-the same directory names.
-This step reads local files. It makes no embedding requests or model calls.
-The client cannot retrieve the server's stored embedding vectors.
+## Oh My Pi adapter
 
-Concept map is the default layout for new profiles.
-It combines documentation concepts, lexical term vectors, and recorded links.
-The overview arranges groups in regions: documentation families first, then
-groups that share a home folder (such as `hv/`), then linked groups with shared
-identifier terms. Each region is one island, and the islands do not overlap.
-Force also uses shared terms and family cohesion.
-Term frequency and inverse document frequency weight paths, labels, and resolved
-symbol names. Classical multidimensional scaling supplies stable coordinates.
-The vectors are not the server's semantic embeddings.
-Position does not prove a relationship or indicate confidence.
-Input order does not change geometry.
-Activity, selection, indexing state, scores, and theme do not move nodes.
-Each group shows up to three key terms: identifier terms that are frequent in
-the group and rare in the other groups.
-Concept map and Force can draw soft tinted territories.
-Documentation families have a solid border; home-folder regions have a dashed
-border. Without regions, shared terms can name lexical families. A territory is
-omitted if it would cover an unrelated node or most of the canvas. Compact
-popups hide territory labels.
-Radial, Layers, and Components draw no territories.
-Overview group dots scale with member count.
-Aggregated group routes use four weight tiers.
-Each higher tier makes a route thicker and more opaque.
-The folded remainder is a hollow dot in the lower right corner without routes.
-In Radial, isolated nodes sit on one outer ring around the largest map when that
-map has at least three nodes and every other component is smaller.
-That ring does not show a distance. An isolated node has no recorded relation.
-Ungrouped result graphs keep their previous dot sizes.
-Nodes keep their identity across layout changes and refreshes.
-They glide to new positions when geometry changes.
-Routes and territories fade in after nodes settle. A refresh with the same
-geometry does not replay the fade.
-Dots arrive with a short staggered scale-in.
-Labels fade in after their dot.
-Reduced-motion mode and Motion Off disable these graph effects.
-Tern owns transitions. The graph does not use SVG images or a web viewer.
-`/semctl graph live` toggles a native live overview popup. The popup shows a
-compact project map, observed request counts, and producer-backed progress.
-The popup title is `Project map`. A subline shows `N files · M groups`.
-A warning icon after the subline marks a partial map.
-While some files are pending, processing, failed, or unreported, a slim stacked
-indexing bar shows `N% ready`. This value is the ready share of the files that
-report a catalog state. The bar tooltip shows the exact counts. The bar is
-hidden when every reported file is ready.
-The drawing fits the popup without stretching routes. The group inspector sits
-beside the map when it fits, and below the map in narrow panes.
-With no selection, a one-line legend explains that each dot is a group sized by
-its files and that line weight shows links. It names the drawn territory kinds
-only when territories are drawn. The popup hides while the full graph page is
-open and returns unchanged when the page closes.
-The `Most links:` chips select the individual groups with the most cross-group
-links. The folded remainder does not compete with individual groups.
-The small popup shows two chips; medium and large popups show three.
-The chips are hidden while the group list is open.
-The group list follows the map regions, with a heading per region.
-In small and medium popups, the open group list replaces the drawing. Select
-`Back to map` to return. In the large popup, the list scrolls beside the map
-below its heading.
-Select the grip at the upper left to enlarge the popup.
-Shift+click makes it smaller. Both controls wrap through the three sizes.
-Double-click the title to switch between small and large.
-Tern does not expose continuous drag-resize events.
-The popup size is saved per OMP profile.
-Group rows show small stacked indexing bars only while some files are not ready.
-The popup footer uses one row for a fixed progress ring, a percentage, a separate
-warning badge, and request counters.
-The counters show `↑` for sent requests and `↓` for returned requests.
-Percentage digits animate when motion is allowed.
-Producer phases stay in tooltips. The footer identifies loading relationship
-layers and failed refreshes that leave the previous map on screen.
-The warning badge appears only for a current problem.
-It sits beside the ring in its own space.
-The live popup and graph page show a native spinner and a shimmer label while
-the first map loads. Refresh buttons show a native spinner during a refresh.
-The graph page footer uses a native spinner while loading or working.
-Reduced-motion mode and Motion Off use static icons, labels, and percentage digits.
-Available structure stays visible while embeddings or relationship layers are
-incomplete. A small status pip at the lower right of a dot shows the catalog
-embedding state. A failed pip uses the error color. A processing pip uses the
-accent color. A pending pip is hollow. Status pips use catalog evidence;
-aggregate progress does not invent per-file activity.
-On an overview group dot, the failed pip gets stronger as the failed share of
-members grows: below 25%, from 25% to 60%, and above 60%.
-The group dot tooltip states the failed share.
-A failed refresh retains the last available map.
-The popup's `Diagnostics` disclosure retains the full request error.
-Compact hover text does not replace the diagnostic.
-Overview group rows show a compact native stacked meter for catalog indexing
-states: ready, processing, pending, failed, and unknown.
-Exact counts stay in the tooltip.
-Hosts without meters retain the text summary.
-Typing, refreshing, and closing preserve the composer draft and focus.
-The popup uses the extension APIs in stock OMP. No OMP patch is required.
-The appearance icon opens compact native controls for layout, colors, detail,
-labels, link contrast, motion, and popup size.
-Concept map, Force, Radial, Layers, and Components provide different views.
-Changes update the live popup and project page immediately.
-Color choices apply to all graph views.
-Preferences are saved per OMP profile. Existing layout choices remain unchanged.
-System reduced motion always takes priority.
-Graph-based feed results expose compact diagrams inside the native disclosure.
-Match lists offer a graph icon that groups supplied matches by file and codebase.
-Result chips wrap into compact rows and retain file directories.
-Linked filenames open the checkout file. Tooltips use compact identity, score,
-and state summaries; existing details retain the complete evidence.
-Expanded snippets highlight reported match locations without asserting that
-the current checkout matches the indexed source.
-The adapter reads bounded, typed `_meta.semctlDisplay`
-metadata. It does not parse transcript Markdown or change model-facing content.
-The original MCP transcript, errors, approvals, and cancellation remain intact.
-The extension adapts the native presentation hooks on OMP's existing MCP tools.
-Tern supplies native elements and surface-scoped styles. Plain terminals retain
-the stock MCP output and compact text status.
-A cached overview supplies shared concept colors.
-Result-card presentation makes no extra source fetches.
-Overview concept discovery reads bounded Markdown files from the local checkout.
-It makes no extra network searches or embedding calls.
-The adapter does not automatically combine calls or establish token savings.
-See the [plugin documentation](plugins/semctx/README.md) for limits.
+The semctl Oh My Pi adapter shows search, reference, source, and graph results
+in native tool cards. It also supplies a graph overview and a live sync status.
+The original MCP transcript, errors, approvals, and cancellation stay the same.
+Plain terminals keep the standard MCP output. Refer to the
+[plugin documentation](plugins/semctx/README.md) for the cards, the graph
+overview, the appearance settings, and the limits.
+
+## MCP server
 
 Every read-only MCP tool call ends within one deadline. The default is 25
 seconds, below the 30 seconds after which Oh My Pi ends an MCP request. Set
@@ -407,6 +243,8 @@ are not a processed/total completion ratio. A completed or zero-file job does no
 establish checkout freshness. Inspect and correct a first-index failure before
 calling `index_codebase` for the same path to retry. Active local checkouts use
 their watcher and periodic reconciliation.
+
+## Migration
 
 ### Coming from the old `semctx` CLI
 
@@ -550,15 +388,13 @@ opens the pipe at identification level so the server cannot impersonate it.
 Secrets travel only inside the handshake body: no token appears in an endpoint
 name, a command argument, a log line, or status output.
 
-The full shared-daemon lifecycle suite is Unix-only. Native Windows regressions
+The full shared-daemon lifecycle suite is Unix-only. CI runs it on Linux and
+macOS. Native Windows regressions
 cover rejected startup in breakaway-denied and nested jobs, standalone
 fallback, attachment to an existing daemon, console-free Git probes, and
 source-policy syncing. Startup that survives its client's job needs a process
 outside Cargo's job, so that case runs only from the test binary directly (see
-`tests/daemon_windows_jobs.rs`). Windows named-pipe startup, MCP
-initialization, tool listing/calls, and client EOF have also been
-smoke-tested. The macOS daemon path remains compile-checked without runtime
-measurements.
+`tests/daemon_windows_jobs.rs`).
 
 ### One version syncs a configuration
 

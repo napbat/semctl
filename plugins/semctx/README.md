@@ -37,6 +37,28 @@ To add another coding agent, point its marketplace at this plugin root and its
 adapter at `skills/` and the shared hooks wherever its plugin format allows. OMP
 instead loads `adapters/omp/index.ts`: its native events invoke `semctl hook` and
 inject the returned context without duplicating retrieval policy in TypeScript.
+
+Do not manually copy shared skills. When a host requires a projected format,
+generate it from the canonical skill and verify parity in CI.
+
+To add a plugin host, add the host in four registries:
+
+1. implement the Rust `Host` adapter and append it to `hosts()` in
+   `src/commands/install.rs`;
+2. add its command builder and optional preflight to `HOST_ADAPTERS` in
+   `scripts/run_skill_evals.py`;
+3. add the host id to the skill's `evals.json`; and
+4. add a host adapter to `HOST_ADAPTERS` in `tests/hosts/hosts.ts`. The adapter
+   loads this plugin from the checkout, isolates the host configuration, and
+   maps each search intent to a native tool call.
+
+A plugin host is supported only when install, status, update, and uninstall
+behavior are implemented, its host integration tests pass, and its eval session
+passes. An MCP-only host (Cursor, VS Code, OpenCode, GitHub Copilot CLI)
+launches `semctl mcp` and needs only its entry in `hosts()`. Agents that support
+the Agent Skills layout should consume the canonical skill directly. Host-native
+rules or instruction files are generated projections, not new sources of truth.
+
 The OMP `tool_call` event returns `PreToolUse` guidance as passive
 `additionalContext` for that tool call. The OMP `tool_result` event of a
 successful `edit`, `write`, or `apply_patch` returns the `PostToolUse` caller
@@ -220,13 +242,9 @@ the compact preview. Reopening restores each chip's source selection.
 Result-card presentation makes no additional source requests.
 It does not combine calls automatically or claim token savings.
 
-Nested Eval calls currently retain OMP's native trace presentation, not these
-custom result cards. Eval stores summaries rather than canonical child result
-metadata. A separate follow-up needs a bounded, per-run presentation contract at
-`eval/js/context-manager.ts` / `tool-bridge.ts`, with explicit persistence for
-restored cards, errors and cancellation. Do not infer parentage from whichever
-Eval is active, parse scripts, or restore an above-editor result widget. Direct
-`batch_lookup` and parallel MCP calls already use the normal-feed renderers.
+Nested Eval calls use OMP's native trace presentation, not these custom result
+cards. Direct `batch_lookup` and parallel MCP calls use the normal-feed
+renderers.
 
 ### OMP graph overview
 
@@ -782,31 +800,7 @@ clears the slot. An abrupt transport loss cannot deliver a reset; its last
 snapshot may remain until reconnect or shutdown. The indicator does not establish
 transport liveness.
 
-Native layout, hover details, expansion, narrow widths, and lifecycle behavior
-need acceptance in the actual OMP/Tern host. Source support alone is not runtime
-acceptance. MCP stdout remains JSON-RPC, never ANSI escapes or Tern
-surface-protocol commands.
-
-Do not manually copy shared skills; when a host requires a projected format,
-generate it from the canonical skill and verify parity in CI.
-
-Then add the host in four registries:
-
-1. implement the Rust `Host` adapter and append it to `hosts()` in
-   `src/commands/install.rs`;
-2. add its command builder and optional preflight to `HOST_ADAPTERS` in
-   `scripts/run_skill_evals.py`;
-3. add the host id to the skill's `evals.json`; and
-4. add a host adapter to `HOST_ADAPTERS` in `tests/hosts/hosts.ts`. The adapter
-   loads this plugin from the checkout, isolates the host configuration, and
-   maps each search intent to a native tool call.
-
-A host is supported only when install, status, update, and uninstall behavior
-are implemented, its host integration tests pass, and its eval session passes.
-MCP-only agents should launch
-`semctl mcp`; agents that support the Agent Skills layout should consume the
-canonical skill directly. Host-native rules or instruction files are generated
-projections, not new sources of truth.
+MCP stdout stays JSON-RPC, never ANSI escapes or Tern surface-protocol commands.
 
 The session hook loads `src/mcp/docs/instructions/server.md` once per context
 segment. Repeated startup, resume, prompt, and tool events do not reload it.
