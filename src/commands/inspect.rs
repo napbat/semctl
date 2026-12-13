@@ -45,7 +45,7 @@ pub async fn run(cmd: InspectCommand, cli: &Cli) -> Result<()> {
             };
             println!(
                 "{}",
-                crate::query::current_context(&client, false, None)
+                crate::query::current_context(&client, false, None, None)
                     .await
                     .trim_end()
             );

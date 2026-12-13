@@ -145,6 +145,7 @@ mod tests {
                     total_files: 10,
                 }),
                 embedding: None,
+                refusal: None,
             }],
         }
     }
@@ -242,6 +243,37 @@ mod tests {
             "{rendered}"
         );
         assert!(lines[8].contains("sync uploading 3/10 files"), "{rendered}");
+    }
+
+    #[test]
+    fn a_refused_checkout_reports_its_next_step_on_its_line_and_the_wire() {
+        let mut status = status();
+        status.coordinators[0].refusal = Some(crate::sync::SyncRefusal {
+            codebase_id: Some("codebase-1".to_string()),
+            reason: "The signed-in account has no codebase for /work/checkout.".to_string(),
+            next: "Run `semctl index \"/work/checkout\"`.".to_string(),
+        });
+
+        let rendered = status.render();
+        assert!(
+            rendered.contains("stopped (no automatic retry) next: Run `semctl index"),
+            "{rendered}"
+        );
+        let line = serde_json::to_string(&status).expect("serialize the status");
+        let decoded: DaemonStatus = serde_json::from_str(&line).expect("decode the status");
+        assert_eq!(
+            decoded.coordinators[0].refusal,
+            status.coordinators[0].refusal
+        );
+
+        // A daemon that predates the field reports no refusal.
+        let mut older = serde_json::to_value(&status).expect("serialize the status");
+        older["coordinators"][0]
+            .as_object_mut()
+            .expect("a checkout is an object")
+            .remove("refusal");
+        let decoded: DaemonStatus = serde_json::from_value(older).expect("decode an older status");
+        assert_eq!(decoded.coordinators[0].refusal, None);
     }
 
     #[test]

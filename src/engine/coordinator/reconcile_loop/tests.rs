@@ -1,4 +1,5 @@
-//! Paused-time checks of automatic failure retries and immediate requests.
+//! Paused-time checks of automatic failure retries, refusals, and immediate
+//! requests.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -6,21 +7,27 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use reqwest::StatusCode;
 use tokio::sync::{Semaphore, mpsc};
 
-use crate::client::Client;
+use crate::client::{ApiFailure, Client};
 use crate::engine::coordinator::{
-    CheckoutCoordinator, CoordinatorSetup, JobAwaited, ReconcileRun, Reconciled, Reconciler,
-    TRIGGER_CAPACITY, Trigger,
+    BindingEvidence, CheckoutCoordinator, CoordinatorSetup, EvidenceRead, JobAwaited,
+    ReconcileError, ReconcileRun, Reconciled, Reconciler, TRIGGER_CAPACITY, Trigger,
 };
 use crate::engine::registry::CheckoutKey;
 use crate::mcp::readiness::InitialIndexGate;
-use crate::sync::{SyncLimits, SyncOutcome, UploadFailure};
+use crate::sync::{SyncLimits, SyncOutcome, SyncRefusal, SyncTarget, UploadFailure};
 
 #[derive(Clone, Copy)]
 enum Outcome {
     Complete,
     Failure,
+    /// A gateway answered `503`, classified the way the production reconciler
+    /// classifies a failed sync.
+    Unavailable,
+    /// The server refused the codebase for the signed-in account.
+    Refused,
     Partial,
 }
 
@@ -28,11 +35,43 @@ struct ScriptedReconciler {
     outcomes: Mutex<VecDeque<Outcome>>,
     starts: mpsc::UnboundedSender<()>,
     count: AtomicUsize,
+    /// The target of each reconcile, in order.
+    targets: Mutex<Vec<SyncTarget>>,
+    /// What the coordinator reads as its local binding evidence.
+    evidence: Mutex<BindingEvidence>,
+}
+
+impl ScriptedReconciler {
+    fn targets(&self) -> Vec<SyncTarget> {
+        self.targets
+            .lock()
+            .expect("test target lock must not be poisoned")
+            .clone()
+    }
+
+    fn set_login(&self, generation: u64) {
+        self.evidence
+            .lock()
+            .expect("test evidence lock must not be poisoned")
+            .login = Some(generation);
+    }
+}
+
+fn refusal() -> SyncRefusal {
+    SyncRefusal {
+        codebase_id: Some("codebase".to_string()),
+        reason: "The signed-in account has no codebase for the checkout.".to_string(),
+        next: "Run `semctl index`.".to_string(),
+    }
 }
 
 impl Reconciler for ScriptedReconciler {
-    fn reconcile(&self, _run: ReconcileRun) -> Reconciled {
+    fn reconcile(&self, run: ReconcileRun) -> Reconciled {
         self.count.fetch_add(1, Ordering::AcqRel);
+        self.targets
+            .lock()
+            .expect("test target lock must not be poisoned")
+            .push(run.target);
         let _ = self.starts.send(());
         let outcome = self
             .outcomes
@@ -41,8 +80,19 @@ impl Reconciler for ScriptedReconciler {
             .pop_front()
             .expect("each reconcile must have a scripted outcome");
         Box::pin(async move {
-            if matches!(outcome, Outcome::Failure) {
-                return Err("server unavailable".to_string());
+            match outcome {
+                Outcome::Failure => return Err("server unavailable".to_string().into()),
+                Outcome::Unavailable => {
+                    let failure = ApiFailure::new(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        None,
+                        None,
+                        "the server is unavailable".to_string(),
+                    );
+                    return Err(ReconcileError::from_sync(anyhow::Error::new(failure)));
+                }
+                Outcome::Refused => return Err(ReconcileError::Refused(refusal())),
+                Outcome::Complete | Outcome::Partial => {}
             }
             Ok(SyncOutcome {
                 codebase_id: "codebase".to_string(),
@@ -69,6 +119,15 @@ impl Reconciler for ScriptedReconciler {
     ) -> JobAwaited {
         Box::pin(async { Ok(()) })
     }
+
+    fn binding_evidence(&self, _root: PathBuf, _stored_login: bool) -> EvidenceRead {
+        let evidence = self
+            .evidence
+            .lock()
+            .expect("test evidence lock must not be poisoned")
+            .clone();
+        Box::pin(std::future::ready(evidence))
+    }
 }
 
 struct Fixture {
@@ -92,6 +151,11 @@ impl Fixture {
             outcomes: Mutex::new(outcomes.into_iter().collect()),
             starts: started,
             count: AtomicUsize::new(0),
+            targets: Mutex::new(Vec::new()),
+            evidence: Mutex::new(BindingEvidence {
+                login: Some(1),
+                cached: Some("codebase".to_string()),
+            }),
         });
         let client = Client::for_test("codebase", None);
         let (_sender, batches) = mpsc::channel(4);
@@ -285,4 +349,113 @@ async fn cancelling_during_a_cooldown_stops_the_retry() {
 
     fixture.assert_no_start().await;
     assert_eq!(fixture.reconciler.count.load(Ordering::Acquire), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_transient_503_still_retries_with_backoff() {
+    let mut fixture = Fixture::new([
+        Outcome::Unavailable,
+        Outcome::Unavailable,
+        Outcome::Complete,
+    ])
+    .await;
+    fixture.coordinator.trigger(Trigger::Startup);
+    fixture.assert_start().await;
+    fixture.assert_retry(Some(5)).await;
+    assert!(fixture.coordinator.status().await.refusal.is_none());
+
+    tokio::time::advance(Duration::from_secs(5)).await;
+    fixture.assert_start().await;
+    fixture.assert_retry(Some(10)).await;
+    tokio::time::advance(Duration::from_secs(10)).await;
+    fixture.assert_start().await;
+    fixture.assert_retry(None).await;
+}
+
+/// The reported defect: a sync into a codebase that the server refused for the
+/// signed-in account repeated every few seconds, forever.
+#[tokio::test(start_paused = true)]
+async fn a_refused_sync_is_not_retried_by_timers_edits_or_requests() {
+    let mut fixture = Fixture::new([Outcome::Refused]).await;
+    fixture.coordinator.trigger(Trigger::Startup);
+    fixture.assert_start().await;
+    fixture.assert_retry(None).await;
+    let status = fixture.coordinator.status().await;
+    assert_eq!(status.refusal, Some(refusal()));
+    assert!(
+        status.to_string().contains("next: Run `semctl index`."),
+        "{status}"
+    );
+
+    for _ in 0..30 {
+        fixture.coordinator.trigger(Trigger::Watch);
+        fixture.coordinator.trigger(Trigger::Explicit);
+        tokio::time::advance(Duration::from_secs(10)).await;
+        fixture.assert_no_start().await;
+    }
+    assert_eq!(fixture.reconciler.count.load(Ordering::Acquire), 1);
+}
+
+/// A new login can belong to another account, so a refused checkout resolves
+/// its binding again after one, without an edit or a request.
+#[tokio::test(start_paused = true)]
+async fn a_refused_checkout_resolves_its_binding_again_after_a_new_login() {
+    let mut fixture = Fixture::new([Outcome::Refused, Outcome::Complete]).await;
+    fixture.coordinator.trigger(Trigger::Startup);
+    fixture.assert_start().await;
+    tokio::time::advance(Duration::from_secs(30)).await;
+    fixture.assert_no_start().await;
+
+    fixture.reconciler.set_login(2);
+    tokio::time::advance(Duration::from_secs(10)).await;
+    fixture.assert_start().await;
+    fixture.assert_retry(None).await;
+    assert!(fixture.coordinator.status().await.refusal.is_none());
+    assert_eq!(
+        fixture.reconciler.targets(),
+        [
+            SyncTarget::Bound("codebase".to_string()),
+            SyncTarget::Rebind("codebase".to_string()),
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_login_resolves_the_binding_again_before_the_next_sync() {
+    let mut fixture = Fixture::new([Outcome::Complete, Outcome::Complete, Outcome::Complete]).await;
+    fixture.coordinator.trigger(Trigger::Startup);
+    fixture.assert_start().await;
+    fixture.reconciler.set_login(2);
+    fixture.coordinator.trigger(Trigger::Explicit);
+    fixture.assert_start().await;
+    fixture.coordinator.trigger(Trigger::Explicit);
+    fixture.assert_start().await;
+
+    assert_eq!(
+        fixture.reconciler.targets(),
+        [
+            SyncTarget::Bound("codebase".to_string()),
+            SyncTarget::Rebind("codebase".to_string()),
+            SyncTarget::Bound("codebase".to_string()),
+        ]
+    );
+}
+
+/// `index_codebase` on a refused checkout is the user's explicit request, so
+/// its first index runs at once, into the codebase it registered.
+#[tokio::test(start_paused = true)]
+async fn a_new_first_index_runs_a_refused_checkout() {
+    let mut fixture = Fixture::new([Outcome::Refused, Outcome::Complete]).await;
+    fixture.coordinator.trigger(Trigger::Startup);
+    fixture.assert_start().await;
+
+    let gate = fixture.coordinator.renew_first_index_gate().await;
+    gate.register_codebase("registered".to_string()).await;
+    fixture.assert_start().await;
+
+    assert_eq!(
+        fixture.reconciler.targets().last(),
+        Some(&SyncTarget::Bound("registered".to_string()))
+    );
+    assert!(fixture.coordinator.status().await.refusal.is_none());
 }

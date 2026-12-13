@@ -18,6 +18,7 @@ mod codebase_cache;
 mod mcp;
 mod persistence;
 mod state;
+pub(crate) use codebase_cache::uncache_checkout;
 pub use codebase_cache::{cache_codebase, uncache_codebase_id};
 pub(crate) use mcp::{McpToolConfig, ToolFilter};
 use persistence::publish_new_private;
@@ -74,6 +75,14 @@ pub struct Config {
     /// server round-trip. Keyed by the canonical (absolute) directory path.
     #[serde(default)]
     pub codebase_cache: std::collections::HashMap<String, String>,
+
+    /// The account whose codebases [`Config::codebase_cache`] names: a digest
+    /// of the server URL and the login subject. A codebase id that one account
+    /// may use is stale for another, so a login of another account clears the
+    /// cache. Missing on legacy installations and after a login whose subject
+    /// cannot be read. See [`Config::claim_codebase_cache`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codebase_cache_owner: Option<String>,
 
     /// Opt-in list of *umbrella* directories: a cached parent whose sub-repos may
     /// resolve to its codebase when they aren't indexed on their own. EMPTY BY

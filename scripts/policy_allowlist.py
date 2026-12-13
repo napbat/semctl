@@ -18,7 +18,6 @@ from __future__ import annotations
 FILE_SIZE: dict[str, int] = {
     "src/client.rs": 1003,
     "src/mcp/tests.rs": 1057,
-    "src/query/inspection.rs": 1012,
 }
 
 # Rules 3 to 5: the re-exports, as `(file, "<kind> <module>")`, where the kind

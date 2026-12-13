@@ -124,6 +124,27 @@ impl ApiFailure {
         self.response == FailureResponse::Api
     }
 
+    /// Whether the first typed error code of the response is `name`, in any
+    /// letter case.
+    pub(crate) fn has_code(&self, name: &str) -> bool {
+        self.code
+            .as_deref()
+            .is_some_and(|code| code.eq_ignore_ascii_case(name))
+    }
+
+    /// Whether the server answered that the signed-in account cannot use the
+    /// codebase: `404 CodebaseNotFound` for a codebase that does not exist for
+    /// this account, or `403 CodebaseAccessDenied` for one that the account
+    /// may not read. Both answers are definitive for this account, unlike a
+    /// gateway failure. A codebase id that another account cached gets them.
+    pub(crate) fn refuses_codebase(&self) -> bool {
+        self.is_api_response()
+            && ((self.status == StatusCode::NOT_FOUND
+                && self.has_code(guidance::CODEBASE_NOT_FOUND))
+                || (self.status == StatusCode::FORBIDDEN
+                    && self.has_code(guidance::CODEBASE_ACCESS_DENIED)))
+    }
+
     /// The delay that the response asked for before another attempt, when it
     /// gave one in seconds. The value is not bounded.
     pub(crate) fn retry_after(&self) -> Option<Duration> {

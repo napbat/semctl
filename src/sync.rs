@@ -11,6 +11,7 @@
 //! index, realtime watching, periodic re-sync) on top of this engine. This
 //! module owns the reconcile itself and nothing about when it runs.
 
+mod binding;
 pub(crate) mod blocking;
 mod cache;
 pub(crate) mod policy;
@@ -21,6 +22,7 @@ mod tests;
 mod upload;
 pub(crate) mod walker;
 
+pub(crate) use binding::{REFUSAL_RESUMES, SyncRefusal, SyncTarget, refusal};
 pub(crate) use cache::SyncCache;
 
 use std::fmt;
@@ -33,6 +35,7 @@ use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, warn};
 
 use crate::client::{Client, api};
+use binding::Binding;
 use scan::ScanResult;
 pub(crate) use upload::UploadFailure;
 
@@ -133,6 +136,10 @@ pub(crate) struct LastJob {
 /// the caller decides whether to poll it. Shared by the `semctl index` command
 /// and the `semctl mcp` startup / watch / periodic auto-index.
 ///
+/// `target` names the codebase and what the sync may do when the server
+/// refuses it (see [`SyncTarget`]). A refusal that only a person can resolve
+/// ends the sync with a [`SyncRefusal`] in the returned error.
+///
 /// Reports each scan, plan, and completed upload-batch milestone through
 /// `on_progress`. A caller that does not show progress passes a closure that
 /// ignores it.
@@ -144,6 +151,7 @@ pub(crate) struct LastJob {
 pub(crate) async fn sync_with_progress<F>(
     client: &Client,
     dir: &Path,
+    target: SyncTarget,
     cache: &Mutex<SyncCache>,
     limits: &SyncLimits,
     on_progress: F,
@@ -156,17 +164,10 @@ where
     // checkout to its worktree root so launching from `src/` cannot delete
     // everything outside `src/` from the server index.
     let dir = crate::codebase::working_copy_root(dir).await;
-    // An explicit --codebase / SEMCTX_CODEBASE indexes into that codebase;
-    // otherwise resolve the folder's Local codebase, creating it if new.
-    let codebase_id = match client.codebase_raw() {
-        Some(id) => id.to_string(),
-        None => crate::codebase::ensure(client, &dir)
-            .await
-            .context("register codebase")?,
-    };
+    let binding = Binding::resolve(client, &dir, target).await?;
     let source_id = crate::codebase::checkout_source_id(&dir).context("identify local checkout")?;
     let cache = cache.lock().await;
-    debug!(%codebase_id, dir = %dir.display(), "indexing codebase");
+    debug!(codebase_id = %binding.codebase(), dir = %dir.display(), "indexing codebase");
     on_progress(&SyncProgress::Scanning { root: dir.clone() });
 
     let ScanResult {
@@ -191,10 +192,7 @@ where
     })
     .await
     .context("validate source policy before sync")?;
-    let plan: api::SyncPlan = client
-        .post(&format!("/v1/codebases/{codebase_id}/sync"), &request)
-        .await
-        .context("sync plan")?;
+    let (codebase_id, plan) = binding.plan(client, &dir, &request).await?;
 
     // A checkout whose remote was re-pointed belongs to a different project
     // than the one it was filed under, and the server moves it rather than

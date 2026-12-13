@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 use anyhow::{Context as _, Result};
 
 use crate::client::{Client, api};
+use crate::sync::{REFUSAL_RESUMES, SyncRefusal};
 
 use super::render::{markdown_cell, markdown_code, render_fenced, source_language_hint};
 use super::source::{fetch_source, verified_local_window};
@@ -122,10 +123,13 @@ pub async fn list_codebases(client: &Client) -> Result<String, ToolError> {
     }
 }
 
+/// The binding of this session as a table. `refusal` is the refusal that
+/// stopped the automatic sync of the checkout, when one did.
 pub async fn current_context(
     client: &Client,
     watcher_active: bool,
     last_job_id: Option<&str>,
+    refusal: Option<&SyncRefusal>,
 ) -> String {
     // Status probes report what is available now, without waiting for a restore.
     let client = client.available_snapshot();
@@ -180,6 +184,15 @@ pub async fn current_context(
     if let Some(job) = last_job_id {
         writeln!(out, "| last session sync job | {} |", markdown_cell(job))
             .expect("writing to a String cannot fail");
+    }
+    if let Some(refusal) = refusal {
+        writeln!(
+            out,
+            "| sync | {} |\n| next | {} |",
+            markdown_cell(&format!("stopped, no automatic retry: {}", refusal.reason)),
+            markdown_cell(&format!("{} {REFUSAL_RESUMES}", refusal.next)),
+        )
+        .expect("writing to a String cannot fail");
     }
     if codebase != "(unbound)" {
         out.push('\n');
@@ -901,7 +914,7 @@ mod tests {
         let client = Client::for_test_server(&stub.url).with_codebase("A".into());
         let text = tokio::time::timeout(
             std::time::Duration::from_secs(3),
-            current_context(&client, false, None),
+            current_context(&client, false, None, None),
         )
         .await
         .expect("this status probe does not wait for the restore");

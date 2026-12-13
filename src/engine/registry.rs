@@ -63,6 +63,12 @@ impl CheckoutKey {
     pub(crate) fn root(&self) -> &Path {
         &self.root
     }
+
+    /// Whether the sessions of this checkout authorize with the stored login.
+    /// Only then can `semctl auth login` change the account they act as.
+    pub(crate) fn uses_stored_login(&self) -> bool {
+        self.credential_scope == CredentialScope::Stored
+    }
 }
 
 /// One session's claim on one coordinator.

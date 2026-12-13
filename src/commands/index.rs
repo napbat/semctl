@@ -17,7 +17,7 @@ use tracing::{debug, info, warn};
 use crate::cli::Cli;
 use crate::client::{self, Client, api};
 use crate::engine::scheduler::Scheduler;
-use crate::sync::{SyncLimits, SyncProgress};
+use crate::sync::{SyncLimits, SyncProgress, SyncTarget};
 
 #[derive(Debug, Args)]
 pub struct IndexArgs {
@@ -73,9 +73,20 @@ pub async fn run(args: IndexArgs, cli: &Cli) -> Result<()> {
     // One command is one process, so its scheduler is its own. It exists to
     // bound this sync's uploads with the same rule the shared engine applies.
     let limits = SyncLimits::new(Scheduler::from_environment().upload_permits());
-    let outcome =
-        crate::sync::sync_with_progress(&client, &dir, &cache, &limits, report_sync_progress)
-            .await?;
+    // An explicit --codebase / SEMCTX_CODEBASE indexes into that codebase.
+    // Otherwise this explicit request may register the folder's Local codebase.
+    let target = client.codebase_raw().map_or(SyncTarget::Register, |id| {
+        SyncTarget::Pinned(id.to_string())
+    });
+    let outcome = crate::sync::sync_with_progress(
+        &client,
+        &dir,
+        target,
+        &cache,
+        &limits,
+        report_sync_progress,
+    )
+    .await?;
     let upload_failures = outcome.upload_failures();
     if outcome.uploaded == 0 && outcome.to_delete == 0 {
         info!(codebase = %outcome.codebase_id, "up to date — nothing to upload");
