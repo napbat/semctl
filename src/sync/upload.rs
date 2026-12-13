@@ -11,12 +11,13 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
 use super::blocking::Cancellation;
 use super::scan::PreparedFile;
-use super::{SyncLimits, SyncProgress, blocking, source, walker};
+use super::{SyncLimits, SyncProgress, blocking, source};
 use crate::client::{ApiFailure, Client, api};
 
 const UPLOAD_BATCH_BYTES: usize = 4 * 1024 * 1024;
@@ -128,32 +129,43 @@ impl Files {
             // Check the live path even when the authorized content was retained.
             // A file or ancestor can become a symlink after the manifest scan.
             source::checked_path(&self.root, path)?;
-            let prepared = if let Some(prepared) = self.changed.remove(path) {
-                prepared
-            } else {
-                let content = source::read(&self.root, path, cancellation)?
-                    .with_context(|| format!("{path} became non-UTF-8 after the manifest scan"))?;
-                PreparedFile::new(content)
+            let prepared = match self.changed.remove(path) {
+                Some(prepared) => prepared,
+                None => PreparedFile::new(source::read_bytes(&self.root, path, cancellation)?),
             };
             ensure!(
                 prepared.hash == entry.hash,
                 "{path} changed after the manifest scan; retry sync"
             );
-            ensure!(
-                walker::has_uploadable_content(&prepared.content),
-                "{path} became blank after the manifest scan"
-            );
-            bytes += prepared.content.len();
-            batch.files.push(api::SyncFileContent {
-                path: path.clone(),
-                content: prepared.content,
-                hash: Some(prepared.hash),
-            });
+            let file = file_content(path.clone(), prepared);
+            bytes += file.content.len();
+            batch.files.push(file);
             batch.entries.extend(self.pending.pop_front());
         }
         cancellation.check()?;
         self.policy.verify(cancellation)?;
         Ok(batch)
+    }
+}
+
+/// The upload form of one file. The client declares the kind: text goes as
+/// itself, and other bytes go as Base64 with the kind `Binary`. The server
+/// stores the bytes and never converts them (semctx invariant 4b).
+fn file_content(path: String, prepared: PreparedFile) -> api::SyncFileContent {
+    let PreparedFile { bytes, hash } = prepared;
+    let (content, kind) = match String::from_utf8(bytes) {
+        Ok(text) if !text.contains('\0') => (text, None),
+        Ok(text) => (STANDARD.encode(text), Some(api::SyncContentKind::Binary)),
+        Err(error) => (
+            STANDARD.encode(error.into_bytes()),
+            Some(api::SyncContentKind::Binary),
+        ),
+    };
+    api::SyncFileContent {
+        path,
+        content,
+        hash: Some(hash),
+        kind,
     }
 }
 
@@ -542,7 +554,7 @@ mod tests {
             let absolute = root.join(path);
             fs::create_dir_all(absolute.parent().unwrap()).unwrap();
             fs::write(&absolute, content).unwrap();
-            let prepared = PreparedFile::new((*content).to_string());
+            let prepared = PreparedFile::new(content.as_bytes().to_vec());
             manifest.push(api::ManifestEntry {
                 path: (*path).to_string(),
                 hash: prepared.hash.clone(),
@@ -618,16 +630,37 @@ mod tests {
     }
 
     #[test]
-    fn reread_blank_content_is_rejected_before_upload() {
+    fn binary_content_uploads_as_base64_with_its_kind() {
         let temp = tempfile::tempdir().unwrap();
-        let mut files = prepare(temp.path(), &[("main.rs", "fn old() {}\n")], false);
-        fs::write(temp.path().join("main.rs"), " \n\t").unwrap();
-        assert!(files.prepare_next(&Cancellation::default()).is_err());
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let bytes = b"\x89PNG\r\n\x1a\n\0\xff".to_vec();
+        fs::write(root.join("logo.png"), &bytes).unwrap();
+        let prepared = PreparedFile::new(bytes.clone());
+        let mut files = Files::new(
+            root.clone(),
+            &["logo.png".into()],
+            vec![api::ManifestEntry {
+                path: "logo.png".into(),
+                hash: prepared.hash,
+                size: i64::try_from(bytes.len()).unwrap(),
+            }],
+            HashMap::new(),
+            super::super::policy::SourcePolicy::load(&root, &Cancellation::default()).unwrap(),
+        )
+        .unwrap();
+
+        let batch = files.prepare_next(&Cancellation::default()).unwrap();
+
+        assert_eq!(batch.files[0].kind, Some(api::SyncContentKind::Binary));
+        assert_eq!(STANDARD.decode(&batch.files[0].content).unwrap(), bytes);
     }
 
+    /// A file that becomes a link uploads the scanned bytes or fails on its
+    /// hash. A directory that becomes a link out of the checkout fails. The
+    /// upload never reads a file outside the checkout.
     #[cfg(unix)]
     #[test]
-    fn symlink_replacement_cannot_escape_the_checkout() {
+    fn symlink_replacement_never_reads_outside_the_checkout() {
         for retain in [false, true] {
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path().join("checkout");
@@ -637,8 +670,22 @@ mod tests {
             fs::write(&outside, "TEST DATA OUTSIDE CHECKOUT").unwrap();
             fs::remove_file(root.join("main.rs")).unwrap();
             std::os::unix::fs::symlink(&outside, root.join("main.rs")).unwrap();
+            match files.prepare_next(&Cancellation::default()) {
+                Ok(batch) => assert_eq!(batch.files[0].content, "fn main() {}\n"),
+                Err(error) => assert!(
+                    error.to_string().contains("changed after the manifest"),
+                    "{error:#}"
+                ),
+            }
+
+            let mut files = prepare(&root, &[("src/lib.rs", "fn lib() {}\n")], retain);
+            let elsewhere = temp.path().join("elsewhere");
+            fs::create_dir(&elsewhere).unwrap();
+            fs::write(elsewhere.join("lib.rs"), "TEST DATA OUTSIDE CHECKOUT").unwrap();
+            fs::remove_dir_all(root.join("src")).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, root.join("src")).unwrap();
             let error = files.prepare_next(&Cancellation::default()).unwrap_err();
-            assert!(error.to_string().contains("escapes its root"));
+            assert!(error.to_string().contains("escapes its root"), "{error:#}");
         }
     }
 

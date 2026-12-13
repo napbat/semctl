@@ -1,11 +1,12 @@
 //! File-sync engine shared by the `semctl index` command and the `semctl mcp`
 //! auto-index (startup / watch / periodic).
 //!
-//! Walks a directory with [`walker`] (gitignore-aware, exclude-glob backstop,
-//! `.git` skipped), sends a manifest the server diffs against what it holds, then
-//! uploads only the changed files. Every candidate is read and hashed on each
-//! scan. A [`SyncCache`] reuses content-filter decisions only after an exact
-//! content hash match. Restored timestamps cannot hide changed bytes.
+//! Walks a directory with [`walker`] (Git's view of a checkout, or the source
+//! policy of a folder), sends a manifest the server diffs against what it
+//! holds, then uploads only the changed files. Every candidate is read and
+//! hashed on each scan. A [`SyncCache`] keeps the hashes of the last scan, so
+//! only new or changed content is retained for upload. Restored timestamps
+//! cannot hide changed bytes.
 //!
 //! [`crate::engine::coordinator`] drives the auto-index lifecycle (startup
 //! index, realtime watching, periodic re-sync) on top of this engine. This
@@ -113,7 +114,7 @@ impl fmt::Display for SyncProgress {
                 cached_files,
             } => write!(
                 formatter,
-                "scanned {files} files ({cached_files} filter decisions reused) — checking for changes"
+                "scanned {files} files ({cached_files} unchanged) — checking for changes"
             ),
             Self::Uploading {
                 uploaded_files,
@@ -170,12 +171,17 @@ where
     debug!(codebase_id = %binding.codebase(), dir = %dir.display(), "indexing codebase");
     on_progress(&SyncProgress::Scanning { root: dir.clone() });
 
+    let uploads = if client.supports(api::CAPABILITY_BINARY_CONTENT).await {
+        scan::Uploads::TextAndBinary
+    } else {
+        scan::Uploads::Text
+    };
     let ScanResult {
         manifest,
         changed,
         cached_files,
         policy,
-    } = scan::run(dir.clone(), source_id.clone(), &cache).await?;
+    } = scan::run(dir.clone(), source_id.clone(), &cache, uploads).await?;
     on_progress(&SyncProgress::Planning {
         files: manifest.len(),
         cached_files,

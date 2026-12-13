@@ -1,4 +1,5 @@
 use super::*;
+use crate::sync::tests::git;
 
 #[test]
 fn changed_or_new_rules_invalidate_a_loaded_policy() {
@@ -32,12 +33,12 @@ fn custom_rule_precedence_and_nested_whitelists_match_the_walker() {
     assert!(!policy.includes(&child.join("other.txt"), false));
     assert!(
         policy
-            .event_is_relevant(&child.join("allowed.txt"), false, &cancellation)
+            .any_relevant(&[child.join("allowed.txt")], &cancellation)
             .unwrap()
     );
     assert!(
         !policy
-            .event_is_relevant(&child.join("other.txt"), false, &cancellation)
+            .any_relevant(&[child.join("other.txt")], &cancellation)
             .unwrap()
     );
 }
@@ -91,7 +92,7 @@ fn policy_preserves_ignore_precedence_across_nested_repositories() {
     expected.sort();
     let actual = crate::sync::walker::walk(
         root,
-        &crate::sync::walker::WalkOptions::default(),
+        crate::sync::walker::WalkOptions::default(),
         &Cancellation::default(),
     )
     .unwrap();
@@ -111,7 +112,7 @@ fn ignored_directory_rules_are_not_loaded() {
     fs::write(directory.path().join("main.rs"), "fn main() {}\n").unwrap();
     let walk = crate::sync::walker::walk(
         directory.path(),
-        &crate::sync::walker::WalkOptions::default(),
+        crate::sync::walker::WalkOptions::default(),
         &Cancellation::default(),
     )
     .unwrap();
@@ -141,12 +142,12 @@ fn explicit_whitelists_cannot_expose_private_recovery_files() {
     let mut policy = SourcePolicy::load(directory.path(), &cancellation).unwrap();
     assert!(
         !policy
-            .event_is_relevant(&recovery.join("preimage"), false, &cancellation)
+            .any_relevant(&[recovery.join("preimage")], &cancellation)
             .unwrap()
     );
     let walk = crate::sync::walker::walk(
         directory.path(),
-        &crate::sync::walker::WalkOptions::default(),
+        crate::sync::walker::WalkOptions::default(),
         &cancellation,
     )
     .unwrap();
@@ -250,7 +251,7 @@ fn a_checkout_walk_skips_nested_repositories_and_worktrees() {
     for root in [plain, canonical.as_path()] {
         let walk = crate::sync::walker::walk(
             root,
-            &crate::sync::walker::WalkOptions::default(),
+            crate::sync::walker::WalkOptions::default(),
             &cancellation,
         )
         .unwrap();
@@ -274,12 +275,44 @@ fn a_checkout_walk_skips_nested_repositories_and_worktrees() {
         ] {
             assert_eq!(
                 policy
-                    .event_is_relevant(Path::new(name), false, &cancellation)
+                    .any_relevant(&[PathBuf::from(name)], &cancellation)
                     .unwrap(),
                 relevant,
                 "{name} under {}",
                 root.display()
             );
         }
+    }
+}
+
+/// A notification is relevant when its file is in Git's view of the working
+/// tree, so the watch and the manifest agree: a tracked file counts whatever
+/// exclusion matches it, and an ignored untracked file does not.
+#[test]
+fn checkout_events_follow_the_git_file_listing() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(directory.path()).unwrap();
+    git(&root, &["init", "--quiet"]);
+    fs::write(root.join(".gitignore"), "*.log\nbuild/\n").unwrap();
+    fs::write(root.join("tracked.log"), "tracked\n").unwrap();
+    git(&root, &["add", "--force", ".gitignore", "tracked.log"]);
+    fs::create_dir(root.join("nested")).unwrap();
+    git(&root.join("nested"), &["init", "--quiet"]);
+    let cancellation = Cancellation::default();
+    let mut policy = SourcePolicy::load(&root, &cancellation).unwrap();
+    for (paths, relevant) in [
+        (&["tracked.log"][..], true),
+        (&["build/out.txt", "debug.log"], false),
+        (&["debug.log", "src/new.rs"], true),
+        (&[".env"], true),
+        (&["nested/lib.rs"], false),
+        (&[".git/index"], false),
+    ] {
+        let events: Vec<_> = paths.iter().map(|path| root.join(path)).collect();
+        assert_eq!(
+            policy.any_relevant(&events, &cancellation).unwrap(),
+            relevant,
+            "{paths:?}"
+        );
     }
 }

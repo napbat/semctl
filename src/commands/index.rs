@@ -67,8 +67,9 @@ pub async fn run(args: IndexArgs, cli: &Cli) -> Result<()> {
     let dir = std::fs::canonicalize(&args.path)
         .with_context(|| format!("resolve path {}", args.path.display()))?;
 
-    // Persist hashes and filter decisions. Every scan verifies current bytes
-    // before reusing a decision. Source contents are not cached on disk.
+    // Persist the content hashes of the last scan. Every scan hashes current
+    // bytes before it calls a file unchanged. Source contents are not cached
+    // on disk.
     let cache = Mutex::new(crate::sync::SyncCache::persistent());
     // One command is one process, so its scheduler is its own. It exists to
     // bound this sync's uploads with the same rule the shared engine applies.

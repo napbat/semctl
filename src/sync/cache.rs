@@ -1,4 +1,4 @@
-//! Content-verified filter decisions for complete checkout scans.
+//! Content hashes of the files of the last complete checkout scan.
 
 use std::collections::HashMap;
 use std::fs;
@@ -11,13 +11,12 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use tracing::{debug, warn};
 
-const SYNC_CACHE_FORMAT_VERSION: u32 = 4;
+const SYNC_CACHE_FORMAT_VERSION: u32 = 5;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub(super) struct CachedContent {
+    /// The hash of the bytes that the last scan read.
     pub(super) hash: String,
-    /// The content policy was evaluated on bytes with this exact hash.
-    pub(super) indexable: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -32,9 +31,10 @@ struct StoredSyncCacheView<'a> {
     files: &'a HashMap<String, CachedContent>,
 }
 
-/// Cache of content-filter decisions. Every scan reads and hashes current bytes
-/// before reusing a decision. File metadata cannot prove content equality after
-/// a restore or an edit that preserves timestamps. Source is never persisted.
+/// Cache of the content hashes of the last scan. Every scan reads and hashes
+/// current bytes before it calls a file unchanged. File metadata cannot prove
+/// content equality after a restore or an edit that preserves timestamps.
+/// Source is never persisted.
 ///
 /// The caller wraps it in a [`Mutex`], which doubles as the lock that serializes
 /// concurrent syncs (startup vs watch vs periodic) to a single codebase.
@@ -54,10 +54,10 @@ pub(super) struct CacheState {
 }
 
 impl SyncCache {
-    /// The indexable files of the last scan whose file name is `file_name`,
-    /// at most `limit` of them, in path order. `None` when no scan has filled
-    /// the cache yet, or when a scan holds it now: the caller then cannot
-    /// tell "no such file" from "not known yet".
+    /// The files of the last scan whose file name is `file_name`, at most
+    /// `limit` of them, in path order. `None` when no scan has filled the
+    /// cache yet, or when a scan holds it now: the caller then cannot tell
+    /// "no such file" from "not known yet".
     pub(crate) fn indexable_named(&self, file_name: &str, limit: usize) -> Option<Vec<String>> {
         let state = self.state.try_lock().ok()?;
         if state.files.is_empty() {
@@ -65,11 +65,9 @@ impl SyncCache {
         }
         let mut paths: Vec<String> = state
             .files
-            .iter()
-            .filter(|(path, content)| {
-                content.indexable && path.rsplit('/').next() == Some(file_name)
-            })
-            .map(|(path, _)| path.clone())
+            .keys()
+            .filter(|path| path.rsplit('/').next() == Some(file_name))
+            .cloned()
             .collect();
         paths.sort_unstable();
         paths.truncate(limit);
@@ -77,7 +75,7 @@ impl SyncCache {
     }
 
     /// Create a cache that survives separate CLI processes. Cache failures only
-    /// cost performance: indexing evaluates the content filters again.
+    /// cost performance: indexing retains the content of every file again.
     #[must_use]
     pub fn persistent() -> Self {
         Self {
@@ -101,7 +99,7 @@ impl CacheState {
         let path = match crate::config::sync_cache_dir() {
             Ok(dir) => dir.join(format!("{source_id}.json")),
             Err(error) => {
-                warn!(%error, "sync cache unavailable; evaluating all content filters");
+                warn!(%error, "sync cache unavailable; retaining the content of every file");
                 return;
             }
         };
@@ -166,24 +164,22 @@ fn write_persistent_cache(path: &Path, files: &HashMap<String, CachedContent>) -
 mod tests {
     use super::*;
 
-    fn decision() -> CachedContent {
+    fn stamp() -> CachedContent {
         CachedContent {
             hash: "abc123".to_string(),
-            indexable: true,
         }
     }
 
     #[test]
-    fn persistent_cache_round_trips_content_decisions() {
+    fn persistent_cache_round_trips_content_hashes() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("sync-cache").join("cache.json");
         let files = HashMap::from([
-            ("src/main.rs".to_string(), decision()),
+            ("src/main.rs".to_string(), stamp()),
             (
                 "generated.rs".to_string(),
                 CachedContent {
-                    hash: "excluded".into(),
-                    indexable: false,
+                    hash: "def456".into(),
                 },
             ),
         ]);
@@ -194,25 +190,13 @@ mod tests {
     }
 
     #[test]
-    fn indexable_files_are_found_by_file_name_in_path_order() {
+    fn scanned_files_are_found_by_file_name_in_path_order() {
         let cache = SyncCache::default();
         assert_eq!(cache.indexable_named("lib.rs", 8), None, "no scan yet");
         {
             let mut state = cache.state.try_lock().expect("an idle cache");
-            for (path, indexable) in [
-                ("z/lib.rs", true),
-                ("a/lib.rs", true),
-                ("generated/lib.rs", false),
-                ("src/mylib.rs", true),
-                ("lib.rs", true),
-            ] {
-                state.files.insert(
-                    path.to_string(),
-                    CachedContent {
-                        hash: "h".into(),
-                        indexable,
-                    },
-                );
+            for path in ["z/lib.rs", "a/lib.rs", "src/mylib.rs", "lib.rs"] {
+                state.files.insert(path.to_string(), stamp());
             }
         }
 
@@ -233,7 +217,7 @@ mod tests {
         let path = temp.path().join("cache.json");
         let stale = StoredSyncCache {
             format_version: SYNC_CACHE_FORMAT_VERSION + 1,
-            files: HashMap::from([("src/main.rs".to_string(), decision())]),
+            files: HashMap::from([("src/main.rs".to_string(), stamp())]),
         };
         fs::write(&path, serde_json::to_vec(&stale).unwrap()).unwrap();
 

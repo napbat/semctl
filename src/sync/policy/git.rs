@@ -1,10 +1,12 @@
-//! Checked Git configuration and worktree policy discovery.
+//! Checked Git configuration, worktree policy discovery, and Git's view of the
+//! files of a working tree.
 
+use std::collections::HashSet;
 use std::ffi::OsStr;
 #[cfg(unix)]
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -109,6 +111,8 @@ fn query(
     let Some((status, listed)) = run_git(
         directory,
         &["config", "--null", "--show-origin", "--list", "--includes"],
+        None,
+        &CONFIGURATION_QUERY,
         cancellation,
     )?
     else {
@@ -134,6 +138,8 @@ fn query(
     let (_, excludes) = run_git(
         directory,
         &["config", "--null", "--path", "--get", "core.excludesfile"],
+        None,
+        &CONFIGURATION_QUERY,
         cancellation,
     )?
     .context("Git became unavailable while reading source policy")?;
@@ -296,22 +302,124 @@ impl Drop for GitChild {
     }
 }
 
+/// The limits of one Git query: the bytes of its output and its run time.
+struct QueryBounds {
+    output_bytes: u64,
+    timeout: Duration,
+}
+
+/// A configuration query prints a few kilobytes and finishes at once. The
+/// limits only stop a Git process that hangs or prints without end.
+const CONFIGURATION_QUERY: QueryBounds = QueryBounds {
+    output_bytes: 16 * 1024 * 1024,
+    timeout: Duration::from_secs(10),
+};
+
+/// A file listing prints one line for each file of the working tree, and an
+/// untracked tree can take Git some time to read. The output limit admits a
+/// tree of more than a million files with long paths.
+const LISTING_QUERY: QueryBounds = QueryBounds {
+    output_bytes: 256 * 1024 * 1024,
+    timeout: Duration::from_secs(120),
+};
+
+/// The files of Git's view of the working tree below `root`: every tracked
+/// file, and every untracked file that no Git exclusion matches. The paths are
+/// relative to `root` and end with a NUL byte. Git lists an untracked nested
+/// repository as one directory path with a trailing slash, and a tracked file
+/// once for each unmerged stage.
+pub(super) fn list_files(root: &Path, cancellation: &Cancellation) -> Result<Vec<u8>> {
+    let (status, listed) = run_git(
+        root,
+        &[
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ],
+        None,
+        &LISTING_QUERY,
+        cancellation,
+    )?
+    .context("Git is required to list the files of a checkout")?;
+    ensure!(
+        status == 0,
+        "Git could not list checkout files (exit {status})"
+    );
+    Ok(listed)
+}
+
+/// The paths of `paths`, relative to `root`, that a Git exclusion matches.
+/// Git never reports a tracked path, because exclusions do not apply to it.
+pub(super) fn ignored(
+    root: &Path,
+    paths: &[String],
+    cancellation: &Cancellation,
+) -> Result<HashSet<String>> {
+    let mut input = Vec::new();
+    for path in paths {
+        input.extend_from_slice(path.as_bytes());
+        input.push(0);
+    }
+    let (_, output) = run_git(
+        root,
+        &["check-ignore", "-z", "--stdin"],
+        Some(&input),
+        &LISTING_QUERY,
+        cancellation,
+    )?
+    .context("Git is required to match checkout exclusions")?;
+    output
+        .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty())
+        .map(|path| {
+            std::str::from_utf8(path)
+                .map(str::to_string)
+                .context("Git returned an excluded path that is not UTF-8")
+        })
+        .collect()
+}
+
+/// Run one Git query in `directory`. `None` means that no Git executable is
+/// installed. Exit status 1 is an answer, such as "no match"; a higher status
+/// is a failure.
 fn run_git(
     directory: &Path,
     args: &[&str],
+    input: Option<&[u8]>,
+    bounds: &QueryBounds,
     cancellation: &Cancellation,
 ) -> Result<Option<(i32, Vec<u8>)>> {
     let mut command = Command::new(OsStr::new("git"));
     command.arg("-C").arg(directory).args(args);
-    run_git_command(command, cancellation)
+    run_git_command(command, input, bounds, cancellation)
 }
 
 fn run_git_command(
     mut command: Command,
+    input: Option<&[u8]>,
+    bounds: &QueryBounds,
     cancellation: &Cancellation,
 ) -> Result<Option<(i32, Vec<u8>)>> {
     cancellation.check()?;
     let capture = Capture::new()?;
+    // Disk handles avoid the Git for Windows anonymous-pipe startup hang, for
+    // the input as for the output. The request file lives until the child ends.
+    let request = input
+        .map(|bytes| -> Result<Capture> {
+            let mut request = Capture::new()?;
+            request
+                .file
+                .write_all(bytes)
+                .context("write Git query input")?;
+            Ok(request)
+        })
+        .transpose()?;
+    let stdin = match &request {
+        Some(request) => Stdio::from(File::open(&request.path).context("open Git query input")?),
+        None => Stdio::null(),
+    };
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -320,52 +428,45 @@ fn run_git_command(
         command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
     }
     command
-        .stdin(Stdio::null())
-        // A disk handle avoids the Git for Windows anonymous-pipe startup hang.
+        .stdin(stdin)
         .stdout(capture.file.try_clone()?)
         .stderr(Stdio::null());
     let child = match command.spawn() {
         Ok(child) => child,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error).context("start Git source policy query"),
+        Err(error) => return Err(error).context("start Git query"),
     };
     let mut child = GitChild(child);
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + bounds.timeout;
     let status = loop {
         cancellation.check()?;
-        if let Some(status) = child
-            .0
-            .try_wait()
-            .context("wait for Git source policy query")?
-        {
+        if let Some(status) = child.0.try_wait().context("wait for Git query")? {
             break status;
         }
-        ensure!(
-            Instant::now() < deadline,
-            "Git source policy query timed out"
-        );
+        ensure!(Instant::now() < deadline, "Git query timed out");
         std::thread::sleep(Duration::from_millis(5));
     };
-    let status = status
-        .code()
-        .context("Git source policy query was interrupted")?;
+    let status = status.code().context("Git query was interrupted")?;
     ensure!(
         status == 0 || status == 1,
-        "Git could not read source policy configuration (exit {status})"
+        "Git query failed (exit {status})"
     );
-    let output = File::open(&capture.path).context("read Git source policy response")?;
+    let output = File::open(&capture.path).context("read Git query response")?;
     let mut bytes = Vec::new();
-    output.take(16 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
+    output
+        .take(bounds.output_bytes + 1)
+        .read_to_end(&mut bytes)?;
     ensure!(
-        bytes.len() <= 16 * 1024 * 1024,
-        "Git source policy configuration exceeds 16 MiB"
+        u64::try_from(bytes.len()).unwrap_or(u64::MAX) <= bounds.output_bytes,
+        "Git query response exceeds {} bytes",
+        bounds.output_bytes
     );
     Ok(Some((status, bytes)))
 }
 
 #[cfg(all(test, windows))]
 mod tests {
-    use super::{Cancellation, Command, run_git_command};
+    use super::{CONFIGURATION_QUERY, Cancellation, Command, run_git_command};
 
     #[test]
     fn git_policy_query_does_not_allocate_a_console() {
@@ -377,9 +478,14 @@ mod tests {
                 "--nocapture",
             ])
             .env("SEMCTL_TEST_GIT_CONSOLE", "1");
-        let (status, output) = run_git_command(command, &Cancellation::default())
-            .unwrap()
-            .expect("console probe is available");
+        let (status, output) = run_git_command(
+            command,
+            None,
+            &CONFIGURATION_QUERY,
+            &Cancellation::default(),
+        )
+        .unwrap()
+        .expect("console probe is available");
         assert_eq!(
             status,
             0,

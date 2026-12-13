@@ -1,8 +1,21 @@
-//! The text and the wire shape of a sync milestone.
+//! The text and the wire shape of a sync milestone, and the Git fixtures of
+//! the sync tests.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::SyncProgress;
+
+/// Run `git` in `root` and return its output. A failure fails the test.
+pub(super) fn git(root: &Path, args: &[&str]) -> Vec<u8> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .output()
+        .expect("run git");
+    assert!(output.status.success(), "git {args:?}: {output:?}");
+    output.stdout
+}
 
 /// `semctl index`, `sync_status`, and `semctl daemon status` all show this
 /// text, so one test pins every milestone.
@@ -21,7 +34,7 @@ fn each_milestone_has_one_plain_line() {
                 files: 80,
                 cached_files: 73,
             },
-            "scanned 80 files (73 filter decisions reused) — checking for changes",
+            "scanned 80 files (73 unchanged) — checking for changes",
         ),
         (
             SyncProgress::Uploading {

@@ -676,6 +676,11 @@ pub const CAPABILITY_CODEBASE_VERSIONS: &str = "codebase-versions";
 /// cloned into a directory of the same name.
 pub const CAPABILITY_PROJECT_KEYS: &str = "project-keys";
 
+/// The server takes binary file content in a sync upload: a file with the
+/// kind `Binary` carries the Base64 of its bytes. An older server stores every
+/// upload as text, so against it the client offers no binary file.
+pub const CAPABILITY_BINARY_CONTENT: &str = "binary-content";
+
 /// `POST /v1/codebases` body. `sourceKind` and `visibility` are omitted on
 /// purpose — the server defaults them to `Local` / `Personal`, exactly what
 /// a locally-indexed working copy should be. `vcs` is sent only for a git
@@ -776,11 +781,25 @@ pub struct SyncPlan {
 #[serde(rename_all = "camelCase")]
 pub struct SyncFileContent {
     pub path: String,
+    /// The text of the file, or the Base64 of its bytes when `kind` is
+    /// [`SyncContentKind::Binary`].
     pub content: String,
     /// The content's manifest hash. Lets a later sync plan see the path is
     /// already staged server-side and skip re-requesting its content.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hash: Option<String>,
+    /// Absent for text, which keeps the request of a text upload as an older
+    /// server reads it. Only a server with [`CAPABILITY_BINARY_CONTENT`] reads
+    /// the field.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<SyncContentKind>,
+}
+
+/// The kind of the content of one uploaded file, as the client declares it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum SyncContentKind {
+    /// Bytes that are not text: not UTF-8, or with a NUL byte.
+    Binary,
 }
 
 /// `PUT /v1/codebases/{id}/sync/{jobId}` body — content for the changed paths.

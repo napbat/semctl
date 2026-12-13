@@ -1,8 +1,12 @@
 //! One checked source policy for manifest walks and filesystem notifications.
 //!
-//! Rule bytes are compiled once through `ignore`'s public matcher. Filesystem
-//! errors are never converted into empty rules. The snapshot records absent
-//! rules too, so creating, replacing, or removing a rule during a scan aborts it.
+//! In a Git checkout, Git decides the file set: the walk lists it with
+//! `git ls-files`, and a notification asks `git check-ignore`. The policy then
+//! only finds nested repositories and observes the Git files outside the
+//! working tree. In a folder, rule bytes are compiled once through `ignore`'s
+//! public matcher. Filesystem errors are never converted into empty rules. The
+//! snapshot records absent rules too, so creating, replacing, or removing a
+//! rule during a scan aborts it.
 
 mod git;
 
@@ -148,15 +152,29 @@ struct DirectoryRules {
     global: Option<Gitignore>,
 }
 
+impl DirectoryRules {
+    /// A directory of a checkout: Git applies its rules.
+    fn checkout() -> Self {
+        Self {
+            custom: Gitignore::empty(),
+            ignore: Gitignore::empty(),
+            gitignore: Gitignore::empty(),
+            exclude: Gitignore::empty(),
+            global: None,
+        }
+    }
+}
+
 pub(crate) struct SourcePolicy {
     root: PathBuf,
     sources: Sources,
     directories: BTreeMap<PathBuf, DirectoryRules>,
     configurations: BTreeMap<PathBuf, git::Configuration>,
     global: Gitignore,
-    /// Whether the root lies in a Git working tree. Only then is a nested
-    /// repository another checkout: a plain folder that holds several
-    /// repositories (an umbrella) indexes all of them.
+    /// Whether the root lies in a Git working tree. Then Git decides the files
+    /// of the manifest, and a nested repository is another checkout. A plain
+    /// folder that holds several repositories (an umbrella) indexes all of
+    /// them with the rules of this policy.
     checkout: bool,
     /// Directories below the root that hold their own `.git` entry while the
     /// root is a checkout. Git does not descend into them, and neither does
@@ -168,6 +186,33 @@ impl SourcePolicy {
     pub(crate) fn load(root: &Path, cancellation: &Cancellation) -> Result<Self> {
         let mut sources = Sources::default();
         let configuration = git::Configuration::load(root, &mut sources, cancellation)?;
+        let ancestors: Vec<_> = root.ancestors().map(Path::to_path_buf).collect();
+        // The closest repository that holds the root is the checkout.
+        let mut repository = None;
+        for directory in ancestors.iter().rev() {
+            cancellation.check()?;
+            if let Some(common) = git::common_directory(directory, &mut sources)? {
+                repository = Some(common);
+            }
+        }
+        if let Some(common) = repository {
+            // Git applies its exclusions itself. Observe the files outside the
+            // working tree so that a change wakes the scanner and fails a scan
+            // that it overlaps.
+            sources.read(&common.join("info/exclude"))?;
+            if let Some(excludes) = &configuration.excludes {
+                sources.read(excludes)?;
+            }
+            return Ok(Self {
+                root: root.to_path_buf(),
+                sources,
+                directories: BTreeMap::new(),
+                configurations: BTreeMap::from([(root.to_path_buf(), configuration)]),
+                global: Gitignore::empty(),
+                checkout: true,
+                nested: BTreeSet::new(),
+            });
+        }
         let global = sources.rules(root, configuration.excludes.iter().cloned())?;
         let mut policy = Self {
             root: root.to_path_buf(),
@@ -178,37 +223,38 @@ impl SourcePolicy {
             checkout: false,
             nested: BTreeSet::new(),
         };
-        let ancestors: Vec<_> = root.ancestors().map(Path::to_path_buf).collect();
-        let mut checkout = false;
         for directory in ancestors.iter().rev() {
-            checkout |= policy.load_directory(directory, cancellation)?;
+            policy.load_directory(directory, cancellation)?;
         }
-        policy.checkout = checkout;
         Ok(policy)
     }
 
-    /// Load the rules of `directory`. Returns whether it holds a `.git` entry.
+    /// Whether Git decides the files of the manifest. See [`Self::checkout_files`].
+    pub(super) fn is_checkout(&self) -> bool {
+        self.checkout
+    }
+
+    /// Load the rules of `directory`. In a checkout, only find out whether it
+    /// is a nested repository: Git applies the rules.
     pub(super) fn load_directory(
         &mut self,
         directory: &Path,
         cancellation: &Cancellation,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         cancellation.check()?;
-        if self.nested.contains(directory) {
-            return Ok(true);
-        }
-        if let Some(rules) = self.directories.get(directory) {
-            return Ok(rules.global.is_some());
+        if self.nested.contains(directory) || self.directories.contains_key(directory) {
+            return Ok(());
         }
         let git_dir = git::common_directory(directory, &mut self.sources)?;
-        if git_dir.is_some()
-            && self.checkout
-            && directory != self.root
-            && directory.starts_with(&self.root)
-        {
-            // Another checkout: none of its rules or files apply.
-            self.nested.insert(directory.to_path_buf());
-            return Ok(true);
+        if self.checkout {
+            if git_dir.is_some() && directory != self.root && directory.starts_with(&self.root) {
+                // Another checkout: none of its files apply.
+                self.nested.insert(directory.to_path_buf());
+            } else {
+                self.directories
+                    .insert(directory.to_path_buf(), DirectoryRules::checkout());
+            }
+            return Ok(());
         }
         let custom = self.sources.rules(
             directory,
@@ -218,7 +264,6 @@ impl SourcePolicy {
         let gitignore = self
             .sources
             .rules(directory, [directory.join(".gitignore")])?;
-        let repository = git_dir.is_some();
         let (exclude, global) = if let Some(git_dir) = git_dir {
             let exclude = self
                 .sources
@@ -247,7 +292,53 @@ impl SourcePolicy {
                 global,
             },
         );
-        Ok(repository)
+        Ok(())
+    }
+
+    /// The files of Git's view of the working tree below the root: every
+    /// tracked file, whatever exclusion matches it, and every untracked file
+    /// that no Git exclusion matches. Files of nested repositories and private
+    /// paths are left out. A path that is not UTF-8 is left out too, as the
+    /// server pull of a commit leaves it out. The paths are relative, with
+    /// forward slashes, sorted, and unique. Only for a checkout.
+    pub(super) fn checkout_files(&mut self, cancellation: &Cancellation) -> Result<Vec<String>> {
+        let listed = git::list_files(&self.root, cancellation)?;
+        let mut files = Vec::new();
+        for path in listed.split(|byte| *byte == 0) {
+            cancellation.check()?;
+            // Git lists an untracked nested repository as a directory.
+            let Ok(path) = std::str::from_utf8(path) else {
+                continue;
+            };
+            if path.is_empty() || path.ends_with('/') || !self.in_checkout(path, cancellation)? {
+                continue;
+            }
+            files.push(path.to_string());
+        }
+        // Git lists an unmerged file once for each stage.
+        files.sort_unstable();
+        files.dedup();
+        Ok(files)
+    }
+
+    /// Whether the relative `path` can belong to this checkout: it is not in
+    /// Git's own data or in a nested repository, and it is not private.
+    fn in_checkout(&mut self, path: &str, cancellation: &Cancellation) -> Result<bool> {
+        let path = Path::new(path);
+        if is_private_path(path) || path.components().any(|part| part.as_os_str() == ".git") {
+            return Ok(false);
+        }
+        let mut directory = self.root.clone();
+        if let Some(parent) = path.parent() {
+            for component in parent.components() {
+                directory.push(component);
+                self.load_directory(&directory, cancellation)?;
+                if self.nested.contains(&directory) {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
     }
 
     /// Match precedence follows `ignore`: custom rules, `.ignore`, `.gitignore`,
@@ -299,29 +390,67 @@ impl SourcePolicy {
             .is_some_and(|name| name.as_encoded_bytes().starts_with(b"."))
     }
 
-    /// Events use the same rules as the scan. A changed rule always wakes the
-    /// scanner, even if that rule file is itself excluded from the manifest.
-    pub(crate) fn event_is_relevant(
+    /// Whether any of `paths` can change the manifest. Notifications use the
+    /// same file set as the scan: Git's view in a checkout, and the rules of
+    /// this policy in a folder. A changed rule always wakes the scanner, even
+    /// if that rule file is itself excluded from the manifest.
+    pub(crate) fn any_relevant(
         &mut self,
-        path: &Path,
+        paths: &[PathBuf],
+        cancellation: &Cancellation,
+    ) -> Result<bool> {
+        let observed: Vec<_> = self.observed_sources().collect();
+        let mut unmatched = Vec::new();
+        for path in paths {
+            let absolute = self.root.join(path);
+            let path = absolute.as_path();
+            if is_private_path(path) {
+                continue;
+            }
+            if observed
+                .iter()
+                .any(|source| source == path || source.starts_with(path))
+                || is_rule_path(path)
+            {
+                return Ok(true);
+            }
+            let Ok(relative) = path.strip_prefix(&self.root) else {
+                continue;
+            };
+            if !self.checkout {
+                if self.folder_includes(relative, path.is_dir(), cancellation)? {
+                    return Ok(true);
+                }
+                continue;
+            }
+            // A path that is not UTF-8 is never in a checkout manifest.
+            let Some(relative) = relative.to_str() else {
+                continue;
+            };
+            if relative.is_empty() {
+                return Ok(true);
+            }
+            let relative = relative.replace('\\', "/");
+            if self.in_checkout(&relative, cancellation)? {
+                unmatched.push(relative);
+            }
+        }
+        if unmatched.is_empty() {
+            return Ok(false);
+        }
+        // One Git query for the batch: a build that writes many ignored files
+        // costs one process, not one for each file.
+        let ignored = git::ignored(&self.root, &unmatched, cancellation)?;
+        Ok(unmatched.iter().any(|path| !ignored.contains(path)))
+    }
+
+    /// Whether the rules of a folder (not a checkout) include `relative`.
+    fn folder_includes(
+        &mut self,
+        relative: &Path,
         is_dir: bool,
         cancellation: &Cancellation,
     ) -> Result<bool> {
-        let absolute = self.root.join(path);
-        let path = absolute.as_path();
-        if is_private_path(path) {
-            return Ok(false);
-        }
-        if self
-            .observed_sources()
-            .any(|source| source == path || source.starts_with(path))
-            || is_rule_path(path)
-        {
-            return Ok(true);
-        }
-        let Ok(relative) = path.strip_prefix(&self.root) else {
-            return Ok(false);
-        };
         let mut directory = self.root.clone();
         if let Some(parent) = relative.parent() {
             for component in parent.components() {
@@ -332,7 +461,7 @@ impl SourcePolicy {
                 self.load_directory(&directory, cancellation)?;
             }
         }
-        Ok(self.includes(path, is_dir))
+        Ok(self.includes(&self.root.join(relative), is_dir))
     }
 
     pub(super) fn verify(&self, cancellation: &Cancellation) -> Result<()> {
