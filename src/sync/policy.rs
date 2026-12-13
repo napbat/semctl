@@ -6,7 +6,7 @@
 
 mod git;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -154,6 +154,14 @@ pub(crate) struct SourcePolicy {
     directories: BTreeMap<PathBuf, DirectoryRules>,
     configurations: BTreeMap<PathBuf, git::Configuration>,
     global: Gitignore,
+    /// Whether the root lies in a Git working tree. Only then is a nested
+    /// repository another checkout: a plain folder that holds several
+    /// repositories (an umbrella) indexes all of them.
+    checkout: bool,
+    /// Directories below the root that hold their own `.git` entry while the
+    /// root is a checkout. Git does not descend into them, and neither does
+    /// the manifest: their files belong to another checkout.
+    nested: BTreeSet<PathBuf>,
 }
 
 impl SourcePolicy {
@@ -167,22 +175,40 @@ impl SourcePolicy {
             directories: BTreeMap::new(),
             configurations: BTreeMap::from([(root.to_path_buf(), configuration)]),
             global,
+            checkout: false,
+            nested: BTreeSet::new(),
         };
         let ancestors: Vec<_> = root.ancestors().map(Path::to_path_buf).collect();
+        let mut checkout = false;
         for directory in ancestors.iter().rev() {
-            policy.load_directory(directory, cancellation)?;
+            checkout |= policy.load_directory(directory, cancellation)?;
         }
+        policy.checkout = checkout;
         Ok(policy)
     }
 
+    /// Load the rules of `directory`. Returns whether it holds a `.git` entry.
     pub(super) fn load_directory(
         &mut self,
         directory: &Path,
         cancellation: &Cancellation,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         cancellation.check()?;
-        if self.directories.contains_key(directory) {
-            return Ok(());
+        if self.nested.contains(directory) {
+            return Ok(true);
+        }
+        if let Some(rules) = self.directories.get(directory) {
+            return Ok(rules.global.is_some());
+        }
+        let git_dir = git::common_directory(directory, &mut self.sources)?;
+        if git_dir.is_some()
+            && self.checkout
+            && directory != self.root
+            && directory.starts_with(&self.root)
+        {
+            // Another checkout: none of its rules or files apply.
+            self.nested.insert(directory.to_path_buf());
+            return Ok(true);
         }
         let custom = self.sources.rules(
             directory,
@@ -192,7 +218,7 @@ impl SourcePolicy {
         let gitignore = self
             .sources
             .rules(directory, [directory.join(".gitignore")])?;
-        let git_dir = git::common_directory(directory, &mut self.sources)?;
+        let repository = git_dir.is_some();
         let (exclude, global) = if let Some(git_dir) = git_dir {
             let exclude = self
                 .sources
@@ -221,7 +247,7 @@ impl SourcePolicy {
                 global,
             },
         );
-        Ok(())
+        Ok(repository)
     }
 
     /// Match precedence follows `ignore`: custom rules, `.ignore`, `.gitignore`,
@@ -234,6 +260,12 @@ impl SourcePolicy {
         if path
             .strip_prefix(&self.root)
             .is_ok_and(|relative| relative.components().any(|part| part.as_os_str() == ".git"))
+        {
+            return false;
+        }
+        if path
+            .ancestors()
+            .any(|directory| self.nested.contains(directory))
         {
             return false;
         }

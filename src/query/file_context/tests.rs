@@ -4,7 +4,7 @@
 
 use serde_json::{Value, json};
 
-use super::{FileContextRequest, MAX_OUTLINE_ROWS, MAX_TARGETS, file_context};
+use super::{FileContextRequest, MAX_OUTLINE_ROWS, MAX_TARGETS, codebase_path, file_context};
 use crate::client::Client;
 use crate::client::stub::{Reply, Stub};
 
@@ -318,4 +318,33 @@ async fn an_empty_target_list_is_an_invalid_argument() {
         "{error:?}"
     );
     assert_eq!(stub.request_lines(), Vec::<String>::new());
+}
+
+#[test]
+fn an_absolute_target_in_the_checkout_becomes_a_codebase_path() {
+    let root = std::env::temp_dir().join("repo");
+    let portable = (
+        root.clone(),
+        root.join("src")
+            .join("lib.rs")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    // The checkout root is canonical, so on Windows it has the verbatim
+    // prefix. A model names the file in the plain form.
+    let verbatim = cfg!(windows).then(|| {
+        (
+            std::path::PathBuf::from(r"\\?\C:\Users\dev\repo"),
+            r"C:\Users\dev\repo\src\lib.rs".to_string(),
+        )
+    });
+
+    for (root, target) in std::iter::once(portable).chain(verbatim) {
+        assert_eq!(
+            codebase_path(Some(&root), &target),
+            "src/lib.rs",
+            "{target} under {}",
+            root.display()
+        );
+    }
 }

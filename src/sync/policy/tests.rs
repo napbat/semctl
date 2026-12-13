@@ -200,3 +200,86 @@ fn private_policy_probe_events_cannot_create_a_watch_feedback_loop() {
         &observed
     ));
 }
+
+/// Write the files that make `git` treat `directory` as a repository.
+fn repository_fixture(directory: &Path) {
+    let git = directory.join(".git");
+    fs::create_dir_all(git.join("objects")).unwrap();
+    fs::create_dir_all(git.join("refs")).unwrap();
+    fs::write(git.join("config"), "[core]\nrepositoryformatversion = 0\n").unwrap();
+    fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+}
+
+#[test]
+fn a_checkout_walk_skips_nested_repositories_and_worktrees() {
+    let directory = tempfile::tempdir().unwrap();
+    let plain = directory.path();
+    repository_fixture(plain);
+    repository_fixture(&plain.join("vendor/other"));
+    // A linked worktree of the root repository: its `.git` is a file. Git
+    // writes the absolute administrative path with forward slashes on every
+    // platform.
+    let admin = plain.join(".git/worktrees/branch");
+    fs::create_dir_all(&admin).unwrap();
+    fs::write(admin.join("commondir"), "../..\n").unwrap();
+    fs::write(admin.join("HEAD"), "ref: refs/heads/branch\n").unwrap();
+    let worktree = plain.join("wt/branch");
+    fs::create_dir_all(&worktree).unwrap();
+    fs::write(
+        worktree.join(".git"),
+        format!("gitdir: {}\n", admin.to_string_lossy().replace('\\', "/")),
+    )
+    .unwrap();
+    for name in [
+        "src/main.rs",
+        "vendor/other/lib.rs",
+        "vendor/other/deep/mod.rs",
+        "vendor/kept.rs",
+        "wt/branch/src/main.rs",
+        "wt/loose.rs",
+    ] {
+        let path = plain.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "fixture\n").unwrap();
+    }
+    let cancellation = Cancellation::default();
+    // The codebase resolver canonicalizes the root. On Windows, that form has
+    // the verbatim prefix (`\\?\C:\...`) while the `gitdir` value does not.
+    let canonical = fs::canonicalize(plain).unwrap();
+
+    for root in [plain, canonical.as_path()] {
+        let walk = crate::sync::walker::walk(
+            root,
+            &crate::sync::walker::WalkOptions::default(),
+            &cancellation,
+        )
+        .unwrap();
+
+        let paths: Vec<_> = walk
+            .candidates
+            .iter()
+            .map(|entry| entry.rel.as_str())
+            .collect();
+        assert_eq!(
+            paths,
+            ["src/main.rs", "vendor/kept.rs", "wt/loose.rs"],
+            "{}",
+            root.display()
+        );
+        let mut policy = SourcePolicy::load(root, &cancellation).unwrap();
+        for (name, relevant) in [
+            ("wt/branch/src/main.rs", false),
+            ("vendor/other/deep/mod.rs", false),
+            ("src/main.rs", true),
+        ] {
+            assert_eq!(
+                policy
+                    .event_is_relevant(Path::new(name), false, &cancellation)
+                    .unwrap(),
+                relevant,
+                "{name} under {}",
+                root.display()
+            );
+        }
+    }
+}

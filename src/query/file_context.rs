@@ -126,14 +126,13 @@ fn target_kind(target: &str) -> TargetKind {
 /// A target path as the server spells it: relative to the checkout, with `/`.
 fn codebase_path(root: Option<&Path>, target: &str) -> String {
     let path = Path::new(target);
-    let relative = root
+    if let Some(relative) = root
         .filter(|_| path.is_absolute())
-        .and_then(|root| path.strip_prefix(root).ok())
-        .map_or_else(
-            || target.to_string(),
-            |rel| rel.to_string_lossy().into_owned(),
-        );
-    let relative = relative.replace('\\', "/");
+        .and_then(|root| crate::codebase::relative_path(root, path))
+    {
+        return relative;
+    }
+    let relative = target.replace('\\', "/");
     relative.trim_start_matches("./").to_string()
 }
 
