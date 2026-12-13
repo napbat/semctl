@@ -343,7 +343,8 @@ impl SourcePolicy {
 
     /// Match precedence follows `ignore`: custom rules, `.ignore`, `.gitignore`,
     /// repository excludes, then global excludes. Within one class, the closest
-    /// directory wins. A whitelist overrides the hidden-file default.
+    /// directory wins. Only these rules exclude a path: no built-in name, such
+    /// as a hidden file or a build directory of one language, excludes it.
     pub(super) fn includes(&self, path: &Path, is_dir: bool) -> bool {
         if is_private_path(path) {
             return false;
@@ -382,12 +383,7 @@ impl SourcePolicy {
             .find_map(|rules| rules.global.as_ref())
             .unwrap_or(&self.global);
         let matched = global.matched(path, is_dir);
-        if !matched.is_none() {
-            return matched.is_whitelist();
-        }
-        !path
-            .file_name()
-            .is_some_and(|name| name.as_encoded_bytes().starts_with(b"."))
+        !matched.is_ignore()
     }
 
     /// Whether any of `paths` can change the manifest. Notifications use the

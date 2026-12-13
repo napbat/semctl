@@ -7,13 +7,16 @@
 //!     no Git exclusion (`.gitignore`, `info/exclude`, `core.excludesFile`)
 //!     matches. A nested repository or linked worktree is another checkout,
 //!     as Git treats it. This is the file set of the server pull of a commit;
-//!   - in a folder that is not a checkout, the rules of the source policy:
-//!     `.gitignore` files, project-local `.semctxignore` and `.semctlignore`
-//!     files, and no hidden files unless a rule includes them.
+//!   - in a folder that is not a checkout, every file except those that the
+//!     ignore files present in the tree exclude: `.gitignore`, `.ignore`,
+//!     `.semctlignore` and the legacy `.semctxignore`, and the Git global
+//!     exclusions.
 //!
-//! Both apply the size cap of the server ([`MAX_FILE_BYTES`]). No rule looks at
-//! the content: docstore classifies generated, minified, lock, and binary files
-//! for a checkout copy and a pulled copy alike.
+//! No built-in name excludes a file: no build directory of one language, no
+//! hidden file, no lock file. Both apply the size cap of the server
+//! ([`MAX_FILE_BYTES`]). No rule looks at the content: docstore classifies
+//! generated, minified, lock, and binary files for a checkout copy and a
+//! pulled copy alike.
 
 use std::fs;
 use std::io::ErrorKind;
@@ -218,7 +221,7 @@ mod tests {
     }
 
     #[test]
-    fn a_folder_walk_keeps_lock_minified_and_vendored_files() {
+    fn a_folder_walk_keeps_lock_minified_hidden_and_vendored_files() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         fs::write(root.join("real.rs"), "fn a() {}\n").unwrap();
@@ -226,6 +229,8 @@ mod tests {
         fs::write(root.join("node_modules/dep/index.js"), "x\n").unwrap();
         fs::create_dir_all(root.join("vendor/lib")).unwrap();
         fs::write(root.join("vendor/lib/source.go"), "package lib\n").unwrap();
+        fs::create_dir_all(root.join(".github")).unwrap();
+        fs::write(root.join(".github/ci.yml"), "on: push\n").unwrap();
         fs::write(root.join("Cargo.lock"), "[[package]]\n").unwrap();
         fs::write(root.join("app.min.js"), "a\n").unwrap();
 
@@ -233,6 +238,7 @@ mod tests {
         assert_eq!(
             rels(&files),
             vec![
+                ".github/ci.yml",
                 "Cargo.lock",
                 "app.min.js",
                 "node_modules/dep/index.js",
@@ -240,6 +246,29 @@ mod tests {
                 "vendor/lib/source.go"
             ]
         );
+    }
+
+    /// No built-in directory name excludes files from a folder: only an ignore
+    /// file in the tree does.
+    #[test]
+    fn only_an_ignore_file_excludes_a_build_directory_of_a_folder() {
+        for (ignore, expected) in [
+            (None, &["main.rs", "target/debug/app"][..]),
+            (Some("target/\n"), &[".gitignore", "main.rs"]),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            fs::write(root.join("main.rs"), "fn main() {}\n").unwrap();
+            fs::create_dir_all(root.join("target/debug")).unwrap();
+            fs::write(root.join("target/debug/app"), "built\n").unwrap();
+            if let Some(rules) = ignore {
+                fs::write(root.join(".gitignore"), rules).unwrap();
+            }
+
+            let files = walk(root, WalkOptions::default(), &Cancellation::default()).unwrap();
+
+            assert_eq!(rels(&files), expected, "ignore file {ignore:?}");
+        }
     }
 
     #[test]
@@ -397,6 +426,14 @@ mod tests {
             &Cancellation::default(),
         )
         .unwrap();
-        assert_eq!(rels(&files), vec!["part0/main.rs", "part1/main.rs"]);
+        assert_eq!(
+            rels(&files),
+            vec![
+                "part0/.semctxignore",
+                "part0/main.rs",
+                "part1/.semctlignore",
+                "part1/main.rs"
+            ]
+        );
     }
 }

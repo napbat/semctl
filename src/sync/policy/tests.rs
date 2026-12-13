@@ -79,7 +79,8 @@ fn policy_preserves_ignore_precedence_across_nested_repositories() {
         fs::write(path, "fixture\n").unwrap();
     }
     let mut builder = ignore::WalkBuilder::new(root);
-    builder.require_git(false);
+    // A folder has no built-in hidden-file rule; Git's own data never counts.
+    builder.require_git(false).hidden(false);
     for name in IGNORE_FILES {
         builder.add_custom_ignore_filename(name);
     }
@@ -87,6 +88,12 @@ fn policy_preserves_ignore_precedence_across_nested_repositories() {
         .build()
         .map(Result::unwrap)
         .filter(|entry| entry.file_type().is_some_and(|kind| kind.is_file()))
+        .filter(|entry| {
+            !entry
+                .path()
+                .components()
+                .any(|part| part.as_os_str() == ".git")
+        })
         .map(|entry| entry.path().strip_prefix(root).unwrap().to_path_buf())
         .collect();
     expected.sort();
@@ -116,8 +123,12 @@ fn ignored_directory_rules_are_not_loaded() {
         &Cancellation::default(),
     )
     .unwrap();
-    assert_eq!(walk.candidates.len(), 1);
-    assert_eq!(walk.candidates[0].rel, "main.rs");
+    let paths: Vec<_> = walk
+        .candidates
+        .iter()
+        .map(|entry| entry.rel.as_str())
+        .collect();
+    assert_eq!(paths, [".gitignore", "main.rs"]);
 }
 
 #[test]
