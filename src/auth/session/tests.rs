@@ -182,6 +182,48 @@ fn delayed_tenant_selection_and_clear_cannot_change_a_newer_login() {
     );
 }
 
+/// The reported defect: after a login of another account, `semctl mcp` kept
+/// syncing into the codebase that the previous account had cached.
+#[test]
+fn a_login_of_another_account_clears_the_codebase_cache() {
+    fn login_as(store: &CredentialStore, subject: &str) {
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::json!({ "sub": subject }).to_string());
+        let mut token = tokens(false);
+        token.access_token = format!("header.{payload}.signature");
+        let _lock = store.state.lock_blocking().unwrap();
+        publish_login(
+            store,
+            LoginAttempt {
+                server_url: "http://127.0.0.1:1".into(),
+                generation: store.state.generation().unwrap(),
+            },
+            "http://127.0.0.1:1".into(),
+            token,
+        )
+        .unwrap();
+    }
+    fn cache_one(store: &CredentialStore) {
+        let mut cfg = store.state.load_config().unwrap();
+        cfg.codebase_cache
+            .insert("/work/checkout".into(), "codebase-a".into());
+        store.state.save_config(&cfg).unwrap();
+    }
+    let (_directory, store) = store();
+    login_as(&store, "user-a");
+    cache_one(&store);
+
+    login_as(&store, "user-a");
+    assert_eq!(
+        store.state.load_config().unwrap().codebase_cache.len(),
+        1,
+        "a new login of the same account keeps its cache"
+    );
+
+    login_as(&store, "user-b");
+    assert!(store.state.load_config().unwrap().codebase_cache.is_empty());
+}
+
 #[tokio::test]
 async fn canceled_refresh_releases_the_state_lock() {
     let (_directory, store) = store();

@@ -29,7 +29,6 @@
 //! [`CheckoutCoordinator::renew_first_index_gate`], which holds the gate slot
 //! while it reads that gate's own state.
 
-use std::collections::HashSet;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -37,7 +36,6 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use notify::Event;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, Notify, Semaphore, mpsc};
 use tokio::task::JoinHandle;
@@ -46,23 +44,30 @@ use tracing::{debug, info, warn};
 
 use super::registry::CheckoutKey;
 use super::scheduler;
-use super::watch_hub::{WatchBatch, WatchRegistration, can_change_tree};
+use super::watch_hub::{WatchBatch, WatchRegistration};
 use crate::client::Client;
 use crate::mcp::readiness::InitialIndexGate;
-use crate::sync::policy::{SourcePolicy, event_may_affect_policy};
-use crate::sync::{self, LastJob, SyncCache, SyncLimits, SyncOutcome, blocking};
+use crate::sync::{self, LastJob, SyncCache, SyncLimits, SyncOutcome, SyncTarget};
 
+mod binding;
 mod embedding;
 mod progress;
 mod reconcile_loop;
+mod relevance;
 mod status;
+
+use binding::{Admission, BindingState};
+pub(crate) use binding::{BindingEvidence, ReconcileError};
 
 pub(crate) use embedding::JobObserver;
 #[cfg(test)]
 pub(crate) use embedding::initial_job_result;
 use embedding::wait_for_embedding_job;
 pub(crate) use progress::ProgressSlot;
-use reconcile_loop::ReconcileLoop;
+use reconcile_loop::{ReconcileLoop, RunResult};
+#[cfg(test)]
+use relevance::is_interesting;
+use relevance::{refresh_external_watches, relevance};
 pub(crate) use status::CoordinatorStatus;
 
 /// Reasons a reconcile can be due, before any coalescing.
@@ -115,6 +120,9 @@ impl Trigger {
 pub(crate) struct ReconcileRun {
     pub(crate) client: Client,
     pub(crate) root: PathBuf,
+    /// The codebase to sync into, and what the sync may do when the server
+    /// refuses it.
+    pub(crate) target: SyncTarget,
     pub(crate) cache: Arc<Mutex<SyncCache>>,
     pub(crate) limits: SyncLimits,
     /// Where the reconcile reports its milestones for status callers.
@@ -123,9 +131,12 @@ pub(crate) struct ReconcileRun {
 
 /// A reconcile in progress. Boxed and `'static`, so an implementation must own
 /// everything it needs instead of borrowing itself.
-pub(crate) type Reconciled = Pin<Box<dyn Future<Output = Result<SyncOutcome, String>> + Send>>;
+pub(crate) type Reconciled =
+    Pin<Box<dyn Future<Output = Result<SyncOutcome, ReconcileError>> + Send>>;
 /// A job poll in progress.
 pub(crate) type JobAwaited = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
+/// A read of the local binding evidence in progress.
+pub(crate) type EvidenceRead = Pin<Box<dyn Future<Output = BindingEvidence> + Send>>;
 
 /// How a coordinator does its work.
 ///
@@ -138,6 +149,13 @@ pub(crate) trait Reconciler: Send + Sync + 'static {
 
     /// Observe one embedding job without blocking the reconcile loop.
     fn await_job(&self, client: Client, job_id: String, observer: JobObserver) -> JobAwaited;
+
+    /// Read the local facts that the binding of the checkout at `root`
+    /// depends on. See [`BindingEvidence`]. The default knows no facts, so a
+    /// fake that does not test them never sees them change.
+    fn binding_evidence(&self, _root: PathBuf, _stored_login: bool) -> EvidenceRead {
+        Box::pin(std::future::ready(BindingEvidence::default()))
+    }
 }
 
 /// The production reconciler: the shared sync engine and the job poll.
@@ -149,17 +167,28 @@ impl Reconciler for SyncReconciler {
             sync::sync_with_progress(
                 &run.client,
                 &run.root,
+                run.target,
                 &run.cache,
                 &run.limits,
                 |progress| run.progress.publish(progress),
             )
             .await
-            .map_err(|error| format!("{error:#}"))
+            .map_err(ReconcileError::from_sync)
         })
     }
 
     fn await_job(&self, client: Client, job_id: String, observer: JobObserver) -> JobAwaited {
         Box::pin(async move { wait_for_embedding_job(&client, &job_id, &observer).await })
+    }
+
+    fn binding_evidence(&self, root: PathBuf, stored_login: bool) -> EvidenceRead {
+        Box::pin(async move {
+            // Two small files, read off the runtime worker. A failed read
+            // counts as unknown evidence, which the next read can change.
+            tokio::task::spawn_blocking(move || BindingEvidence::read(&root, stored_login))
+                .await
+                .unwrap_or_default()
+        })
     }
 }
 
@@ -205,6 +234,9 @@ struct RunState {
     retry_at: Option<tokio::time::Instant>,
     last_outcome: Option<String>,
     last_error: Option<String>,
+    /// The login the binding was confirmed under, and a refusal that stops
+    /// automatic syncs.
+    binding: BindingState,
 }
 
 /// Everything one coordinator needs to exist. The registry fills it; the watch
@@ -437,6 +469,7 @@ impl CheckoutCoordinator {
                 let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                 remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0)
             }),
+            refusal: run.binding.refusal().cloned(),
         }
     }
 
@@ -562,24 +595,37 @@ impl CheckoutCoordinator {
         stored.is_some()
     }
 
-    /// One reconcile, from permit to recorded result. Return whether the
-    /// reconcile failed and needs an automatic retry.
+    /// The local facts that this checkout's binding depends on.
+    async fn binding_evidence(&self, reconciler: &Arc<dyn Reconciler>) -> BindingEvidence {
+        reconciler
+            .binding_evidence(self.root.clone(), self.key.uses_stored_login())
+            .await
+    }
+
+    /// One reconcile, from admission to recorded result.
     async fn run_once(
         self: &Arc<Self>,
         trigger: Trigger,
         reconciler: &Arc<dyn Reconciler>,
         scan_permits: &Arc<Semaphore>,
         limits: &SyncLimits,
-    ) -> bool {
+    ) -> RunResult {
+        let evidence = self.binding_evidence(reconciler).await;
+        let admission = self.run.lock().await.binding.admit(trigger, &evidence);
+        let Admission::Run { resume } = admission else {
+            return RunResult::Skipped;
+        };
         let gate = self.gate().await;
         if !self.await_codebase(gate.as_ref()).await {
-            return false;
+            return RunResult::Done;
         }
+        let codebase = self.codebase_id.lock().await.clone();
         let client = self.request_client().await;
-        {
+        let target = {
             let mut state = self.run.lock().await;
             state.retry_at = None;
-        }
+            state.binding.target(codebase, &evidence, resume)
+        };
         // Clearing follows recording, so observers cannot see an old success
         // between a failed upload's last milestone and its error.
         let progress = self.progress.scope();
@@ -591,13 +637,24 @@ impl CheckoutCoordinator {
             .reconcile(ReconcileRun {
                 client: client.clone(),
                 root: self.root.clone(),
+                target,
                 cache: self.cache.clone(),
                 limits: limits.clone(),
                 progress: self.progress.clone(),
             })
             .await;
         drop(permit);
-        let meaningful_job = self.record(trigger, &result).await;
+        let meaningful_job = self.record(trigger, &result, &evidence).await;
+        if let Err(ReconcileError::Refused(refusal)) = &result {
+            // Read after the run: the sync dropped the refused codebase from
+            // the cache, and that change must not count as new evidence.
+            let evidence = self.binding_evidence(reconciler).await;
+            self.run
+                .lock()
+                .await
+                .binding
+                .refuse(refusal.clone(), evidence);
+        }
         let gate_claimed = match &gate {
             Some(gate) if gate.outcome().await.is_none() => gate.claim_poll().await,
             _ => false,
@@ -618,9 +675,10 @@ impl CheckoutCoordinator {
             previous.abort();
         }
         drop(progress);
-        let retry_needed = match &result {
-            Ok(outcome) => !outcome.failed.is_empty(),
-            Err(_) => true,
+        let run_result = match &result {
+            Ok(outcome) if outcome.failed.is_empty() => RunResult::Done,
+            Ok(_) | Err(ReconcileError::Transient(_)) => RunResult::Retry,
+            Err(ReconcileError::Refused(_)) => RunResult::Refused,
         };
         // Any run can report a first index, because a run only starts once the
         // gate has named its codebase. Keying this on the trigger kind would
@@ -633,7 +691,9 @@ impl CheckoutCoordinator {
                 gate,
                 reconciler,
                 client,
-                result.map(|outcome| outcome.job_id),
+                result
+                    .map(|outcome| outcome.job_id)
+                    .map_err(|error| error.report()),
                 observer,
             );
         } else if let (Some(job_id), Some(observer)) = (meaningful_job, observer) {
@@ -648,7 +708,7 @@ impl CheckoutCoordinator {
         }
         let status = self.status().await.to_string();
         debug!(%status, trigger = trigger.as_str(), "reconcile finished");
-        retry_needed
+        run_result
     }
 
     /// Record what a reconcile did, for status and for the search footer.
@@ -659,7 +719,8 @@ impl CheckoutCoordinator {
     async fn record(
         &self,
         trigger: Trigger,
-        result: &Result<SyncOutcome, String>,
+        result: &Result<SyncOutcome, ReconcileError>,
+        evidence: &BindingEvidence,
     ) -> Option<String> {
         let binding_changed = match result {
             Ok(outcome) => {
@@ -703,6 +764,7 @@ impl CheckoutCoordinator {
                 // A partial upload still queued its job, so the run counts. The
                 // missing files stay visible until a later sync delivers them.
                 state.last_error = outcome.upload_failures();
+                state.binding.confirm(evidence);
                 if let Some(failures) = &state.last_error {
                     warn!(error = %failures, trigger = trigger.as_str(), "auto-index uploaded part of the sync");
                 }
@@ -715,9 +777,19 @@ impl CheckoutCoordinator {
                     return Some(outcome.job_id.clone());
                 }
             }
-            Err(reason) => {
+            Err(ReconcileError::Transient(error)) => {
+                let reason = format!("{error:#}");
                 warn!(error = %reason, trigger = trigger.as_str(), "auto-index failed; serving existing index");
-                state.last_error = Some(reason.clone());
+                state.last_error = Some(reason);
+            }
+            Err(ReconcileError::Refused(refusal)) => {
+                warn!(
+                    error = %refusal.reason,
+                    next = %refusal.next,
+                    trigger = trigger.as_str(),
+                    "auto-index refused; automatic sync stopped until the login or the cached codebase changes",
+                );
+                state.last_error = Some(refusal.reason.clone());
             }
         }
         None
@@ -835,83 +907,6 @@ fn jitter(root: &Path, interval: Duration) -> Duration {
     bucket.copy_from_slice(&digest.as_bytes()[..8]);
     let fraction = u128::from(u64::from_le_bytes(bucket) % 1000);
     Duration::from_nanos(u64::try_from(interval.as_nanos() * fraction / 1000).unwrap_or(u64::MAX))
-}
-
-/// Whether this batch of events justifies a reconcile, and the policy sources
-/// to keep watching for the next one.
-///
-/// Runs on the blocking pool: the cheap event filter is followed by a policy
-/// load, which reads rule files. Notifications and manifests share one checked
-/// policy engine. A load error reports the batch as relevant, so the
-/// authoritative scanner runs, reports the error, and refuses to upload rather
-/// than treating unreadable rules as empty.
-async fn relevance(
-    root: &Path,
-    events: Vec<Event>,
-    observed: HashSet<PathBuf>,
-) -> (bool, HashSet<PathBuf>) {
-    let root = root.to_path_buf();
-    blocking::run(move |cancellation| {
-        if !events.iter().any(|event| {
-            can_change_tree(event)
-                && event
-                    .paths
-                    .iter()
-                    .any(|path| event_may_affect_policy(&root, path, &observed))
-        }) {
-            return Ok((false, observed));
-        }
-        let Ok(mut policy) = SourcePolicy::load(&root, &cancellation) else {
-            return Ok((true, observed));
-        };
-        let relevant = events
-            .iter()
-            .any(|event| is_interesting(event, &mut policy));
-        let mut observed = observed;
-        observed.extend(policy.observed_sources());
-        Ok((relevant, observed))
-    })
-    .await
-    // A cancelled or panicking worker leaves the decision to the scanner.
-    .unwrap_or_else(|_| (true, HashSet::new()))
-}
-
-/// Subscribe to every rule directory the current policy names.
-///
-/// Best effort: a failure is logged and the periodic re-sync covers the change.
-/// Runs on the blocking pool, because it probes the filesystem and touches the
-/// platform watcher.
-async fn refresh_external_watches(coordinator: &Arc<CheckoutCoordinator>) {
-    if !matches!(coordinator.watcher_state(), WatcherState::Active) {
-        return;
-    }
-    let coordinator = coordinator.clone();
-    let root = coordinator.root.clone();
-    let refreshed = blocking::run(move |cancellation| {
-        let policy = SourcePolicy::load(&root, &cancellation)?;
-        let watch = lock(&coordinator.watch);
-        let Watch::Active(registration) = &*watch else {
-            return Ok(());
-        };
-        for path in policy.external_sources() {
-            registration.watch_external(&path);
-        }
-        Ok(())
-    })
-    .await;
-    if let Err(error) = refreshed {
-        warn!(%error, "source policy watch refresh failed; periodic sync covers changes");
-    }
-}
-
-/// Filesystem errors wake the authoritative scanner, which fails closed.
-fn is_interesting(event: &Event, policy: &mut SourcePolicy) -> bool {
-    can_change_tree(event)
-        && event.paths.iter().any(|path| {
-            policy
-                .event_is_relevant(path, path.is_dir(), &blocking::Cancellation::default())
-                .unwrap_or(true)
-        })
 }
 
 /// A poisoned coordinator lock means a previous holder panicked while holding a

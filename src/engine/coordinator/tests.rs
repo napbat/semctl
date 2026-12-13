@@ -3,23 +3,25 @@
 //! The coordinator takes its reconcile through [`Reconciler`], so these tests
 //! count runs and hold a run open without a server and without a checkout.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use notify::EventKind;
 use notify::event::{CreateKind, ModifyKind, RemoveKind};
+use notify::{Event, EventKind};
 use tokio::sync::{Semaphore, mpsc};
 
 use super::{
-    CheckoutCoordinator, CoordinatorSetup, CoordinatorTask, Event, HashSet, PathBuf, Reconciled,
-    Reconciler, SourcePolicy, SyncLimits, SyncOutcome, TRIGGER_CAPACITY, Trigger, blocking,
-    initial_job_result, is_interesting, jitter, relevance,
+    CheckoutCoordinator, CoordinatorSetup, CoordinatorTask, PathBuf, Reconciled, Reconciler,
+    SyncLimits, SyncOutcome, TRIGGER_CAPACITY, Trigger, initial_job_result, is_interesting, jitter,
+    relevance,
 };
 use crate::client::{Client, api};
 use crate::engine::registry::CheckoutKey;
 use crate::mcp::readiness::{FirstIndexPhase, InitialIndexGate};
-use crate::sync::{SyncProgress, policy};
+use crate::sync::policy::SourcePolicy;
+use crate::sync::{SyncProgress, blocking, policy};
 
 /// Somewhere no test writes, so a coordinator that starts reading the
 /// filesystem fails instead of touching a real checkout.
@@ -151,7 +153,7 @@ impl Reconciler for CountingReconciler {
                 permit.forget();
             }
             if let Some(reason) = failure {
-                return Err(reason);
+                return Err(reason.into());
             }
             Ok(SyncOutcome {
                 codebase_id: "codebase".to_string(),
@@ -469,6 +471,7 @@ async fn a_failed_reconcile_clears_its_progress() {
                 to_delete: 0,
                 failed: Vec::new(),
             }),
+            &super::BindingEvidence::default(),
         )
         .await;
     task.spawn();

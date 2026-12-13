@@ -432,6 +432,19 @@ delay. Retries continue when `SEMCTX_MCP_RESYNC_SECS=0` disables periodic sync.
 Explicit index requests run immediately. `semctl daemon status` reports the
 remaining retry delay for each checkout.
 
+A refused background sync does not retry. When the server answers
+`404 CodebaseNotFound` or `403 CodebaseAccessDenied` for the codebase of the
+checkout, semctl drops the cached codebase of the checkout and looks the
+checkout up once, by source id when the server reports `codebase-versions`. The
+lookup finds only a codebase of the signed-in account, and the background sync
+never registers one. When the lookup finds another codebase, the sync continues
+there. When it finds no other codebase, or the server answers another `403`, the
+sync stops. `semctl daemon status`, `sync_status`, and `current_context` report
+the reason and the next step, for example `semctl index <path>` to index the
+checkout for the signed-in account. The sync starts again after a new
+`semctl auth login`, a new cached codebase for the checkout, or a call of
+`index_codebase`.
+
 `SEMCTX_MCP_DAEMON` selects the role of a `semctl mcp` invocation:
 
 | Value | What it does |
@@ -580,6 +593,10 @@ Login, logout, refresh, migration, and purge share one state lock. The non-secre
 base after purge. They prevent pending operations from restoring cleared login
 state. Blank server flags and environment values fall through to the next
 configured source.
+
+The codebase cache of `config.toml` belongs to one account. A login of another
+account clears it, because a codebase id that one account may sync is stale for
+another. A login of the same account keeps it.
 
 `sync-cache/` stores non-secret per-checkout hashes and content-filter decisions.
 Every scan reads and hashes current file bytes. Matching hashes permit reuse of

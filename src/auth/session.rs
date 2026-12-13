@@ -76,6 +76,8 @@ fn publish_login(
         },
         authority_url,
     };
+    // A codebase id that one account may sync is stale for another account.
+    cfg.claim_codebase_cache(cache_owner(&attempt.server_url, &tokens.access_token));
     cfg.server_url = Some(attempt.server_url);
     cfg.auth_generation = Some(generation);
     cfg.active_tenant = None;
@@ -216,12 +218,32 @@ pub(super) async fn valid_stored_session(
 }
 
 fn legacy_issuer(token: &str) -> Option<String> {
+    normalize_server_url(&token_claim(token, "iss")?).ok()
+}
+
+/// The account of a login, as the owner of the codebase cache: a digest of the
+/// server and the subject of the access token. The digest keeps the subject out
+/// of `config.toml`. `None` when the access token is not a JWT with a subject.
+fn cache_owner(server_url: &str, access_token: &str) -> Option<String> {
+    let subject = token_claim(access_token, "sub")?;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"semctl-codebase-cache-owner-v1\0");
+    hasher.update(server_url.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(subject.as_bytes());
+    Some(hasher.finalize().to_hex().to_string())
+}
+
+/// One string claim of a JWT. `None` for an opaque token. The signature is not
+/// checked: a caller uses a claim only to choose local state, never to grant
+/// access to the server.
+fn token_claim(token: &str, name: &str) -> Option<String> {
     let payload = token.split('.').nth(1)?;
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(payload)
         .ok()?;
     let claims: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    normalize_server_url(claims.get("iss")?.as_str()?).ok()
+    claims.get(name)?.as_str().map(str::to_owned)
 }
 
 fn snapshot(

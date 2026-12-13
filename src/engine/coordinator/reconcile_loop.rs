@@ -1,4 +1,10 @@
 //! Trigger coalescing and failure cooldowns for one checkout.
+//!
+//! A transient failure retries with a bounded backoff. A refused sync does not
+//! retry at all: another attempt cannot succeed until a person acts. While a
+//! checkout is refused, the loop only rereads the local binding evidence on a
+//! short timer, and a run starts again when that evidence changes or a new
+//! first index asks for one (see [`super::binding`]).
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -16,6 +22,22 @@ use super::{
 
 const RETRY_DELAY: Duration = Duration::from_secs(5);
 const RETRY_DELAY_MAX: Duration = Duration::from_secs(60);
+/// How often a refused checkout rereads its local binding evidence. The read
+/// sends no request, so a short interval costs two small file reads.
+const REFUSAL_CHECK_EVERY: Duration = Duration::from_secs(10);
+
+/// What one pass of the loop did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RunResult {
+    /// The reconcile completed, or there was nothing to reconcile into.
+    Done,
+    /// The reconcile failed in a way that a later attempt can overcome.
+    Retry,
+    /// The server refused the sync. No automatic retry follows.
+    Refused,
+    /// The checkout stays refused and nothing changed. No request was sent.
+    Skipped,
+}
 
 pub(super) struct ReconcileLoop {
     pub(super) coordinator: Weak<CheckoutCoordinator>,
@@ -43,6 +65,9 @@ impl ReconcileLoop {
         let mut observed: HashSet<PathBuf> = HashSet::new();
         let mut pending = None;
         let mut retry = RetryBackoff::default();
+        // Set while the checkout is refused: when to reread its evidence. A
+        // fixed deadline, so a stream of ignored edits cannot postpone it.
+        let mut refusal_check: Option<Instant> = None;
         loop {
             let mut due = None;
             let mut events = Vec::new();
@@ -58,6 +83,9 @@ impl ReconcileLoop {
                 },
                 () = next_tick(&mut timer) => due = Some(Trigger::Periodic),
                 () = retry.wait(), if pending.is_some() => {},
+                () = wait_until(refusal_check), if refusal_check.is_some() => {
+                    due = Some(Trigger::Periodic);
+                },
                 () = overflow_ready.notified() => {},
             }
 
@@ -76,8 +104,9 @@ impl ReconcileLoop {
                 due = coalesce(due, Some(Trigger::Explicit));
             }
             // A pending retry already scans every path. Extra events do not
-            // need another policy read while that retry waits.
-            if due.is_none() && pending.is_none() && !events.is_empty() {
+            // need another policy read while that retry waits. A refused
+            // checkout ignores edits: they cannot change the refusal.
+            if due.is_none() && pending.is_none() && refusal_check.is_none() && !events.is_empty() {
                 let (relevant, next_observed) = relevance(&root, events, observed).await;
                 observed = next_observed;
                 if relevant {
@@ -96,14 +125,18 @@ impl ReconcileLoop {
             let Some(coordinator) = self.coordinator.upgrade() else {
                 return;
             };
-            let retry_needed = coordinator
+            let result = coordinator
                 .run_once(trigger, &self.reconciler, &self.scan_permits, &self.limits)
                 .await;
-            if retry_needed {
-                retry.failed();
-                pending = Some(trigger);
-            } else {
-                retry = RetryBackoff::default();
+            refusal_check = matches!(result, RunResult::Refused | RunResult::Skipped)
+                .then(|| Instant::now() + REFUSAL_CHECK_EVERY);
+            match result {
+                RunResult::Skipped => continue,
+                RunResult::Retry => {
+                    retry.failed();
+                    pending = Some(trigger);
+                }
+                RunResult::Done | RunResult::Refused => retry = RetryBackoff::default(),
             }
             coordinator.run.lock().await.retry_at = retry.deadline;
             coordinator.progress.notify_status();
@@ -148,10 +181,15 @@ impl RetryBackoff {
     }
 
     async fn wait(&self) {
-        match self.deadline {
-            Some(deadline) => tokio::time::sleep_until(deadline).await,
-            None => std::future::pending().await,
-        }
+        wait_until(self.deadline).await;
+    }
+}
+
+/// Sleep until `deadline`, or forever without one.
+async fn wait_until(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
     }
 }
 

@@ -531,6 +531,7 @@ impl McpServer {
             status
                 .as_ref()
                 .and_then(|status| status.last_job_id.as_deref()),
+            status.as_ref().and_then(|status| status.refusal.as_ref()),
         )
         .await)
     }

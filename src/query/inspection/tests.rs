@@ -156,6 +156,7 @@ fn checkout(
         sync_progress,
         retry_after_secs: None,
         embedding: None,
+        refusal: None,
     }
 }
 
@@ -312,6 +313,37 @@ async fn a_local_sync_failure_reports_stale_results_and_the_retry_delay() {
         text.contains("No server job queued; the local sync failed"),
         "{text}"
     );
+}
+
+#[tokio::test]
+async fn a_refused_sync_reports_the_next_step_and_no_retry() {
+    let (_stub, client) = catalog_stub().await;
+    let mut status = checkout(None, None);
+    status.last_error = Some("The signed-in account has no codebase for /work/checkout.".into());
+    status.refusal = Some(crate::sync::SyncRefusal {
+        codebase_id: Some("A".into()),
+        reason: status.last_error.clone().unwrap(),
+        next: "To index this checkout for the signed-in account, run `semctl index`.".into(),
+    });
+    let text = sync_status(
+        &client,
+        Some(&status),
+        crate::query::QueryPresentation::Plain,
+    )
+    .await
+    .unwrap()
+    .text;
+
+    assert!(
+        text.lines().next().unwrap().contains("Local sync stopped"),
+        "{text}"
+    );
+    assert!(
+        text.contains("no retry is scheduled. next: To index this checkout"),
+        "{text}"
+    );
+    assert!(text.contains(crate::sync::REFUSAL_RESUMES), "{text}");
+    assert!(!text.contains("retries on the reported schedule"), "{text}");
 }
 
 fn completed_job() -> crate::client::api::JobStatus {

@@ -110,6 +110,21 @@ impl Config {
         }
         matches.next()
     }
+
+    /// Bind the codebase cache to the account that `owner` names, and clear
+    /// the cache unless it already belongs to that account. A login calls this
+    /// before it publishes the new configuration.
+    ///
+    /// A cache without a recorded owner, or a login whose owner cannot be read,
+    /// cannot prove that the cached ids belong to the new account. Such a cache
+    /// is cleared. A server that reports `codebase-versions` finds the checkouts
+    /// of the new account again by source id.
+    pub(crate) fn claim_codebase_cache(&mut self, owner: Option<String>) {
+        if owner.is_none() || self.codebase_cache_owner != owner {
+            self.codebase_cache.clear();
+        }
+        self.codebase_cache_owner = owner;
+    }
 }
 
 /// Record `dir → codebase_id` in the on-disk cache (load, update, save).
@@ -131,6 +146,22 @@ pub async fn uncache_codebase_id(codebase_id: &str) -> Result<()> {
     let id = codebase_id.to_string();
     super::update(move |cfg| {
         cfg.codebase_cache.retain(|_, value| value != &id);
+    })
+    .await?;
+    Ok(())
+}
+
+/// Drop the mapping of the checkout at `dir` while it still names
+/// `codebase_id`. Sync calls this when the server refuses that codebase for
+/// this checkout. The mappings of other checkouts stay, because each checkout
+/// recovers on its own. A mapping that a concurrent index changed also stays.
+pub(crate) async fn uncache_checkout(dir: &Path, codebase_id: &str) -> Result<()> {
+    let key = cache_key(dir);
+    let id = codebase_id.to_string();
+    super::update(move |cfg| {
+        if cfg.codebase_cache.get(&key) == Some(&id) {
+            cfg.codebase_cache.remove(&key);
+        }
     })
     .await?;
     Ok(())
@@ -269,5 +300,37 @@ mod tests {
         assert_eq!(resolved(&config, "/work/\u{fffd}"), None);
         assert_eq!(resolved(&config, "/work/\u{fffd}/child"), None);
         assert_eq!(config.codebase_root("legacy", None), None);
+    }
+
+    #[test]
+    fn a_login_of_the_same_account_keeps_the_codebase_cache() {
+        let mut config = cfg(&[("/x/repo", "id-repo")]);
+        config.codebase_cache_owner = Some("account-a".into());
+
+        config.claim_codebase_cache(Some("account-a".into()));
+
+        assert_eq!(resolved(&config, "/x/repo"), Some("id-repo".into()));
+    }
+
+    #[test]
+    fn a_login_of_another_or_an_unknown_account_clears_the_codebase_cache() {
+        for (recorded, login) in [
+            (Some("account-a"), Some("account-b")),
+            (None, Some("account-b")),
+            (Some("account-a"), None),
+            (None, None),
+        ] {
+            let mut config = cfg(&[("/x/repo", "id-repo")]);
+            config.codebase_cache_owner = recorded.map(str::to_string);
+
+            config.claim_codebase_cache(login.map(str::to_string));
+
+            assert_eq!(
+                resolved(&config, "/x/repo"),
+                None,
+                "{recorded:?} -> {login:?}"
+            );
+            assert_eq!(config.codebase_cache_owner.as_deref(), login);
+        }
     }
 }

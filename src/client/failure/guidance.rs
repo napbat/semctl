@@ -14,7 +14,8 @@ use reqwest::StatusCode;
 use serde::Deserialize;
 use serde_json::Value;
 
-const CODEBASE_NOT_FOUND: &str = "CodebaseNotFound";
+pub(super) const CODEBASE_NOT_FOUND: &str = "CodebaseNotFound";
+pub(super) const CODEBASE_ACCESS_DENIED: &str = "CodebaseAccessDenied";
 const CODEBASE_NOT_INDEXED: &str = "CodebaseNotIndexed";
 
 /// What a member of the tenant may know about a codebase that they may not

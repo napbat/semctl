@@ -465,7 +465,7 @@ async fn a_local_sync_failure_overrides_cached_successful_job_freshness() {
     struct FailedSync;
     impl Reconciler for FailedSync {
         fn reconcile(&self, _run: ReconcileRun) -> Reconciled {
-            Box::pin(async { Err("gateway unavailable".to_string()) })
+            Box::pin(async { Err("gateway unavailable".to_string().into()) })
         }
 
         fn await_job(

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use super::WatcherState;
 use super::embedding::EmbeddingStatus;
 use crate::mcp::readiness::FirstIndexPhase;
-use crate::sync::SyncProgress;
+use crate::sync::{SyncProgress, SyncRefusal};
 
 /// One checkout, as `sync_status` and the daemon status see it.
 ///
@@ -43,6 +43,11 @@ pub(crate) struct CoordinatorStatus {
     /// Current meaningful embedding-job evidence. Missing on older producers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) embedding: Option<EmbeddingStatus>,
+    /// The refusal that stopped automatic syncs of this checkout. A sync runs
+    /// again after a new login, a new cached codebase for the checkout, or a
+    /// new first index. Missing when syncs run, and on older producers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) refusal: Option<SyncRefusal>,
 }
 
 impl std::fmt::Display for CoordinatorStatus {
@@ -76,6 +81,13 @@ impl std::fmt::Display for CoordinatorStatus {
         )?;
         if let Some(seconds) = self.retry_after_secs {
             write!(formatter, " retry in {seconds}s")?;
+        }
+        if let Some(refusal) = &self.refusal {
+            write!(
+                formatter,
+                " stopped (no automatic retry) next: {}",
+                refusal.next
+            )?;
         }
         Ok(())
     }
