@@ -170,7 +170,7 @@ that did not exist. Leave the block out if you did not use semctx; do not pad it
   when binding is not established; check `sync_status` for background work or
   failures. Verification does not request a reindex. The MCP server auto-syncs
   active checkouts through the filesystem watcher and periodic reconciliation;
-  do not tell the user to run `semctx index` while a known local checkout is
+  do not tell the user to run `semctl index` while a known local checkout is
   active. If only a codebase id is known, pass its indexed local path as the
   codebase selector to activate watching. Inspect reported watcher and retry
   state rather than assuming that a watcher is active or a failure is retryable.
