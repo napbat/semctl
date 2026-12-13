@@ -1,3 +1,58 @@
 [tools]
+# The toolchain channel of `rust-toolchain.toml`.
+rust = "stable"
+# The Bun tests of the OMP adapter (`plugins/semctx/adapters/omp`). This
+# version is the single source of truth for Bun.
 bun = "1.3.14"
-rust = "latest"
+# The test runner (`.config/nextest.toml`).
+"cargo:cargo-nextest" = "latest"
+# The pre-push hooks (`prek.toml`).
+prek = "latest"
+# The scripts of `scripts/` and the installer and release tests of `tests/`.
+python = "latest"
+
+# The pre-push hooks in prek.toml run these commands.
+[tasks.lint]
+description = "Formatting, Clippy and the policy"
+shell = "sh -c"
+run = [
+  'cargo fmt --all -- --check',
+  'python scripts/lint_cargo.py clippy --workspace --all-targets --locked -- -D warnings',
+  'python scripts/check_policy.py',
+]
+
+[tasks.fmt]
+description = "Format the Rust code"
+shell = "sh -c"
+run = 'cargo fmt --all'
+
+# The check of the inner loop before a commit (`scripts/check_changed.py`): the
+# policy, the format, and Clippy, nextest, the adapter tests or the script tests
+# of the areas that the changes of this checkout reach. The arguments after `--`
+# go to the script, for example `mise run check-changed -- --all -- --profile ci`.
+# `mise run ci` stays the check before a merge.
+[tasks.check-changed]
+description = "Lint, and test the areas that the changes reach"
+run = 'python scripts/check_changed.py'
+
+# Every check before a merge, in the order of the verification table of
+# AGENTS.md. Clippy builds every target, so no `cargo check` runs. The policy
+# also checks the 1,000-line limit and the `[lints]` table of the manifest.
+# semctl has no library target, so it has no doc test: `cargo test --doc`
+# refuses a package without a library.
+[tasks.ci]
+description = "Every check"
+shell = "sh -c"
+run = [
+  'python scripts/check_policy.py --self-test',
+  'python scripts/check_policy.py',
+  'cargo fmt --all -- --check',
+  'cargo clippy --workspace --all-targets --locked -- -D warnings',
+  # The `ci` profile also runs the heavy tier that the default profile leaves out.
+  'cargo nextest run --workspace --locked --profile ci',
+  'cargo doc --workspace --no-deps --document-private-items --locked',
+  'bun test plugins/semctx/adapters/omp',
+  'python tests/bootstrap_installers.py',
+  'python tests/release_source.py',
+  'git diff --check',
+]

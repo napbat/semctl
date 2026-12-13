@@ -1,0 +1,4 @@
+# The style of `cargo fmt`. A direct `rustfmt` call, such as the format command
+# of an editor, reads the same edition and style here instead of its defaults.
+edition = "2024"
+style_edition = "2024"

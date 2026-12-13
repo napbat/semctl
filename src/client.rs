@@ -33,7 +33,7 @@ mod result_headers;
 mod retry;
 #[cfg(test)]
 pub(crate) mod stub;
-pub(crate) mod transport;
+mod transport;
 mod truncation;
 
 use failure::gateway_error;

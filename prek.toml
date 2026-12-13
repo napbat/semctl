@@ -1,63 +1,37 @@
-default_stages = ["pre-commit"]
+minimum_prek_version = "0.4.14"
+default_install_hook_types = ["pre-push"]
+
+# The fast checks of `mise run lint`. The tests, the doc build, the adapter tests
+# and the installer tests run in `mise run ci` and in the CI workflow, not in a
+# hook. The hooks call the commands directly: `mise run` fails when mise is not
+# active in the shell that pushes.
 
 [[repos]]
 repo = "local"
-hooks = [
-  {
-    id = "cargo-fmt",
-    name = "cargo fmt --check",
-    language = "system",
-    entry = "cargo fmt --check",
-    pass_filenames = false,
-    always_run = true,
-  },
-  {
-    id = "cargo-clippy",
-    name = "cargo clippy --workspace --all-targets --locked -- -D warnings",
-    language = "system",
-    entry = "cargo clippy --workspace --all-targets --locked -- -D warnings",
-    pass_filenames = false,
-    always_run = true,
-  },
-  {
-    id = "cargo-doc",
-    name = "cargo doc --workspace --no-deps --document-private-items --locked",
-    language = "system",
-    entry = "cargo doc --workspace --no-deps --document-private-items --locked",
-    env = { RUSTDOCFLAGS = "-D warnings" },
-    pass_filenames = false,
-    always_run = true,
-  },
-  {
-    id = "cargo-test",
-    name = "cargo nextest run --workspace --locked",
-    language = "system",
-    entry = "cargo nextest run --workspace --locked",
-    pass_filenames = false,
-    always_run = true,
-  },
-  {
-    id = "omp-extension-test",
-    name = "mise exec Bun test for OMP extension",
-    language = "system",
-    entry = "mise exec -c \"bun test plugins/semctx/adapters/omp/index.test.ts\"",
-    pass_filenames = false,
-    always_run = true,
-  },
-  {
-    id = "bootstrap-installer-test",
-    name = "Bootstrap installer verification tests",
-    language = "system",
-    entry = "python3 tests/bootstrap_installers.py",
-    pass_filenames = false,
-    always_run = true,
-  },
-  {
-    id = "release-source-test",
-    name = "Release source verification tests",
-    language = "system",
-    entry = "python3 tests/release_source.py",
-    pass_filenames = false,
-    always_run = true,
-  },
-]
+
+[[repos.hooks]]
+id = "cargo-fmt"
+name = "cargo fmt --all -- --check"
+entry = "cargo fmt --all -- --check"
+language = "system"
+pass_filenames = false
+always_run = true
+stages = ["pre-push"]
+
+[[repos.hooks]]
+id = "cargo-clippy"
+name = "cargo clippy --workspace --all-targets"
+entry = "python scripts/lint_cargo.py clippy --workspace --all-targets --locked -- -D warnings"
+language = "system"
+pass_filenames = false
+always_run = true
+stages = ["pre-push"]
+
+[[repos.hooks]]
+id = "policy"
+name = "python scripts/check_policy.py"
+entry = "python scripts/check_policy.py"
+language = "system"
+pass_filenames = false
+always_run = true
+stages = ["pre-push"]

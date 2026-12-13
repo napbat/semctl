@@ -1,0 +1,9 @@
+# Thresholds and scopes only (AGENTS.md, "Lints"). Do not add an entry here to
+# hide a lint.
+#
+# `too_many_lines` keeps the Clippy default of 100 lines for each function.
+
+# `clippy::unwrap_used` and `clippy::dbg_macro` (`Cargo.toml`) apply to the
+# product code. A test may unwrap: a panic is its failure report.
+allow-unwrap-in-tests = true
+allow-dbg-in-tests = true

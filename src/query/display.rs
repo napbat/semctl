@@ -6,7 +6,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::client::{Client, api};
-use crate::engine::CoordinatorStatus;
+use crate::engine::coordinator::CoordinatorStatus;
 
 use super::render::{HitContext, strip_verbatim_prefix};
 use super::source::HitSource;

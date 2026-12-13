@@ -10,7 +10,7 @@
 //! has one environment and one working directory; a session must not be
 //! described by them.
 
-pub(crate) mod credentials;
+mod credentials;
 
 use std::{path::PathBuf, time::Duration};
 

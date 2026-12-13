@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::sync::MAX_FILE_BYTES;
+use crate::sync::walker::MAX_FILE_BYTES;
 
 use crate::client::{Client, api};
 

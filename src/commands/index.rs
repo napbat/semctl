@@ -16,7 +16,7 @@ use tracing::{debug, info, warn};
 
 use crate::cli::Cli;
 use crate::client::{self, Client, api};
-use crate::engine::Scheduler;
+use crate::engine::scheduler::Scheduler;
 use crate::sync::{SyncLimits, SyncProgress};
 
 #[derive(Debug, Args)]

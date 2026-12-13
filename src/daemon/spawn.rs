@@ -149,6 +149,10 @@ const CREATION_FLAGS: u32 = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP;
 /// Best effort: a handle that cannot be adjusted leaves the old behavior for
 /// that one stream, and the daemon still starts.
 #[cfg(windows)]
+#[expect(
+    unsafe_code,
+    reason = "GetStdHandle and SetHandleInformation are Win32 calls"
+)]
 fn shield_standard_handles() {
     use windows_sys::Win32::Foundation::{
         HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
@@ -187,6 +191,7 @@ fn shield_standard_handles() {
 /// Run this check in the child before endpoint publication, not in the parent
 /// after spawning: another client could attach before a parent-side check.
 #[cfg(windows)]
+#[expect(unsafe_code, reason = "IsProcessInJob is a Win32 call")]
 pub(crate) fn ensure_detached() -> Result<()> {
     use windows_sys::Win32::System::JobObjects::IsProcessInJob;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -208,7 +213,7 @@ pub(crate) fn ensure_detached() -> Result<()> {
 /// Unix has no job objects. [`detach`] already put the daemon in its own
 /// process group, so nothing else ties it to the client.
 #[cfg(unix)]
-#[allow(
+#[expect(
     clippy::unnecessary_wraps,
     reason = "matches the fallible Windows check"
 )]

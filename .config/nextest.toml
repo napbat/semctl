@@ -1,0 +1,45 @@
+# Test runner settings (cargo-nextest). nextest runs each test in its own
+# process, so one stuck test cannot hold the rest of a test binary.
+#
+# The profiles:
+#
+# - `default`: the run of the inner loop (`mise run check-changed`). It
+#   leaves out the heavy tier (`default-filter` below).
+# - `ci`: every test of the default run and the heavy tier. `mise run ci` and
+#   the CI workflow run this profile before a merge.
+# - `slow`: every test, with the limits of a loaded or slow machine, such as a
+#   hosted macOS runner or a workstation under a build.
+#
+# The tests marked `#[ignore]` need a process outside every Windows job, or
+# are the helper subprocess of another test (`tests/daemon_windows_jobs.rs`).
+# No profile runs them. Run the first one with the test binary directly.
+
+[profile.default]
+# A test that runs longer than 10 s is reported as slow. A test that runs
+# longer than 60 s is stopped and fails: no test of semctl needs that long, so
+# it is a hang.
+slow-timeout = { period = "10s", terminate-after = 6, grace-period = "2s" }
+fail-fast = false
+status-level = "fail"
+final-status-level = "slow"
+# The heavy tier: each test below took 5 seconds or more (Windows workstation,
+# December 2026; the whole default run took 7 s of wall time for 900 tests).
+# The default run leaves them out. The `ci` profile runs them. To run one of
+# them while you work, add `--profile ci` (or `--ignore-default-filter`). When
+# a test of the default run grows past about 5 seconds, add it here; when a
+# test here gets below about 2 seconds, remove it (AGENTS.md, "Tests").
+default-filter = """
+not (
+  (binary_id(semctl::sync_uploads) & test(=a_dropped_connection_is_retried_and_the_sync_completes))
+)
+"""
+
+# Every test of the default run and the heavy tier.
+[profile.ci]
+default-filter = "all()"
+
+# Every test, with fewer threads and longer limits.
+[profile.slow]
+default-filter = "all()"
+test-threads = 4
+slow-timeout = { period = "60s", terminate-after = 5, grace-period = "5s" }

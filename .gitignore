@@ -1,3 +1,6 @@
 /target
 /.claude/settings.local.json
 /.omp/plugins/
+
+# The bytecode of the scripts of `scripts/`.
+__pycache__/

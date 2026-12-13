@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize};
 
 use super::VERSION;
 use super::serve::Daemon;
-use crate::engine::{CoordinatorStatus, SchedulerUsage};
+use crate::engine::coordinator::CoordinatorStatus;
+use crate::engine::scheduler::SchedulerUsage;
 
 /// One daemon, as its status answer describes it.
 #[derive(Debug, Serialize, Deserialize)]
@@ -99,8 +100,7 @@ mod tests {
     use std::path::PathBuf;
 
     use super::{DaemonStatus, StopAck};
-    use crate::engine::CoordinatorStatus;
-    use crate::engine::coordinator::WatcherState;
+    use crate::engine::coordinator::{CoordinatorStatus, WatcherState};
     use crate::engine::scheduler::{PermitUsage, SchedulerUsage};
     use crate::mcp::readiness::FirstIndexPhase;
     use crate::sync::SyncProgress;

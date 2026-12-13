@@ -5,8 +5,7 @@ use super::{
 };
 use crate::client::Client;
 use crate::client::stub::{Reply, Stub};
-use crate::engine::CoordinatorStatus;
-use crate::engine::coordinator::WatcherState;
+use crate::engine::coordinator::{CoordinatorStatus, WatcherState};
 use crate::mcp::readiness::FirstIndexPhase;
 use crate::query::render::{
     markdown_cell, markdown_code, render_fenced, render_outline, render_projects,

@@ -59,6 +59,7 @@ const DAEMON_IN_JOB: &str = "cannot serve a shared daemon inside a Windows job";
 /// terminates all assigned processes, including a daemon started by old code.
 struct Job(HANDLE);
 
+#[expect(unsafe_code, reason = "the job object functions are Win32 calls")]
 impl Job {
     fn new(allow_breakaway: bool) -> Self {
         // SAFETY: null attributes select a noninheritable handle. The null
@@ -107,6 +108,7 @@ impl Job {
     }
 }
 
+#[expect(unsafe_code, reason = "CloseHandle is a Win32 call")]
 impl Drop for Job {
     fn drop(&mut self) {
         // SAFETY: this guard owns the only job handle and closes it once.
@@ -328,6 +330,7 @@ impl Drop for StopDaemon<'_> {
 
 /// Return the pid of the daemon a client started, after proving that the
 /// daemon is outside that client's job.
+#[expect(unsafe_code, reason = "the process and job queries are Win32 calls")]
 async fn daemon_outside(root: &Path, job: &Job) -> u64 {
     let status = Endpoint::status(root)
         .await
@@ -490,6 +493,7 @@ async fn a_daemon_started_in_a_breakaway_job_outlives_that_job() {
 ///
 /// Without this check, an environment that retains every child would make the
 /// success case fail for a reason unrelated to semctl.
+#[expect(unsafe_code, reason = "IsProcessInJob is a Win32 call")]
 fn assert_breakaway_possible() {
     use std::os::windows::process::CommandExt;
 

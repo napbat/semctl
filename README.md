@@ -638,25 +638,26 @@ cap: four successful nudges per clear/compact segment).
 
 ## Development
 
-Run `mise install` to install the repository's Rust and Bun toolchains. Install
-Python 3, a POSIX shell, and PowerShell 7 for the bootstrap tests.
-Run `prek install` once to install the pre-commit hook. The complete local and CI
-gate is:
+Run `mise install` to install the repository's Rust, Bun, Python, nextest, and
+prek tools. Install a POSIX shell and PowerShell 7 for the bootstrap tests. Run
+`prek install` once to install the pre-push hooks: the format check, Clippy, and
+the source policy (`scripts/check_policy.py`).
+
+Before you report a change as complete, run the checks of the areas that it
+reaches:
 
 ```sh
-prek run --all-files
+mise run check-changed
 ```
 
-The configured hooks run:
+Before a merge, run every check. CI runs the same checks, and runs Clippy, the
+documentation build, and the Rust tests on Linux, Windows, and macOS:
 
 ```sh
-cargo fmt --check
-cargo clippy --workspace --all-targets --locked -- -D warnings
-RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --document-private-items --locked
-cargo nextest run --workspace --locked
-mise exec -c "bun test plugins/semctx/adapters/omp/index.test.ts"
-python3 tests/bootstrap_installers.py
+mise run ci
 ```
+
+[`AGENTS.md`](AGENTS.md) lists each check and the area it covers.
 
 The installer test runs the `sh` and `pwsh` installer cases for each shell that
 is installed. It skips a missing shell and reports the skip. CI runs `sh` on

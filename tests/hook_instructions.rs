@@ -1,3 +1,6 @@
+//! The usage manual that the agent hooks emit: once at startup and again
+//! after a context reset, without a server connection.
+
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;

@@ -238,7 +238,13 @@ fn absolute(directory: &Path, path: &Path) -> PathBuf {
     }
 }
 
-#[allow(clippy::unnecessary_wraps)] // Unix paths are arbitrary bytes; other platforms can reject encoding.
+#[cfg_attr(
+    unix,
+    expect(
+        clippy::unnecessary_wraps,
+        reason = "Unix paths are arbitrary bytes; other platforms can reject the encoding"
+    )
+)]
 fn path_from_bytes(bytes: &[u8]) -> Result<PathBuf> {
     #[cfg(unix)]
     {
