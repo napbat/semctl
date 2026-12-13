@@ -97,22 +97,30 @@ pub(crate) struct Endpoint {
 impl Endpoint {
     /// The endpoint for this process: its configuration directory, its build
     /// version, and the user it runs as.
-    #[cfg(unix)]
     pub(crate) fn current() -> Result<Self> {
-        let config_dir = config_directory()?;
+        Self::serving(&config_directory()?, VERSION)
+    }
+
+    /// The endpoint of the daemon of build `version` for `config_dir`, as the
+    /// user of this process.
+    #[cfg(unix)]
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "matches the fallible Windows form"
+    )]
+    pub(crate) fn serving(config_dir: &Path, version: &str) -> Result<Self> {
         let uid = unix::current_uid();
-        let id = identity(&config_dir, VERSION, &uid.to_string());
+        let id = identity(config_dir, version, &uid.to_string());
         let runtime_dir = unix::runtime_dir(&id, uid);
         Ok(Self::in_runtime_dir(runtime_dir, id, uid))
     }
 
-    /// The endpoint for this process: its configuration directory, its build
-    /// version, and the user it runs as.
+    /// The endpoint of the daemon of build `version` for `config_dir`, as the
+    /// user of this process.
     #[cfg(windows)]
-    pub(crate) fn current() -> Result<Self> {
-        let config_dir = config_directory()?;
+    pub(crate) fn serving(config_dir: &Path, version: &str) -> Result<Self> {
         let user_sid = windows::current_user_sid()?;
-        let id = identity(&config_dir, VERSION, &user_sid);
+        let id = identity(config_dir, version, &user_sid);
         let log_path = windows::log_path(&id)?;
         Ok(Self {
             pipe_name: windows::pipe_name(&id),

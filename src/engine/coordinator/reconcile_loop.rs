@@ -4,7 +4,9 @@
 //! retry at all: another attempt cannot succeed until a person acts. While a
 //! checkout is refused, the loop only rereads the local binding evidence on a
 //! short timer, and a run starts again when that evidence changes or a new
-//! first index asks for one (see [`super::binding`]).
+//! first index asks for one (see [`super::binding`]). A paused process (see
+//! [`crate::sync::SyncOwner`]) rereads the sync owner record on the same
+//! timer, and syncs again when the rules let it.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -22,8 +24,9 @@ use super::{
 
 const RETRY_DELAY: Duration = Duration::from_secs(5);
 const RETRY_DELAY_MAX: Duration = Duration::from_secs(60);
-/// How often a refused checkout rereads its local binding evidence. The read
-/// sends no request, so a short interval costs two small file reads.
+/// How often a refused checkout rereads its local binding evidence, and a
+/// paused process rereads the sync owner record. The reads send no request, so
+/// a short interval costs a few small file reads.
 const REFUSAL_CHECK_EVERY: Duration = Duration::from_secs(10);
 
 /// What one pass of the loop did.
@@ -37,6 +40,9 @@ pub(super) enum RunResult {
     Refused,
     /// The checkout stays refused and nothing changed. No request was sent.
     Skipped,
+    /// Another semctl version owns local sync, or this executable was
+    /// replaced. No request was sent.
+    Paused,
 }
 
 pub(super) struct ReconcileLoop {
@@ -104,8 +110,9 @@ impl ReconcileLoop {
                 due = coalesce(due, Some(Trigger::Explicit));
             }
             // A pending retry already scans every path. Extra events do not
-            // need another policy read while that retry waits. A refused
-            // checkout ignores edits: they cannot change the refusal.
+            // need another policy read while that retry waits. A refused or
+            // paused checkout ignores edits: they cannot end the refusal or
+            // the pause.
             if due.is_none() && pending.is_none() && refusal_check.is_none() && !events.is_empty() {
                 let (relevant, next_observed) = relevance(&root, events, observed).await;
                 observed = next_observed;
@@ -128,15 +135,20 @@ impl ReconcileLoop {
             let result = coordinator
                 .run_once(trigger, &self.reconciler, &self.scan_permits, &self.limits)
                 .await;
-            refusal_check = matches!(result, RunResult::Refused | RunResult::Skipped)
-                .then(|| Instant::now() + REFUSAL_CHECK_EVERY);
+            refusal_check = matches!(
+                result,
+                RunResult::Refused | RunResult::Skipped | RunResult::Paused
+            )
+            .then(|| Instant::now() + REFUSAL_CHECK_EVERY);
             match result {
                 RunResult::Skipped => continue,
                 RunResult::Retry => {
                     retry.failed();
                     pending = Some(trigger);
                 }
-                RunResult::Done | RunResult::Refused => retry = RetryBackoff::default(),
+                RunResult::Done | RunResult::Refused | RunResult::Paused => {
+                    retry = RetryBackoff::default();
+                }
             }
             coordinator.run.lock().await.retry_at = retry.deadline;
             coordinator.progress.notify_status();

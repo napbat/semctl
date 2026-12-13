@@ -29,9 +29,7 @@
 //! [`CheckoutCoordinator::renew_first_index_gate`], which holds the gate slot
 //! while it reads that gate's own state.
 
-use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -47,12 +45,15 @@ use super::scheduler;
 use super::watch_hub::{WatchBatch, WatchRegistration};
 use crate::client::Client;
 use crate::mcp::readiness::InitialIndexGate;
-use crate::sync::{self, LastJob, SyncCache, SyncLimits, SyncOutcome, SyncTarget};
+use crate::sync::{
+    LastJob, ManifestPost, SyncCache, SyncLimits, SyncOutcome, SyncPause, SyncProgress, SyncTarget,
+};
 
 mod binding;
 mod embedding;
 mod progress;
 mod reconcile_loop;
+mod reconciler;
 mod relevance;
 mod status;
 
@@ -65,6 +66,9 @@ pub(crate) use embedding::initial_job_result;
 use embedding::wait_for_embedding_job;
 pub(crate) use progress::ProgressSlot;
 use reconcile_loop::{ReconcileLoop, RunResult};
+#[cfg(test)]
+pub(crate) use reconciler::{EvidenceRead, IdleReconciler, JobAwaited, OwnershipRead, Reconciled};
+pub(crate) use reconciler::{ReconcileRun, Reconciler, SyncReconciler};
 #[cfg(test)]
 use relevance::is_interesting;
 use relevance::{refresh_external_watches, relevance};
@@ -116,101 +120,6 @@ impl Trigger {
     }
 }
 
-/// One reconcile request, with everything the reconcile owns.
-pub(crate) struct ReconcileRun {
-    pub(crate) client: Client,
-    pub(crate) root: PathBuf,
-    /// The codebase to sync into, and what the sync may do when the server
-    /// refuses it.
-    pub(crate) target: SyncTarget,
-    pub(crate) cache: Arc<Mutex<SyncCache>>,
-    pub(crate) limits: SyncLimits,
-    /// Where the reconcile reports its milestones for status callers.
-    pub(crate) progress: Arc<ProgressSlot>,
-}
-
-/// A reconcile in progress. Boxed and `'static`, so an implementation must own
-/// everything it needs instead of borrowing itself.
-pub(crate) type Reconciled =
-    Pin<Box<dyn Future<Output = Result<SyncOutcome, ReconcileError>> + Send>>;
-/// A job poll in progress.
-pub(crate) type JobAwaited = Pin<Box<dyn Future<Output = Result<(), String>> + Send>>;
-/// A read of the local binding evidence in progress.
-pub(crate) type EvidenceRead = Pin<Box<dyn Future<Output = BindingEvidence> + Send>>;
-
-/// How a coordinator does its work.
-///
-/// Production uses [`SyncReconciler`]. Tests use a counting fake, so the
-/// trigger, coalescing, and cancellation behavior can be checked without a
-/// server and without a checkout.
-pub(crate) trait Reconciler: Send + Sync + 'static {
-    /// Walk the checkout, diff it against the server, and upload what changed.
-    fn reconcile(&self, run: ReconcileRun) -> Reconciled;
-
-    /// Observe one embedding job without blocking the reconcile loop.
-    fn await_job(&self, client: Client, job_id: String, observer: JobObserver) -> JobAwaited;
-
-    /// Read the local facts that the binding of the checkout at `root`
-    /// depends on. See [`BindingEvidence`]. The default knows no facts, so a
-    /// fake that does not test them never sees them change.
-    fn binding_evidence(&self, _root: PathBuf, _stored_login: bool) -> EvidenceRead {
-        Box::pin(std::future::ready(BindingEvidence::default()))
-    }
-}
-
-/// The production reconciler: the shared sync engine and the job poll.
-pub(crate) struct SyncReconciler;
-
-impl Reconciler for SyncReconciler {
-    fn reconcile(&self, run: ReconcileRun) -> Reconciled {
-        Box::pin(async move {
-            sync::sync_with_progress(
-                &run.client,
-                &run.root,
-                run.target,
-                &run.cache,
-                &run.limits,
-                |progress| run.progress.publish(progress),
-            )
-            .await
-            .map_err(ReconcileError::from_sync)
-        })
-    }
-
-    fn await_job(&self, client: Client, job_id: String, observer: JobObserver) -> JobAwaited {
-        Box::pin(async move { wait_for_embedding_job(&client, &job_id, &observer).await })
-    }
-
-    fn binding_evidence(&self, root: PathBuf, stored_login: bool) -> EvidenceRead {
-        Box::pin(async move {
-            // Two small files, read off the runtime worker. A failed read
-            // counts as unknown evidence, which the next read can change.
-            tokio::task::spawn_blocking(move || BindingEvidence::read(&root, stored_login))
-                .await
-                .unwrap_or_default()
-        })
-    }
-}
-
-/// A reconcile that never finishes.
-///
-/// Tests that check ownership rather than reconciling use it: a coordinator
-/// built with it keeps exactly the state the test gave it, and it needs neither
-/// a server nor a checkout on disk.
-#[cfg(test)]
-pub(crate) struct IdleReconciler;
-
-#[cfg(test)]
-impl Reconciler for IdleReconciler {
-    fn reconcile(&self, _run: ReconcileRun) -> Reconciled {
-        Box::pin(std::future::pending())
-    }
-
-    fn await_job(&self, _client: Client, _job_id: String, _observer: JobObserver) -> JobAwaited {
-        Box::pin(std::future::pending())
-    }
-}
-
 /// Whether this checkout has a realtime watcher.
 ///
 /// The daemon status line carries this value, so it is also a wire type.
@@ -237,6 +146,9 @@ struct RunState {
     /// The login the binding was confirmed under, and a refusal that stops
     /// automatic syncs.
     binding: BindingState,
+    /// Why this process does not sync now: another semctl version owns local
+    /// sync, or this executable was replaced.
+    paused: Option<SyncPause>,
 }
 
 /// Everything one coordinator needs to exist. The registry fills it; the watch
@@ -422,9 +334,7 @@ impl CheckoutCoordinator {
         self.gate.lock().await.clone()
     }
 
-    pub(crate) fn subscribe_status(
-        &self,
-    ) -> tokio::sync::watch::Receiver<Option<sync::SyncProgress>> {
+    pub(crate) fn subscribe_status(&self) -> tokio::sync::watch::Receiver<Option<SyncProgress>> {
         self.progress.subscribe()
     }
 
@@ -470,6 +380,7 @@ impl CheckoutCoordinator {
                 remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0)
             }),
             refusal: run.binding.refusal().cloned(),
+            paused: run.paused.clone(),
         }
     }
 
@@ -602,6 +513,44 @@ impl CheckoutCoordinator {
             .await
     }
 
+    /// Apply the sync owner rules before a run (see [`crate::sync::SyncOwner`]).
+    ///
+    /// `None` means that this process does not sync now. The reason is kept
+    /// for status, and a first index that waits for this run fails with it,
+    /// so its caller does not wait for a run that cannot come. `Some(true)`
+    /// means that this run ends a pause: another version may have changed
+    /// what the server holds meanwhile.
+    async fn admit_owner(&self, reconciler: &Arc<dyn Reconciler>) -> Option<bool> {
+        let ownership = reconciler.ownership().await;
+        let mut state = self.run.lock().await;
+        match ownership {
+            Ok(()) => {
+                let resumed = state.paused.take().is_some();
+                if resumed {
+                    info!(root = %self.root.display(), "this semctl owns local sync again; automatic sync resumes");
+                }
+                Some(resumed)
+            }
+            Err(pause) => {
+                if state.paused.as_ref() != Some(&pause) {
+                    warn!(
+                        root = %self.root.display(),
+                        reason = %pause.reason,
+                        next = %pause.next,
+                        "automatic sync paused; this process keeps serving its sessions",
+                    );
+                }
+                state.paused = Some(pause.clone());
+                drop(state);
+                if let Some(gate) = self.gate().await {
+                    gate.finish(Err(format!("local sync paused: {pause}")))
+                        .await;
+                }
+                None
+            }
+        }
+    }
+
     /// One reconcile, from admission to recorded result.
     async fn run_once(
         self: &Arc<Self>,
@@ -610,6 +559,9 @@ impl CheckoutCoordinator {
         scan_permits: &Arc<Semaphore>,
         limits: &SyncLimits,
     ) -> RunResult {
+        let Some(resumed) = self.admit_owner(reconciler).await else {
+            return RunResult::Paused;
+        };
         let evidence = self.binding_evidence(reconciler).await;
         let admission = self.run.lock().await.binding.admit(trigger, &evidence);
         let Admission::Run { resume } = admission else {
@@ -626,6 +578,7 @@ impl CheckoutCoordinator {
             state.retry_at = None;
             state.binding.target(codebase, &evidence, resume)
         };
+        let post = manifest_post(trigger, &target, resumed);
         // Clearing follows recording, so observers cannot see an old success
         // between a failed upload's last milestone and its error.
         let progress = self.progress.scope();
@@ -638,6 +591,7 @@ impl CheckoutCoordinator {
                 client: client.clone(),
                 root: self.root.clone(),
                 target,
+                post,
                 cache: self.cache.clone(),
                 limits: limits.clone(),
                 progress: self.progress.clone(),
@@ -892,6 +846,20 @@ impl CoordinatorTask {
         };
         let handle = tokio::spawn(loop_state.run());
         *lock(&coordinator.task) = Some(handle);
+    }
+}
+
+/// Whether a run sends a manifest that the server already accepted.
+///
+/// Only an automatic run into a confirmed binding may skip it. A first run, a
+/// request of a person, a new binding, and the end of a pause send it: each
+/// can find the server in another state than the last accepted manifest left.
+fn manifest_post(trigger: Trigger, target: &SyncTarget, resumed: bool) -> ManifestPost {
+    let automatic = matches!(trigger, Trigger::Watch | Trigger::Periodic);
+    if automatic && !resumed && matches!(target, SyncTarget::Bound(_)) {
+        ManifestPost::WhenChanged
+    } else {
+        ManifestPost::Always
     }
 }
 

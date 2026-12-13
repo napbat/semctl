@@ -155,8 +155,12 @@ async fn git_output(command: &mut Command) -> std::io::Result<std::process::Outp
 
 /// Whether the working tree has uncommitted changes (`git status --porcelain`
 /// non-empty). Treated as clean when git isn't available.
+///
+/// `--no-optional-locks` keeps this read from writing the index. A plain
+/// `git status` rewrites the index when it refreshes stale file times, and the
+/// file watcher reports that write, which started the next sync.
 pub(super) async fn git_is_dirty(dir: &Path) -> bool {
-    git_capture(dir, &["status", "--porcelain"])
+    git_capture(dir, &["--no-optional-locks", "status", "--porcelain"])
         .await
         .is_some_and(|s| !s.is_empty())
 }

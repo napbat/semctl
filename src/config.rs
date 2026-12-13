@@ -288,6 +288,12 @@ pub(crate) fn sync_cache_dir() -> Result<PathBuf> {
     Ok(config_dir()?.join("sync-cache"))
 }
 
+/// The record of the semctl version that owns local sync for this
+/// configuration (see [`crate::sync::SyncOwner`]).
+pub(crate) fn sync_owner_path() -> Result<PathBuf> {
+    Ok(config_dir()?.join("sync-owner.json"))
+}
+
 /// The legacy `~/.config/semctx/` directory this CLI shipped under before it was
 /// renamed to `semctl`. Read-only fallback so an existing login/config survives
 /// the rename; nothing is ever written here.

@@ -43,6 +43,24 @@ pub struct SyncCache {
     // The blocking scanner owns this lock. Cancelling its async caller cannot
     // let another scan access the cache before that worker stops.
     pub(super) state: Arc<Mutex<CacheState>>,
+    /// The last manifest that the server accepted from a sync with this cache.
+    pub(super) accepted: Option<AcceptedManifest>,
+}
+
+/// A manifest that the server accepted, and the answer it gave.
+///
+/// A sync that has nothing new to say does not send the same manifest again
+/// (see [`super::ManifestPost::WhenChanged`]). It reports this answer instead.
+#[derive(Debug)]
+pub(super) struct AcceptedManifest {
+    /// The digest of the codebase and the request body of the manifest.
+    pub(super) digest: blake3::Hash,
+    /// The codebase that accepted the manifest.
+    pub(super) codebase_id: String,
+    /// The job that the manifest queued.
+    pub(super) job_id: String,
+    /// When the server accepted it.
+    pub(super) at: tokio::time::Instant,
 }
 
 #[derive(Default)]
@@ -83,6 +101,7 @@ impl SyncCache {
                 persist: true,
                 ..CacheState::default()
             })),
+            accepted: None,
         }
     }
 }

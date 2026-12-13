@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use notify::Event;
+use notify::event::{EventKind, ModifyKind};
 use tracing::warn;
 
 use super::{CheckoutCoordinator, Watch, WatcherState, lock};
@@ -28,7 +29,7 @@ pub(super) async fn relevance(
     let root = root.to_path_buf();
     blocking::run(move |cancellation| {
         if !events.iter().any(|event| {
-            can_change_tree(event)
+            changes_tree(event)
                 && event
                     .paths
                     .iter()
@@ -77,13 +78,29 @@ pub(super) async fn refresh_external_watches(coordinator: &Arc<CheckoutCoordinat
     }
 }
 
+/// Whether `event` can change the manifest.
+///
+/// The own modification of a directory cannot. Windows reports one for a
+/// directory each time an entry in it is added, removed, or renamed, and that
+/// entry has an event of its own. Git reports such an event for `.git` each
+/// time it rewrites the index. Counting it let one sync start the next: a
+/// sync runs `git status`, which can rewrite the index. A rename and a rescan
+/// request still count.
+fn changes_tree(event: &Event) -> bool {
+    let directory_touch = matches!(event.kind, EventKind::Modify(kind) if !matches!(kind, ModifyKind::Name(_)))
+        && !event.need_rescan()
+        && !event.paths.is_empty()
+        && event.paths.iter().all(|path| path.is_dir());
+    can_change_tree(event) && !directory_touch
+}
+
 /// Whether any tree change of `events` can change the manifest. The policy
 /// decides the batch at once, so a checkout costs one Git query for it.
 /// Filesystem errors wake the authoritative scanner, which fails closed.
 pub(super) fn is_interesting(events: &[Event], policy: &mut SourcePolicy) -> bool {
     let paths: Vec<PathBuf> = events
         .iter()
-        .filter(|event| can_change_tree(event))
+        .filter(|event| changes_tree(event))
         .flat_map(|event| event.paths.iter().cloned())
         .collect();
     !paths.is_empty()

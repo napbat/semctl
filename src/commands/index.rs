@@ -8,6 +8,7 @@
 //! drives the same engine in the background.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::Args;
@@ -17,7 +18,7 @@ use tracing::{debug, info, warn};
 use crate::cli::Cli;
 use crate::client::{self, Client, api};
 use crate::engine::scheduler::Scheduler;
-use crate::sync::{SyncLimits, SyncProgress, SyncTarget};
+use crate::sync::{ManifestPost, SyncLimits, SyncOwner, SyncProgress, SyncTarget};
 
 #[derive(Debug, Args)]
 pub struct IndexArgs {
@@ -66,6 +67,12 @@ pub async fn run(args: IndexArgs, cli: &Cli) -> Result<()> {
     let client = client::from_cli(cli)?;
     let dir = std::fs::canonicalize(&args.path)
         .with_context(|| format!("resolve path {}", args.path.display()))?;
+    // Only one semctl version syncs the checkouts of one configuration: the
+    // file rules of another version would delete files that it indexes.
+    let admitted = Arc::new(SyncOwner::for_this_process()).admit().await?;
+    if admitted.sweep_legacy {
+        crate::daemon::control::stop_legacy_daemons().await;
+    }
 
     // Persist the content hashes of the last scan. Every scan hashes current
     // bytes before it calls a file unchanged. Source contents are not cached
@@ -83,6 +90,7 @@ pub async fn run(args: IndexArgs, cli: &Cli) -> Result<()> {
         &client,
         &dir,
         target,
+        ManifestPost::Always,
         &cache,
         &limits,
         report_sync_progress,

@@ -40,6 +40,16 @@ use crate::term::{ok, say};
 
 pub async fn run(cli: &Cli) -> Result<()> {
     let binary_updated = update_binary(cli).await?;
+    if binary_updated {
+        // A legacy daemon cannot see the new version, so it would go on
+        // syncing with its old file rules while its sessions last.
+        for ack in crate::daemon::control::stop_legacy_daemons().await {
+            ok(&format!(
+                "stopped semctl daemon {} (v{}): that version cannot hand local sync to the new one",
+                ack.pid, ack.version
+            ));
+        }
+    }
     let integrations_updated = tokio::task::spawn_blocking(install::refresh_installed)
         .await
         .context("wait for installed agent integrations to refresh")?
@@ -198,7 +208,7 @@ pub(crate) async fn check_for_update(server_override: Option<&str>) -> Option<St
 /// How a published version relates to the running one, by numeric
 /// `(major, minor, patch)` precedence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum VersionCmp {
+pub(crate) enum VersionCmp {
     /// Published version is strictly newer than the running one.
     Newer,
     /// Same version.
@@ -224,7 +234,7 @@ fn is_upgrade(published: &str, running: &str) -> bool {
 /// precedence. Any `-prerelease` / `+build` suffix is ignored — releases publish
 /// plain `x.y.z` tags and `/releases/latest` never returns a prerelease — and an
 /// unparseable side yields [`VersionCmp::Unknown`].
-fn compare_versions(published: &str, running: &str) -> VersionCmp {
+pub(crate) fn compare_versions(published: &str, running: &str) -> VersionCmp {
     match (parse_version(published), parse_version(running)) {
         (Some(p), Some(r)) => match p.cmp(&r) {
             Ordering::Greater => VersionCmp::Newer,

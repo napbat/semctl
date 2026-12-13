@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use super::WatcherState;
 use super::embedding::EmbeddingStatus;
 use crate::mcp::readiness::FirstIndexPhase;
-use crate::sync::{SyncProgress, SyncRefusal};
+use crate::sync::{SyncPause, SyncProgress, SyncRefusal};
 
 /// One checkout, as `sync_status` and the daemon status see it.
 ///
@@ -48,6 +48,11 @@ pub(crate) struct CoordinatorStatus {
     /// new first index. Missing when syncs run, and on older producers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) refusal: Option<SyncRefusal>,
+    /// Why this process does not sync the checkout: another semctl version
+    /// owns local sync, or this executable was replaced. Missing when this
+    /// process syncs, and on older producers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) paused: Option<SyncPause>,
 }
 
 impl std::fmt::Display for CoordinatorStatus {
@@ -88,6 +93,9 @@ impl std::fmt::Display for CoordinatorStatus {
                 " stopped (no automatic retry) next: {}",
                 refusal.next
             )?;
+        }
+        if let Some(pause) = &self.paused {
+            write!(formatter, " paused ({}) next: {}", pause.reason, pause.next)?;
         }
         Ok(())
     }

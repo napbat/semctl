@@ -32,6 +32,7 @@ default-filter = """
 not (
   (binary_id(semctl::sync_uploads) & test(=a_dropped_connection_is_retried_and_the_sync_completes))
   | (binary_id(semctl::stale_codebase) & test(=the_background_sync_looks_up_once_and_stops_without_registering))
+  | (binary_id(semctl::sync_idle) & test(=an_idle_checkout_sends_no_manifest_until_a_file_changes))
 )
 """
 

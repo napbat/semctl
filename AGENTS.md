@@ -82,6 +82,17 @@ the OIDC (OpenID Connect) device-code flow.
   directory. The endpoint name carries a hash of both and the build version, so
   an old client attaches to the old daemon and a new client starts a new one.
 - The daemon picks its role before any Tokio runtime exists.
+- Only one semctl version syncs the checkouts of one configuration directory.
+  Every path that sends a manifest asks `SyncOwner` (`src/sync/owner.rs`)
+  first: the coordinator before each run, and `semctl index` before its sync.
+  The newest installed version owns sync. A process whose executable was
+  replaced on disk never syncs again. README.md ("One version syncs a
+  configuration") states the rules.
+- An automatic sync with no local change sends no manifest. It sends an
+  unchanged manifest again only after `RECONCILE_EVERY` (`src/sync.rs`). A
+  read-only Git probe of a sync must not write to the repository (for example,
+  `git --no-optional-locks status`): the watcher reports the write, and the
+  write then starts the next sync.
 - `SessionContext` is the only path by which per-session invocation state (the
   working directory and the `SEMCTX_*` session variables) enters the program.
 - `src/editing.rs` is the only filesystem mutation boundary for an edit plan.

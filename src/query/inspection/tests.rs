@@ -157,6 +157,7 @@ fn checkout(
         retry_after_secs: None,
         embedding: None,
         refusal: None,
+        paused: None,
     }
 }
 
