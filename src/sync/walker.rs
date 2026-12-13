@@ -9,7 +9,9 @@
 //!   - a built-in file-glob backstop ([`DEFAULT_EXCLUDE_FILE_GLOBS`]) for junk
 //!     that often isn't gitignored — lockfiles, minified/map assets, and
 //!     generated protobuf code;
-//!   - a byte-size cap.
+//!   - a byte-size cap;
+//!   - inside a Git checkout, no nested repository or linked worktree: each is
+//!     another checkout, as Git treats it.
 //!
 //! Content-level hygiene (empty / generated / minified) is [`is_indexable`],
 //! which the caller applies once it has actually read a new or changed file.

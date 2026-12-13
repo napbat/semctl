@@ -11,6 +11,7 @@
 //! without a remote keeps a checkout-specific slug because its name does not
 //! establish project identity.
 
+mod checkout_path;
 mod git;
 mod identity;
 
@@ -24,6 +25,7 @@ use crate::client::{
 };
 use git::{git_capture, git_is_dirty, git_remote, git_working_copy_root};
 
+pub(crate) use checkout_path::relative_path;
 pub(crate) use identity::{path_from_key, path_key, source_id as checkout_source_id};
 
 /// Where the checkout at `dir` is standing: its branch, its revision, the
