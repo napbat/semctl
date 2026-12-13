@@ -142,6 +142,9 @@ enum Card {
         path: String,
         outline: api::FileOutline,
     },
+    /// A file the server holds and derives nothing of (build output): it is
+    /// readable, and it has no symbol and no chunk.
+    Skipped { path: String, note: String },
     Symbol {
         name: String,
         definitions: Vec<api::SearchHit>,
@@ -178,7 +181,7 @@ pub(crate) async fn file_context(
         .values()
         .filter_map(|card| match card {
             Card::File { path, .. } => Some(path.as_str()),
-            Card::Symbol { .. } => None,
+            Card::Skipped { .. } | Card::Symbol { .. } => None,
         })
         .collect();
     let mut truncated = false;
@@ -265,16 +268,35 @@ async fn answer_targets(
                 let path = codebase_path(root, target);
                 outlines.spawn(async move {
                     let outline = fetch_outline(&client, &path).await;
-                    (index, kind, path, outline)
+                    // A skipped file has no outline; only then read its row.
+                    let skip = match &outline {
+                        Ok(found) if found.as_ref().is_none_or(|o| o.entries.is_empty()) => {
+                            super::inspection::catalog_file(
+                                &client,
+                                &path,
+                                super::inspection::SKIP_LOOKUP_PAGES,
+                            )
+                            .await
+                            .ok()
+                            .flatten()
+                            .and_then(|file| file.skip_note())
+                        }
+                        _ => None,
+                    };
+                    (index, kind, path, outline, skip)
                 });
             }
         }
     }
     let mut cards: BTreeMap<usize, Card> = BTreeMap::new();
     while let Some(joined) = outlines.join_next().await {
-        let Ok((index, kind, path, outline)) = joined else {
+        let Ok((index, kind, path, outline, skip)) = joined else {
             continue;
         };
+        if let Some(note) = skip {
+            cards.insert(index, Card::Skipped { path, note });
+            continue;
+        }
         match (outline, kind) {
             (Ok(Some(outline)), _) => {
                 cards.insert(index, Card::File { path, outline });
@@ -341,6 +363,14 @@ fn render_card(out: &mut String, parts: &Parts, lists: &Lists<'_>, index: usize,
             if let Some(links) = lists.links {
                 render_links(out, path, links.as_ref());
             }
+        }
+        Card::Skipped { path, note } => {
+            writeln!(
+                out,
+                "## {}\n{note}. The file is readable with read_source; it has no symbols and no chunks.",
+                markdown_code(path)
+            )
+            .expect("writing to a String cannot fail");
         }
         Card::Symbol { name, definitions } => {
             writeln!(out, "## symbol {}", markdown_code(name))
@@ -432,6 +462,7 @@ async fn lookup_callers(
                     wanted.push((*index, label, name));
                 }
             }
+            Card::Skipped { .. } => {}
             Card::Symbol { name, definitions } => {
                 let first = definitions.first();
                 let lookup = first

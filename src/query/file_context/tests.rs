@@ -348,3 +348,71 @@ fn an_absolute_target_in_the_checkout_becomes_a_codebase_path() {
         );
     }
 }
+
+const FILES: &str = "GET /v1/codebases/c/files?";
+
+#[tokio::test]
+async fn a_skipped_file_gets_a_card_that_names_it_build_output_without_symbols() {
+    // #214: the catalog row is `Skipped` with a reason; the outline is empty.
+    let stub = Stub::routes(vec![
+        (
+            "GET /v1/codebases/c/graph/outline?path=dist%2Fapp.js&",
+            outline("dist/app.js", &[]),
+        ),
+        (
+            FILES,
+            Reply::page(
+                r#"[{"path":"dist/app.js","size":9,"status":"Skipped","skipReason":"build_output"}]"#,
+                1,
+            ),
+        ),
+    ])
+    .await;
+
+    let output = file_context(
+        &client(&stub),
+        &FileContextRequest::new(&targets(&["dist/app.js"]), &["outline"]),
+    )
+    .await
+    .expect("the call answers");
+
+    assert!(output.text.contains("## `dist/app.js`"), "{}", output.text);
+    assert!(
+        output.text.contains("skipped: build output"),
+        "{}",
+        output.text
+    );
+    assert!(
+        output.text.contains("no symbols and no chunks"),
+        "{}",
+        output.text
+    );
+    assert!(!output.text.contains("dropped_targets"), "{}", output.text);
+}
+
+#[tokio::test]
+async fn a_file_without_an_outline_on_todays_server_is_not_called_skipped() {
+    // Today's server sends no `skipReason` and no `Skipped` status.
+    let stub = Stub::routes(vec![(
+        FILES,
+        Reply::page(
+            r#"[{"path":"src/gone.rs","size":9,"status":"Embedded"}]"#,
+            1,
+        ),
+    )])
+    .await;
+
+    let output = file_context(
+        &client(&stub),
+        &FileContextRequest::new(&targets(&["src/gone.rs"]), &["outline"]),
+    )
+    .await
+    .expect("the call answers");
+
+    assert!(!output.text.contains("skipped"), "{}", output.text);
+    assert!(
+        output.text.contains("not an indexed file"),
+        "{}",
+        output.text
+    );
+}

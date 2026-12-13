@@ -338,6 +338,10 @@ struct Symbol<'a> {
 struct Catalog {
     files: u32,
     bytes: i64,
+    embedded: u64,
+    skipped: u64,
+    failed: u64,
+    pending: u64,
 }
 
 #[derive(Serialize)]
@@ -351,6 +355,9 @@ struct Job<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     files_deleted: Option<i64>,
     files_failed: i64,
+    files_skipped: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    files_pending: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     chunk_count: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -598,7 +605,7 @@ pub(super) fn batch(client: &Client, symbols: &[api::SymbolHits]) -> Option<Valu
 pub(super) fn status(
     client: &Client,
     checkout: Option<&CoordinatorStatus>,
-    totals: &anyhow::Result<(u32, i64)>,
+    totals: &anyhow::Result<super::inspection::CatalogTotals>,
     job: Option<(&str, &anyhow::Result<api::JobStatus>)>,
 ) -> Option<Value> {
     // Never attach a coordinator root to a canonical or differently-bound copy.
@@ -613,10 +620,14 @@ pub(super) fn status(
         identity: Identity::new(client, coordinator.is_some()),
         data: Data::Status {
             coordinator,
-            catalog: totals
-                .as_ref()
-                .ok()
-                .map(|&(files, bytes)| Catalog { files, bytes }),
+            catalog: totals.as_ref().ok().map(|totals| Catalog {
+                files: totals.files,
+                bytes: totals.bytes,
+                embedded: totals.counts.embedded,
+                skipped: totals.counts.skipped,
+                failed: totals.counts.failed,
+                pending: totals.counts.pending,
+            }),
             catalog_error: totals.as_ref().err().map(ToString::to_string),
             job_id: job.map(|(id, _)| id),
             job: job_status.map(|status| Job {
@@ -625,6 +636,8 @@ pub(super) fn status(
                 files_embedded: status.files_embedded,
                 files_deleted: status.files_deleted,
                 files_failed: status.files_failed,
+                files_skipped: status.files_skipped,
+                files_pending: status.files_pending(),
                 chunk_count: status.chunk_count,
                 current_stage: status.current_stage.as_deref(),
                 operations_per_second: status.operations_per_second,

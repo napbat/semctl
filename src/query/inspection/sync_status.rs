@@ -3,7 +3,7 @@
 
 use std::fmt::Write;
 
-use super::{FILES_PAGE_MAX, fetch_files_page, human_bytes};
+use super::{CatalogTotals, FILES_PAGE_MAX, fetch_files_page, human_bytes};
 use crate::client::{Client, api};
 use crate::engine::coordinator::CoordinatorStatus;
 use crate::mcp::readiness::FirstIndexPhase;
@@ -54,7 +54,7 @@ pub async fn sync_status(
     let mut out = format!(
         "{} · {}",
         markdown_code(label.as_deref().unwrap_or(codebase_id)),
-        sync_summary(checkout, job_status, status_error.is_some()),
+        headline(checkout, job_status, status_error.is_some(), &totals),
     );
     let local_attempt = checkout.is_some_and(|status| {
         status.running
@@ -205,17 +205,23 @@ fn diagnostic_preview(reason: &str) -> String {
 fn render_sync_state(
     out: &mut String,
     checkout: Option<&CoordinatorStatus>,
-    totals: &anyhow::Result<(u32, i64)>,
+    totals: &anyhow::Result<CatalogTotals>,
     job: Option<&api::JobStatus>,
 ) {
     match totals {
-        Ok((files, bytes)) => {
+        Ok(totals) => {
             writeln!(
                 out,
-                "Persisted catalog: {files} files; {} ({bytes} bytes).  ",
-                human_bytes(*bytes)
+                "Persisted catalog: {} files; {} ({} bytes); {}.  ",
+                totals.files,
+                human_bytes(totals.bytes),
+                totals.bytes,
+                totals.counts,
             )
             .expect("writing to a String cannot fail");
+            if totals.counts.skipped > 0 {
+                out.push_str("Skipped files are complete: listed and readable, with no symbol or chunk (for example build output).  \n");
+            }
         }
         Err(_) => out.push_str("Persisted catalog totals: unknown (request failed).  \n"),
     }
@@ -360,10 +366,13 @@ pub(super) fn render_job(job_id: &str, j: &api::JobStatus) -> String {
 
 /// Named wire counters are evidence, not a derived completion ratio.
 fn render_job_counts(out: &mut String, job: &api::JobStatus) {
+    let pending = job.files_pending();
     for (index, (label, count)) in [
         ("embedded", Some(job.files_embedded)),
-        ("deleted", job.files_deleted),
+        ("skipped", Some(job.files_skipped)),
         ("failed", Some(job.files_failed)),
+        ("pending", pending),
+        ("deleted", job.files_deleted),
         ("planned embed", job.files_to_embed),
         ("planned delete", job.files_to_delete),
     ]
@@ -495,7 +504,7 @@ pub(super) fn sync_summary(
     if phase == Some(JobPhase::Done) {
         return "**Last server job done** · Checkout freshness not established";
     }
-    "**Indexing state unknown — no completion reported**"
+    UNKNOWN_SUMMARY
 }
 
 pub(super) fn first_index_line(phase: &FirstIndexPhase) -> String {
@@ -510,20 +519,52 @@ pub(super) fn current_sync_line(progress: &SyncProgress) -> String {
     format!("Current sync: {progress}")
 }
 
-async fn catalog_totals(client: &Client, codebase_id: &str) -> anyhow::Result<(u32, i64)> {
+/// Before its own first sync completes (a fresh `semctl mcp` on an indexed
+/// checkout), the session has no job evidence. The server's persisted catalog
+/// then answers: every file settled (embedded or skipped) with none pending or
+/// failed is an indexed copy.
+fn headline(
+    checkout: Option<&CoordinatorStatus>,
+    job: Option<&api::JobStatus>,
+    unavailable: bool,
+    totals: &anyhow::Result<CatalogTotals>,
+) -> &'static str {
+    let summary = sync_summary(checkout, job, unavailable);
+    if summary != UNKNOWN_SUMMARY {
+        return summary;
+    }
+    match totals {
+        Ok(totals)
+            if totals.files > 0
+                && totals.counts.embedded + totals.counts.skipped == u64::from(totals.files) =>
+        {
+            "**Indexed** · Server copy complete; checkout freshness not established"
+        }
+        _ => summary,
+    }
+}
+
+const UNKNOWN_SUMMARY: &str = "**Indexing state unknown — no completion reported**";
+
+async fn catalog_totals(client: &Client, codebase_id: &str) -> anyhow::Result<CatalogTotals> {
     let mut page = 0u32;
     let mut bytes = 0i64;
+    let mut counts = api::CatalogCounts::default();
     loop {
         let p = fetch_files_page(client, codebase_id, page, FILES_PAGE_MAX).await?;
         let got = p.items.len();
         let files = p.total;
-        bytes = p
-            .items
-            .iter()
-            .fold(bytes, |sum, f| sum.saturating_add(f.size.max(0)));
+        for file in &p.items {
+            bytes = bytes.saturating_add(file.size.max(0));
+            counts.add(file);
+        }
         page += 1;
         if got == 0 || page.saturating_mul(FILES_PAGE_MAX) >= files {
-            return Ok((files, bytes));
+            return Ok(CatalogTotals {
+                files,
+                bytes,
+                counts,
+            });
         }
     }
 }

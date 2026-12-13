@@ -839,6 +839,7 @@ fn job(completed: bool, failed: i64, error: Option<&str>) -> api::JobStatus {
         files_embedded: if completed { 3 - failed } else { 1 },
         files_deleted: Some(0),
         files_failed: failed,
+        files_skipped: 0,
         chunk_count: completed.then_some(12),
         error: error.map(str::to_string),
         current_stage: None,

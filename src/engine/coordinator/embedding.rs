@@ -159,10 +159,11 @@ pub(crate) fn initial_job_result(job_id: &str, job: &api::JobStatus) -> Option<R
         return Some(Err(format!("embedding job {job_id} failed: {error}")));
     }
     if job.files_embedded < 0
+        || job.files_skipped < 0
         || job.files_failed < 0
         || job
             .files_to_embed
-            .is_some_and(|n| n < 0 || job.files_embedded > n)
+            .is_some_and(|n| n < 0 || job.files_settled() > n)
     {
         return Some(Err(format!(
             "embedding job {job_id} reported invalid progress counters"
