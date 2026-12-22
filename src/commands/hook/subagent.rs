@@ -49,7 +49,8 @@ fn steer_text(steer: &Steer) -> Option<String> {
     let route = join_clauses(&clauses)?;
     Some(format!(
         "semctl indexes this repository. For repository evidence that your task does \
-         not supply, use {route}. Local Read/Grep fits a known path and current bytes."
+         not supply, use {route}. {} Local Read/Grep fits a known path and current bytes.",
+        super::message::WORKTREE_NOTE
     ))
 }
 

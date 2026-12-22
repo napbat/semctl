@@ -82,7 +82,8 @@ impl McpServer {
         dir: &Path,
         budget: &CallBudget,
     ) -> Result<Option<String>, ToolError> {
-        // Only this exact path's recorded index is prior permission. An umbrella
+        // Prior permission is the recorded index of this exact path, or of the
+        // repository that this path is a linked worktree of. An umbrella
         // ancestor may serve read requests, but explicitly indexing the child is
         // a request for an independently writable codebase.
         let resolved = crate::codebase::resolve_exact(&self.base_for(budget), dir)

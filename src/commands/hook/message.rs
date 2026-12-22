@@ -52,6 +52,10 @@ impl ToolNameStyle {
 use crate::mcp::profile::{McpClient, ToolSelection};
 use crate::mcp::steering::join_clauses;
 
+/// How an agent reaches a linked worktree of the indexed repository.
+pub(super) const WORKTREE_NOTE: &str =
+    "A linked Git worktree of this repository is covered too: pass its path as `codebase`.";
+
 /// How the copy names semctx tools for one host session: the host prefix and
 /// the tools that the session lists.
 #[derive(Debug, Clone)]

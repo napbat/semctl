@@ -510,7 +510,8 @@ fn indexed_orientation(steer: &Steer) -> String {
         "This repository is indexed by semctl. Results name files relative to the repository \
          root. {routing}Local Read and Grep show the current bytes of a known path. Omit \
          `codebase` for this checkout; for another, pass its immutable codebase ID or local \
-         directory path. See the codebase-retrieval skill."
+         directory path. {} See the codebase-retrieval skill.",
+        message::WORKTREE_NOTE
     )
 }
 

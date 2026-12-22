@@ -24,7 +24,7 @@ use crate::client::{
     ApiFailure, Client, api, api::CAPABILITY_CODEBASE_VERSIONS, api::CAPABILITY_PROJECT_KEYS,
     is_local_source,
 };
-use git::{git_capture, git_is_dirty, git_remote, git_working_copy_root};
+use git::{git_capture, git_is_dirty, git_main_worktree, git_remote, git_working_copy_root};
 
 pub(crate) use checkout_path::relative_path;
 pub(crate) use identity::{path_from_key, path_key, source_id as checkout_source_id};
@@ -81,6 +81,9 @@ pub async fn working_copy_root(dir: &Path) -> PathBuf {
 /// codebase holding this exact checkout's opaque source id and the repaired
 /// mapping is cached locally.
 ///
+/// A linked worktree of an indexed repository inherits the codebase of the main
+/// worktree (see [`inherit_from_main_worktree`]).
+///
 /// `Ok(None)` means neither local nor server-side evidence says this checkout
 /// was indexed before; callers must not guess by Git remote or folder name.
 pub async fn resolve(client: &Client, dir: &Path) -> Result<Option<Resolved>> {
@@ -110,8 +113,46 @@ async fn resolve_root(client: &Client, dir: &Path, exact: bool) -> Result<Option
     if let Some(resolved) = validate_cached(client, cached).await? {
         return Ok(Some(resolved));
     }
+    if let Some(resolved) = recover_by_source(client, dir).await? {
+        return Ok(Some(resolved));
+    }
+    inherit_from_main_worktree(client, dir).await
+}
 
-    recover_by_source(client, dir).await
+/// The codebase of a linked worktree whose main worktree is indexed.
+///
+/// The consent to index a repository covers its linked worktrees: they are the
+/// same repository on the same machine. Git proves the relation, so this is not
+/// a guess by remote or by folder name. The worktree keeps its own source id,
+/// so its first sync creates a copy of its own, which only its owner and tenant
+/// administrators can read. Nothing is uploaded here.
+///
+/// An older single-manifest server has no copies: a second checkout would
+/// delete the files of the first one there, so it stays unindexed.
+async fn inherit_from_main_worktree(client: &Client, dir: &Path) -> Result<Option<Resolved>> {
+    let Some(main) = git_main_worktree(dir).await else {
+        return Ok(None);
+    };
+    if !client.supports(CAPABILITY_CODEBASE_VERSIONS).await {
+        return Ok(None);
+    }
+    let cached = crate::config::load()
+        .ok()
+        .and_then(|config| config.cached_codebase_exact(&main))
+        .map(|id| (id, "cache"));
+    let indexed = match validate_cached(client, cached).await? {
+        Some(indexed) => indexed,
+        None => match recover_by_source(client, &main).await? {
+            Some(indexed) => indexed,
+            None => return Ok(None),
+        },
+    };
+    // The next lookup can derive the entry again, so a failure is safe.
+    let _ = crate::config::cache_worktree(dir, &indexed.id).await;
+    Ok(Some(Resolved {
+        id: indexed.id,
+        how: "main worktree",
+    }))
 }
 
 async fn validate_cached(
@@ -310,8 +351,56 @@ async fn find_by_slug(client: &Client, slug: &str) -> Result<Option<api::Codebas
 mod tests {
     use std::path::Path;
 
-    use super::git::git_in;
+    use super::git::{git_in, git_main_worktree};
     use super::working_copy_root;
+
+    /// Run `git <args>` in `dir`, with an identity for commits.
+    async fn git(dir: &Path, args: &[&str]) {
+        let status = git_in(dir)
+            .args(["-c", "user.name=test", "-c", "user.email=test@example.com"])
+            .args(args)
+            .status()
+            .await
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+
+    #[tokio::test]
+    async fn only_a_linked_worktree_that_its_repository_names_has_a_main_worktree() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(temp.path()).unwrap();
+        let main = base.join("main");
+        std::fs::create_dir(&main).unwrap();
+        git_init(&main).await;
+        git(&main, &["commit", "--quiet", "--allow-empty", "-m", "one"]).await;
+        git(&main, &["worktree", "add", "--quiet", "../linked"]).await;
+        git(&base, &["clone", "--quiet", "main", "clone"]).await;
+        git(&base, &["clone", "--quiet", "--bare", "main", "bare.git"]).await;
+        git(
+            &base.join("bare.git"),
+            &["worktree", "add", "--quiet", "--detach", "../of-bare"],
+        )
+        .await;
+        // A copied `.git` file names a repository that does not name the folder.
+        std::fs::create_dir(base.join("forged")).unwrap();
+        std::fs::copy(base.join("linked/.git"), base.join("forged/.git")).unwrap();
+        std::fs::create_dir(base.join("plain")).unwrap();
+
+        for (name, expected) in [
+            ("linked", Some(&main)),
+            ("main", None),
+            ("clone", None),
+            ("of-bare", None),
+            ("forged", None),
+            ("plain", None),
+        ] {
+            assert_eq!(
+                git_main_worktree(&base.join(name)).await.as_ref(),
+                expected,
+                "{name}"
+            );
+        }
+    }
 
     /// `git init` in `dir`, isolated from the repository variables that a Git
     /// hook exports to this test process.
