@@ -1,9 +1,8 @@
-//! The nudge copy. Static and local. Tool names are fully qualified so they
-//! stay unambiguous against the built-in search tools; the exact prefix is a
-//! host contract because Claude Code and OMP namespace plugin MCP servers
-//! differently from Codex.
+//! The nudge copy. Static and local. A tool name is written as the agent calls
+//! it (see [`ToolCalls`]), so it stays unambiguous against the built-in search
+//! tools.
 //!
-//! The copy names only tools that the host's session lists. [`Steer`] holds
+//! The copy names only tools that the session lists. [`Steer`] holds
 //! the tool selection that `semctl mcp` makes for the host (see
 //! `crate::mcp::profile`), and a clause whose tools are all hidden is left
 //! out. A message with no clause left is not sent.
@@ -13,88 +12,79 @@
 //! semantic retrieval, ranking, cheaper focused results, indexed literal search,
 //! and — for filename enumeration — the indexed file listing.
 
-/// Whether the built-in search was over file *content* or file *names* — a Glob
-/// / `find` / `Get-ChildItem -Recurse` is enumeration, and steering it toward a
-/// content tool like `grep` would be wrong advice.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SearchKind {
-    Content,
-    Filename,
-}
+use super::event::{SearchKind, ToolCalls};
+use crate::mcp::presentation::Presentation;
+use crate::mcp::profile::ToolSelection;
+use crate::mcp::steering::{join_clauses, manual};
 
-/// How the host exposes tools from the `semctx` MCP server.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum ToolNameStyle {
-    /// Codex exposes the plugin's server as `mcp__semctx__<tool>`.
-    #[default]
-    CodexPlugin,
-    /// Claude Code qualifies plugin MCP servers with both the plugin and server
-    /// names: `mcp__plugin_semctx_semctx__<tool>`.
-    ClaudePlugin,
-    /// OMP exposes a native package server named `semctx` without a plugin prefix.
-    OmpNative,
-    /// OMP namespaces a marketplace server as `semctx:semctx`, which its tool
-    /// bridge sanitizes to `mcp__semctx_semctx_<tool>`.
-    OmpMarketplace,
-}
-
-impl ToolNameStyle {
-    pub(super) const fn prefix(self) -> &'static str {
-        match self {
-            Self::CodexPlugin => "mcp__semctx__",
-            Self::ClaudePlugin => "mcp__plugin_semctx_semctx__",
-            Self::OmpNative => "mcp__semctx_",
-            Self::OmpMarketplace => "mcp__semctx_semctx_",
-        }
-    }
-}
-
-use crate::mcp::profile::{McpClient, ToolSelection};
-use crate::mcp::steering::join_clauses;
-
-/// How an agent reaches a linked worktree of the indexed repository.
-pub(super) const WORKTREE_NOTE: &str =
-    "A linked Git worktree of this repository is covered too: pass its path as `codebase`.";
-
-/// How the copy names semctx tools for one host session: the host prefix and
-/// the tools that the session lists.
+/// How the copy speaks to the agent of one session: how it calls a semctx tool,
+/// and which tools the session lists.
 #[derive(Debug, Clone)]
 pub struct Steer {
-    style: ToolNameStyle,
+    calls: ToolCalls,
     selection: ToolSelection,
+    /// Whether a call answers for the directory that the agent works in.
+    follows_directory: bool,
 }
 
 impl Steer {
-    pub(crate) fn new(style: ToolNameStyle, selection: ToolSelection) -> Self {
-        Self { style, selection }
-    }
-
-    /// A session that lists every tool.
-    #[cfg(test)]
-    pub(crate) fn full(style: ToolNameStyle) -> Self {
-        Self::new(style, ToolSelection::full())
-    }
-
-    /// The MCP client that a host of this naming style reports in
-    /// `initialize`, so the hook selects the same tools as the server.
-    pub(crate) fn client(style: ToolNameStyle) -> McpClient {
-        match style {
-            ToolNameStyle::CodexPlugin => McpClient::Codex,
-            ToolNameStyle::ClaudePlugin => McpClient::ClaudeCode,
-            ToolNameStyle::OmpNative | ToolNameStyle::OmpMarketplace => McpClient::Omp,
+    pub(crate) fn new(
+        calls: ToolCalls,
+        selection: ToolSelection,
+        presentation: &Presentation,
+    ) -> Self {
+        Self {
+            calls,
+            selection,
+            follows_directory: presentation.directory_mark.is_some(),
         }
+    }
+
+    /// A session that lists every tool, as `mcp__semctx__<tool>`.
+    #[cfg(test)]
+    pub(crate) fn full() -> Self {
+        Self::new(
+            ToolCalls::new("mcp__semctx__"),
+            ToolSelection::full(),
+            &Presentation::UNKNOWN,
+        )
+    }
+
+    /// How the agent calls the tools when a call is a shell command, and how it
+    /// reaches a linked worktree of the indexed repository.
+    pub(super) fn call_note(&self) -> String {
+        let shell = if self.calls.shell {
+            format!(
+                "Run these tools in the shell as `{}<tool>`; `--help` after the tool lists its \
+                 arguments. ",
+                self.calls.prefix()
+            )
+        } else {
+            String::new()
+        };
+        let worktree = if self.calls.shell && self.follows_directory {
+            "run the command in the directory of the worktree"
+        } else {
+            "pass its path as `codebase`"
+        };
+        format!("{shell}A linked Git worktree of this repository is covered too: {worktree}.")
+    }
+
+    /// The usage manual of the session.
+    pub(super) fn manual(&self) -> String {
+        manual(&self.selection)
     }
 
     pub(crate) fn enables(&self, tool: &str) -> bool {
         self.selection.enables(tool)
     }
 
-    /// The listed tools of `tools`, host-qualified, as `` `a` / `b` ``.
+    /// The listed tools of `tools`, as the agent calls them: `` `a` / `b` ``.
     pub(crate) fn qualified(&self, tools: &[&str]) -> Option<String> {
-        self.names(tools, self.style.prefix())
+        self.names(tools, self.calls.prefix())
     }
 
-    /// The listed tools of `tools` without the host prefix.
+    /// The listed tools of `tools`, by bare name.
     pub(crate) fn bare(&self, tools: &[&str]) -> Option<String> {
         self.names(tools, "")
     }
@@ -234,23 +224,25 @@ pub fn tier2(
 mod tests {
     use super::*;
     use crate::config::{McpToolConfig, ToolFilter};
-    use crate::mcp::profile::McpToolFlags;
+    use crate::mcp::presentation::DirectoryMark;
+    use crate::mcp::profile::{McpToolFlags, Profile};
 
-    const CODEX: ToolNameStyle = ToolNameStyle::CodexPlugin;
-
-    fn t1(style: ToolNameStyle) -> String {
-        tier1(&Steer::full(style)).expect("a full session lists the tier 1 tools")
+    fn t1() -> String {
+        tier1(&Steer::full()).expect("a full session lists the tier 1 tools")
     }
 
-    fn t2(style: ToolNameStyle, kind: SearchKind, count: u32, pattern: Option<&str>) -> String {
-        tier2(&Steer::full(style), kind, count, pattern).expect("a full session lists the tools")
+    fn t2(kind: SearchKind, count: u32, pattern: Option<&str>) -> String {
+        tier2(&Steer::full(), kind, count, pattern).expect("a full session lists the tools")
     }
 
-    /// The session that `semctl mcp` gives `style` with this config table.
-    fn session(style: ToolNameStyle, config: &McpToolConfig) -> Steer {
-        let selection =
-            ToolSelection::resolve(config, &McpToolFlags::default(), Steer::client(style));
-        Steer::new(style, selection)
+    /// The session that `semctl mcp` gives a host with this default profile.
+    fn session(profile: Profile, config: &McpToolConfig) -> Steer {
+        let presentation = Presentation {
+            profile,
+            ..Presentation::UNKNOWN
+        };
+        let selection = ToolSelection::resolve(config, &McpToolFlags::default(), &presentation);
+        Steer::new(ToolCalls::new("mcp__semctx__"), selection, &presentation)
     }
 
     fn denying(tools: &[&str]) -> McpToolConfig {
@@ -276,7 +268,7 @@ mod tests {
 
     #[test]
     fn tier2_symbol_names_the_graph_tools_and_the_symbol() {
-        let m = t2(CODEX, SearchKind::Content, 5, Some("parse_config"));
+        let m = t2(SearchKind::Content, 5, Some("parse_config"));
         assert!(m.contains("parse_config"));
         assert!(m.contains("mcp__semctx__find_definition"));
         assert!(m.contains("5 broad built-in searches"));
@@ -284,13 +276,13 @@ mod tests {
 
     #[test]
     fn tier2_concept_names_search_codebase() {
-        let m = t2(CODEX, SearchKind::Content, 8, Some("how does retry work"));
+        let m = t2(SearchKind::Content, 8, Some("how does retry work"));
         assert!(m.contains("mcp__semctx__search_codebase"));
     }
 
     #[test]
     fn tier2_filename_routes_to_file_tools_not_grep() {
-        let m = t2(CODEX, SearchKind::Filename, 5, None);
+        let m = t2(SearchKind::Filename, 5, None);
         assert!(m.contains("mcp__semctx__list_files"));
         assert!(m.contains("mcp__semctx__file_tree"));
         // A filename nudge must never tell the agent to grep.
@@ -301,9 +293,9 @@ mod tests {
     fn tier2_tails_read_as_clean_sentences() {
         // The lead ends "segment. " so each tail must start capitalized.
         for m in [
-            t2(CODEX, SearchKind::Content, 5, Some("how does retry work")),
-            t2(CODEX, SearchKind::Content, 5, Some(r"foo\(")),
-            t2(CODEX, SearchKind::Filename, 5, None),
+            t2(SearchKind::Content, 5, Some("how does retry work")),
+            t2(SearchKind::Content, 5, Some(r"foo\(")),
+            t2(SearchKind::Filename, 5, None),
         ] {
             let after = m.split("segment. ").nth(1).unwrap();
             let first = after.chars().next().unwrap();
@@ -318,9 +310,9 @@ mod tests {
     fn messages_do_not_repeat_the_false_grep_claim() {
         let all = format!(
             "{} {} {}",
-            t1(CODEX),
-            t2(CODEX, SearchKind::Content, 5, Some("x")),
-            t2(CODEX, SearchKind::Filename, 5, None)
+            t1(),
+            t2(SearchKind::Content, 5, Some("x")),
+            t2(SearchKind::Filename, 5, None)
         );
         let lc = all.to_lowercase();
         assert!(!lc.contains("unopened"));
@@ -331,9 +323,9 @@ mod tests {
     #[test]
     fn messages_keep_context_and_local_tools_first_class() {
         let all = [
-            t1(CODEX),
-            t2(CODEX, SearchKind::Content, 5, Some("x")),
-            t2(CODEX, SearchKind::Filename, 5, None),
+            t1(),
+            t2(SearchKind::Content, 5, Some("x")),
+            t2(SearchKind::Filename, 5, None),
         ]
         .join(" ");
         assert!(all.contains("existing context") || all.contains("already available"));
@@ -351,20 +343,23 @@ mod tests {
         }
     }
 
+    /// The copy names each tool as the agent calls it, also when that is a bare
+    /// name or a shell command.
     #[test]
-    fn messages_name_only_real_tools() {
-        for names in [
-            ToolNameStyle::CodexPlugin,
-            ToolNameStyle::ClaudePlugin,
-            ToolNameStyle::OmpNative,
-            ToolNameStyle::OmpMarketplace,
-        ] {
-            let all = format!(
-                "{} {} {}",
-                t1(names),
-                t2(names, SearchKind::Content, 5, Some("x")),
-                t2(names, SearchKind::Filename, 5, None)
+    fn messages_name_each_tool_as_the_agent_calls_it() {
+        for (prefix, shell) in [("mcp__semctx__", false), ("", false), ("mcp-semctx ", true)] {
+            let steer = Steer::new(
+                ToolCalls::stated(prefix, shell),
+                ToolSelection::full(),
+                &Presentation::UNKNOWN,
             );
+            let all = [
+                tier1(&steer),
+                tier2(&steer, SearchKind::Content, 5, Some("x")),
+                tier2(&steer, SearchKind::Filename, 5, None),
+            ]
+            .map(|message| message.expect("a full session lists the tools"))
+            .join(" ");
             for bare in [
                 "find_definition",
                 "find_references",
@@ -375,44 +370,43 @@ mod tests {
                 "file_tree",
             ] {
                 assert!(
-                    all.contains(&format!("{}{bare}", names.prefix())),
-                    "missing {bare} for {names:?}"
+                    all.contains(&format!("`{prefix}{bare}`")),
+                    "{prefix:?}: {bare}"
                 );
             }
         }
     }
 
     #[test]
-    fn omp_native_uses_the_package_server_prefix() {
-        let message = t1(ToolNameStyle::OmpNative);
-        assert!(message.contains("`mcp__semctx_search_codebase`"));
-        assert!(!message.contains("mcp__semctx_semctx_"));
+    fn the_call_note_says_how_a_call_reaches_a_worktree() {
+        let marked = Presentation {
+            directory_mark: Some(DirectoryMark {
+                key: "test-directory",
+                value: "cwd",
+            }),
+            ..Presentation::UNKNOWN
+        };
+        let note = |shell, presentation| {
+            let calls = ToolCalls::stated("mcp-semctx ", shell);
+            Steer::new(calls, ToolSelection::full(), presentation).call_note()
+        };
+        let by_path = "pass its path as `codebase`";
+        assert!(note(false, &marked).contains(by_path));
+        assert!(note(true, &Presentation::UNKNOWN).contains(by_path));
+        let shell = note(true, &marked);
+        assert!(shell.contains("`mcp-semctx <tool>`"), "{shell}");
+        assert!(
+            shell.contains("in the directory of the worktree"),
+            "{shell}"
+        );
     }
 
+    /// Every tool that any message names must be listed in the session, or the
+    /// message steers to a tool that the agent cannot call.
     #[test]
-    fn omp_marketplace_uses_namespaced_server_prefix() {
-        let message = t1(ToolNameStyle::OmpMarketplace);
-        assert!(message.contains("`mcp__semctx_semctx_search_codebase`"));
-        assert!(!message.contains("mcp__semctx__"));
-    }
-
-    #[test]
-    fn claude_plugin_uses_plugin_and_server_names_in_prefix() {
-        let message = t1(ToolNameStyle::ClaudePlugin);
-        assert!(message.contains("`mcp__plugin_semctx_semctx__search_codebase`"));
-        assert!(!message.contains("`mcp__semctx__search_codebase`"));
-    }
-
-    /// Every tool that any message names must be listed in the session the
-    /// host gets by default, or the message steers to a tool it cannot call.
-    #[test]
-    fn default_profiles_never_steer_to_a_hidden_tool() {
-        for style in [
-            ToolNameStyle::CodexPlugin,
-            ToolNameStyle::ClaudePlugin,
-            ToolNameStyle::OmpNative,
-        ] {
-            let steer = session(style, &McpToolConfig::default());
+    fn no_profile_steers_to_a_hidden_tool() {
+        for profile in Profile::ALL {
+            let steer = session(profile, &McpToolConfig::default());
             let copy = [
                 tier1(&steer),
                 tier2(&steer, SearchKind::Content, 5, Some("parse_config")),
@@ -425,10 +419,10 @@ mod tests {
             .collect::<Vec<_>>()
             .join(" ");
             for spec in crate::mcp::registry::TOOLS {
-                let named = copy.contains(&format!("`{}{}`", style.prefix(), spec.name));
+                let named = copy.contains(&format!("`mcp__semctx__{}`", spec.name));
                 assert!(
                     !named || steer.enables(spec.name),
-                    "{style:?} copy names hidden tool {}: {copy}",
+                    "{profile:?} copy names hidden tool {}: {copy}",
                     spec.name
                 );
             }
@@ -437,7 +431,10 @@ mod tests {
 
     #[test]
     fn a_denied_tool_leaves_the_copy_and_a_clause_without_tools_drops_out() {
-        let steer = session(CODEX, &denying(&["who_calls", "list_files", "file_tree"]));
+        let steer = session(
+            Profile::Core,
+            &denying(&["who_calls", "list_files", "file_tree"]),
+        );
 
         let first = tier1(&steer).expect("other tools stay listed");
         assert!(!first.contains("who_calls"), "{first}");
@@ -452,7 +449,7 @@ mod tests {
     #[test]
     fn a_session_without_discovery_tools_gets_no_reminder() {
         let steer = session(
-            CODEX,
+            Profile::Core,
             &denying(&[
                 "search_codebase",
                 "find_definition",

@@ -13,7 +13,7 @@ use std::io::Write;
 
 use serde::{Deserialize, Serialize};
 
-use super::HookInput;
+use super::event::Event;
 
 pub(super) const TRACE_ENV: &str = "SEMCTX_HOOK_TRACE";
 
@@ -106,15 +106,15 @@ pub(super) fn path_hash(relative: &str) -> String {
 
 /// Append one record when tracing is enabled. Tracing is best effort: a trace
 /// failure must not break the agent session, so write errors are discarded.
-pub(super) fn record(input: &HookInput, outcome: Option<Outcome>, paths: Paths, context: bool) {
+pub(super) fn record(event: &Event, outcome: Option<Outcome>, paths: Paths, context: bool) {
     let Some(path) = std::env::var_os(TRACE_ENV).filter(|path| !path.is_empty()) else {
         return;
     };
     let record = Record {
-        event: input.hook_event_name.clone(),
-        host: input.host.clone(),
-        tool: input.tool_name.clone(),
-        session: input.session_id.clone(),
+        event: event.moment.name().into(),
+        host: event.host.into(),
+        tool: event.tool.clone(),
+        session: event.session.clone(),
         outcome,
         context,
         target: paths.target,

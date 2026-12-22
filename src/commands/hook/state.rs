@@ -2,7 +2,7 @@
 //! observed semctx use, the availability TTL cache, and per-`prompt_id` dedup.
 //! Lives in a throwaway file under the OS temp dir, keyed by session id.
 //!
-//! Concurrency (Codex MAJOR): Claude can fire parallel `PreToolUse` calls, so the
+//! Concurrency: a host can fire parallel `PreToolUse` calls, so the
 //! read-modify-write is guarded by a per-session try-lock. If the lock can't be
 //! taken the caller **skips the nudge** — it never blocks the tool. Everything
 //! here is best-effort and must never panic (the never-break-a-session

@@ -16,7 +16,7 @@ from __future__ import annotations
 # within 6% of the limit; the next change that touches one splits it by
 # responsibility.
 FILE_SIZE: dict[str, int] = {
-    "src/mcp/tests.rs": 1057,
+    "src/mcp/tests.rs": 1028,
 }
 
 # Rules 3 to 5: the re-exports, as `(file, "<kind> <module>")`, where the kind

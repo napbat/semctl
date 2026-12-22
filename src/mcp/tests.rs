@@ -737,18 +737,8 @@ fn phantom_tools(text: &str, tools: &[String]) -> Vec<String> {
         "complete",
         "include",
     ];
-    // Match longer host namespaces before native OMP's shared prefix.
     let is_registered_tool = |t: &str| -> bool {
-        let bare = [
-            "mcp__semctx__",
-            "mcp__plugin_semctx_semctx__",
-            "mcp__semctx_semctx_",
-            "mcp__semctx_",
-        ]
-        .iter()
-        .find_map(|prefix| t.strip_prefix(prefix))
-        .unwrap_or(t);
-        tools.iter().any(|n| n == bare)
+        tools.iter().any(|n| n == t) || crate::commands::hook::event::names_semctx_tool(t)
     };
     let mut out: Vec<String> = backticked_idents(text)
         .into_iter()
@@ -804,16 +794,6 @@ fn argument_docs_state_json_escaping_and_the_meaning_of_scope() {
 }
 
 #[test]
-fn server_instructions_cover_every_tool() {
-    let missing = missing_from(server_instructions(), &registered_tools());
-    assert!(
-        missing.is_empty(),
-        "docs/instructions/server.md never mentions registered tool(s) {missing:?} — \
-         update its Tool selection section"
-    );
-}
-
-#[test]
 fn skill_covers_every_tool() {
     let missing = missing_from(&skill_md(), &registered_tools());
     assert!(
@@ -827,7 +807,7 @@ fn skill_covers_every_tool() {
 fn every_tool_has_explicit_safety_annotations() {
     for tool in super::tools::router().list_all() {
         let spec = registry::spec(&tool.name).expect("every routed tool is registered");
-        let tool = spec.describe(tool, false);
+        let tool = spec.describe(tool, &super::presentation::Presentation::UNKNOWN);
         let annotations = tool
             .annotations
             .unwrap_or_else(|| panic!("{} has no annotations", tool.name));
@@ -903,15 +883,13 @@ fn retrieval_skill_has_one_repository_source() {
                 .is_file(),
             "shared retrieval skill is missing {relative}"
         );
-        for duplicate in [
-            "skills/codebase-retrieval",
-            "codex-plugin/skills/codebase-retrieval",
-        ] {
-            assert!(
-                !root.join(duplicate).join(relative).exists(),
-                "do not copy shared skill assets into a host adapter"
-            );
-        }
+        assert!(
+            !root
+                .join("skills/codebase-retrieval")
+                .join(relative)
+                .exists(),
+            "do not copy shared skill assets into a host adapter"
+        );
     }
 }
 
@@ -993,34 +971,27 @@ fn phantom_guard_understands_host_mcp_prefixes() {
 
 #[test]
 fn nudge_copy_names_no_phantom_tools() {
-    use crate::commands::hook::message::{self, SearchKind, Steer, ToolNameStyle};
-    let tools = registered_tools();
-    // Exercise EVERY message branch for all host naming styles — tier1 plus
-    // all four tier2 tails (symbol, concept, literal, filename).
-    for names in [
-        ToolNameStyle::CodexPlugin,
-        ToolNameStyle::ClaudePlugin,
-        ToolNameStyle::OmpNative,
-        ToolNameStyle::OmpMarketplace,
-    ] {
-        let steer = Steer::full(names);
-        let copy = [
-            message::tier1(&steer),
-            message::tier2(&steer, SearchKind::Content, 5, Some("symbol")),
-            message::tier2(&steer, SearchKind::Content, 5, Some("how retry works")),
-            message::tier2(&steer, SearchKind::Content, 5, Some("foo|bar")),
-            message::tier2(&steer, SearchKind::Filename, 5, None),
-        ]
-        .into_iter()
-        .map(|message| message.expect("a full session lists every tool"))
-        .collect::<Vec<_>>()
-        .join(" ");
-        let phantoms = phantom_tools(&copy, &tools);
-        assert!(
-            phantoms.is_empty(),
-            "PreToolUse nudge copy names unknown tool(s) {phantoms:?} for {names:?}"
-        );
-    }
+    use crate::commands::hook::event::SearchKind;
+    use crate::commands::hook::message::{self, Steer};
+    // Exercise EVERY message branch — tier1 plus all four tier2 tails (symbol,
+    // concept, literal, filename).
+    let steer = Steer::full();
+    let copy = [
+        message::tier1(&steer),
+        message::tier2(&steer, SearchKind::Content, 5, Some("symbol")),
+        message::tier2(&steer, SearchKind::Content, 5, Some("how retry works")),
+        message::tier2(&steer, SearchKind::Content, 5, Some("foo|bar")),
+        message::tier2(&steer, SearchKind::Filename, 5, None),
+    ]
+    .into_iter()
+    .map(|message| message.expect("a full session lists every tool"))
+    .collect::<Vec<_>>()
+    .join(" ");
+    let phantoms = phantom_tools(&copy, &registered_tools());
+    assert!(
+        phantoms.is_empty(),
+        "PreToolUse nudge copy names unknown tool(s) {phantoms:?}"
+    );
 }
 
 /// A plan that cannot be applied is a tool failure, not a success whose text

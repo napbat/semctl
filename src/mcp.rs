@@ -1,7 +1,7 @@
 //! `semctl mcp` — MCP stdio server.
 //!
 //! Exposes the server's code-retrieval endpoints as MCP tools so an
-//! editor / agent (Claude Code, etc.) can search and navigate the
+//! editor / agent can search and navigate the
 //! indexed codebase. Each tool is a thin shim over [`crate::query`], which
 //! delegates to the shared HTTP [`Client`]. Auth is whatever
 //! `semctl auth login` stashed in the credentials file — the MCP host launches
@@ -42,6 +42,7 @@ mod freshness;
 mod handler;
 mod indexing;
 mod pre_initialize;
+pub(crate) mod presentation;
 pub(crate) mod profile;
 pub(crate) mod readiness;
 pub(crate) mod registry;
@@ -59,7 +60,7 @@ use readiness::{
 use sync_notifications::{SyncNotifications, SyncStatusSession};
 
 #[cfg(test)]
-mod test_host;
+pub(crate) mod test_host;
 #[cfg(test)]
 mod tests;
 
@@ -114,11 +115,10 @@ struct Shared {
     /// The tools of this session, decided once when `initialize` names the
     /// client. See [`profile`].
     selection: OnceLock<ToolSelection>,
-    /// Whether `tools/list` marks the preloaded tools for Claude Code. Set
-    /// once by `initialize`: only for Claude Code, and only when the launch
-    /// checkout has a known index, so an unindexed repository costs the
-    /// session no schema.
-    preload: OnceLock<bool>,
+    /// How this session shows its tools, set once by `initialize`. A session
+    /// whose launch checkout has no known index gets no preloaded schema and no
+    /// instructions, so an unindexed repository costs it no context.
+    presentation: OnceLock<presentation::Presentation>,
     /// The follow-up kinds that this session's results have named.
     follow_ups: steering::FollowUpsNamed,
 }
@@ -156,7 +156,7 @@ impl McpServer {
     /// The parts of one session, already resolved. Tests use it to serve a
     /// session without reading the configuration or the filesystem.
     #[cfg(test)]
-    fn with_parts(
+    pub(crate) fn with_parts(
         context: SessionContext,
         base: Client,
         dir: PathBuf,
@@ -186,7 +186,7 @@ impl McpServer {
                 freshness: Arc::new(Mutex::new(None)),
                 sync_notifications: Arc::new(SyncNotifications::default()),
                 selection: OnceLock::new(),
-                preload: OnceLock::new(),
+                presentation: OnceLock::new(),
                 follow_ups: steering::FollowUpsNamed::default(),
             }),
             tool_router: tools::router(),

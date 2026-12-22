@@ -2,6 +2,8 @@
 
 use std::path::PathBuf;
 
+use super::event::{SearchKind, ToolUse};
+
 /// Observable scope of an eligible search. The hook cannot know the provider's
 /// active context, but it can distinguish a current single-file operation from
 /// broad repository discovery without guessing about model state.
@@ -15,61 +17,31 @@ pub(super) enum SearchScope {
 /// Resolve tool paths against the repository. Missing/non-existent/ambiguous
 /// paths stay broad so a malformed or complex command never gains a false
 /// single-file exemption.
-pub(super) fn search_scope(
-    tool_name: &str,
-    tool_input: &serde_json::Value,
-    cwd: &str,
-) -> SearchScope {
+pub(super) fn search_scope(tool: &ToolUse, cwd: &str) -> SearchScope {
     let Some(root) = repo_root(cwd) else {
         return SearchScope::BroadOrUnknown;
     };
     let cwd = std::path::Path::new(cwd);
-
-    if let Some(path) = tool_input.get("path").and_then(|v| v.as_str()) {
-        let scope = path_scope(std::path::Path::new(path), cwd, &root);
+    let search = match tool {
+        ToolUse::Search(search) => search,
+        ToolUse::Shell { command, .. } => return shell_search_scope(command, cwd, &root),
+        _ => return SearchScope::BroadOrUnknown,
+    };
+    let base = search.path.as_deref().map(std::path::Path::new);
+    if let Some(base) = base {
+        let scope = path_scope(base, cwd, &root);
         if scope != SearchScope::BroadOrUnknown {
             return scope;
         }
     }
-
-    // Glob's `path` is normally a directory; an exact non-glob pattern can still
-    // identify one file beneath it. Wildcards remain repository/directory work.
-    if tool_name == "Glob"
-        && let Some(pattern) = tool_input.get("pattern").and_then(|v| v.as_str())
-        && !has_glob_meta(pattern)
-    {
-        let base = tool_input
-            .get("path")
-            .and_then(|v| v.as_str())
-            .map(std::path::PathBuf::from)
-            .map_or_else(
-                || cwd.to_path_buf(),
-                |path| {
-                    if path.is_absolute() {
-                        path
-                    } else {
-                        cwd.join(path)
-                    }
-                },
-            );
-        let pattern = std::path::Path::new(pattern);
-        let candidate = if pattern.is_absolute() {
-            pattern.to_path_buf()
-        } else {
-            base.join(pattern)
-        };
-        let scope = resolved_path_scope(&candidate, &root);
-        if scope != SearchScope::BroadOrUnknown {
-            return scope;
-        }
+    // The path of a file-name search is normally a directory. An exact pattern
+    // can still identify one file beneath it. Wildcards remain repository or
+    // directory work.
+    if search.kind == SearchKind::Filename && !has_glob_meta(&search.pattern) {
+        let base = base.map_or_else(|| cwd.to_path_buf(), |base| cwd.join(base));
+        return resolved_path_scope(&base.join(&search.pattern), &root);
     }
-
-    tool_input
-        .get("command")
-        .and_then(|v| v.as_str())
-        .map_or(SearchScope::BroadOrUnknown, |command| {
-            shell_search_scope(command, cwd, &root)
-        })
+    SearchScope::BroadOrUnknown
 }
 
 fn has_glob_meta(path: &str) -> bool {
@@ -107,17 +79,16 @@ fn resolved_path_scope(path: &std::path::Path, root: &std::path::Path) -> Search
 /// A small no-argument flag allowlist is safe; unknown options, pipelines,
 /// sequences, multiple positional targets, and missing paths remain broad.
 fn shell_search_scope(command: &str, cwd: &std::path::Path, root: &std::path::Path) -> SearchScope {
-    if command.contains(['|', '&', ';']) {
+    let Some(tokens) = simple_command(command) else {
         return SearchScope::BroadOrUnknown;
-    }
-    let tokens: Vec<&str> = command.split_whitespace().collect();
+    };
     let Some(command_index) = tokens.iter().position(|token| is_shell_search_bin(token)) else {
         return SearchScope::BroadOrUnknown;
     };
-    let command_name = shell_basename(tokens[command_index]).to_ascii_lowercase();
+    let command_name = shell_basename(&tokens[command_index]).to_ascii_lowercase();
     let args = &tokens[command_index + 1..];
     let target = if command_name == "find" {
-        args.first().copied().filter(|arg| !arg.starts_with('-'))
+        args.first().filter(|arg| !arg.starts_with('-'))
     } else {
         if args
             .iter()
@@ -125,7 +96,7 @@ fn shell_search_scope(command: &str, cwd: &std::path::Path, root: &std::path::Pa
         {
             return SearchScope::BroadOrUnknown;
         }
-        let mut positional = args.iter().copied().filter(|arg| !arg.starts_with('-'));
+        let mut positional = args.iter().filter(|arg| !arg.starts_with('-'));
         match (positional.next(), positional.next(), positional.next()) {
             (Some(_pattern), Some(target), None) => Some(target),
             _ => None,
@@ -134,11 +105,32 @@ fn shell_search_scope(command: &str, cwd: &std::path::Path, root: &std::path::Pa
     let Some(target) = target else {
         return SearchScope::BroadOrUnknown;
     };
-    let target = target.trim_matches(|c| c == '"' || c == '\'');
     if target.is_empty() || has_glob_meta(target) {
         return SearchScope::BroadOrUnknown;
     }
     path_scope(std::path::Path::new(target), cwd, root)
+}
+
+/// The words of a command, or `None` for a pipeline or a sequence. A quoted part
+/// stays in one word, without its quotes.
+fn simple_command(command: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut word: Option<String> = None;
+    let mut quote = None;
+    for letter in command.chars() {
+        match (quote, letter) {
+            (Some(open), _) if letter == open => quote = None,
+            (None, '\'' | '"') => {
+                quote = Some(letter);
+                word.get_or_insert_default();
+            }
+            (None, '|' | '&' | ';') => return None,
+            (None, _) if letter.is_whitespace() => words.extend(word.take()),
+            _ => word.get_or_insert_default().push(letter),
+        }
+    }
+    words.extend(word);
+    Some(words)
 }
 
 fn is_no_arg_search_flag(arg: &str) -> bool {

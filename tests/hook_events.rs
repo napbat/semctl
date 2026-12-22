@@ -70,6 +70,9 @@ impl Fixture {
             .env("NO_PROXY", "127.0.0.1,localhost")
             .env_remove("SEMCTX_HOOK_DISABLE")
             .env_remove("SEMCTX_HOOK_DISABLE_EVENTS")
+            // The host that runs this test can set the variables of its plugins.
+            .env_remove("PLUGIN_ROOT")
+            .env_remove("CLAUDE_PLUGIN_ROOT")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -211,20 +214,48 @@ async fn a_missing_read_path_names_the_one_indexed_file_with_that_name() {
 #[tokio::test]
 async fn a_subagent_steer_names_only_the_tools_of_the_session() {
     let fixture = Fixture::new("[mcp.tools]\ndeny = [\"who_calls\"]\n");
-    let input = fixture.event("SubagentStart", &json!({"agent_type": "Explore"}));
+    // Codex sets the variables of both hosts. A new harness sets none, and states
+    // how its sessions call the tools.
+    let claude = ("CLAUDE_PLUGIN_ROOT", "/plugin");
+    let codex = ("PLUGIN_ROOT", "/plugin");
+    for (environment, tools, host, name) in [
+        (
+            &[claude][..],
+            json!({}),
+            "claude",
+            "mcp__plugin_semctx_semctx__search_codebase",
+        ),
+        (
+            &[claude, codex][..],
+            json!({}),
+            "codex",
+            "mcp__semctx__search_codebase",
+        ),
+        (&[][..], json!({}), "", "search_codebase"),
+        (
+            &[][..],
+            json!({"prefix": "my-semctx ", "shell": true}),
+            "",
+            "my-semctx search_codebase",
+        ),
+    ] {
+        let input = fixture.event("SubagentStart", &json!({"tools": tools}));
 
-    let stdout = fixture.hook("http://127.0.0.1:9", &input, &[]).await;
+        let stdout = fixture
+            .hook("http://127.0.0.1:9", &input, environment)
+            .await;
 
-    let text = context(&stdout);
-    assert!(
-        text.contains("`mcp__plugin_semctx_semctx__search_codebase`"),
-        "{text}"
-    );
-    assert!(
-        !text.contains("who_calls"),
-        "a denied tool is never named: {text}"
-    );
-    assert_eq!(fixture.records()[0]["outcome"], "steered");
+        let text = context(&stdout);
+        assert!(text.contains(&format!("`{name}`")), "{name}: {text}");
+        assert!(
+            !text.contains("who_calls"),
+            "a denied tool is never named: {text}"
+        );
+        let records = fixture.records();
+        let record = records.last().expect("a record of the run");
+        assert_eq!(record["outcome"], "steered", "{name}");
+        assert_eq!(record["host"], host, "{name}");
+    }
 }
 
 #[tokio::test]

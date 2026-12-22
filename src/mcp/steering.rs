@@ -5,18 +5,23 @@
 //! its own tools, such as `grep` and `read_source`, and never sees what the
 //! graph tools return. These facts close that gap:
 //!
-//! - The MCP server sends [`instructions`] to Claude Code for an indexed
-//!   checkout. Claude Code shows server instructions once, up to 2 KB.
+//! - The MCP server sends [`instructions`] for an indexed checkout to a host
+//!   that shows them once for each session.
 //! - The `SessionStart` hook names the same routes in its orientation.
+//! - The hooks deliver the [`manual`] to a host that shows no instructions.
 //! - A tool result names the graph tools that answer the next question about
 //!   its subject ([`follow_up_line`]).
 
 use std::fmt::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use super::presentation::Preload;
 use super::profile::ToolSelection;
-use super::registry::TOOLS;
+use super::registry::{self, TOOLS};
 use crate::query::FollowUp;
+
+/// The manual of a session that lists every tool.
+const FULL_MANUAL: &str = include_str!("docs/instructions/server.md");
 
 /// One kind of repository question and the tool that answers it.
 pub(crate) struct Route {
@@ -96,9 +101,9 @@ pub(crate) fn join_clauses(parts: &[String]) -> Option<String> {
     }
 }
 
-/// The server instructions of a Claude Code session in an indexed checkout,
+/// The server instructions of a session in an indexed checkout,
 /// or `None` when the session lists no routed tool.
-pub(crate) fn instructions(selection: &ToolSelection) -> Option<String> {
+pub(crate) fn instructions(selection: &ToolSelection, preload: Option<Preload>) -> Option<String> {
     let routes: Vec<&Route> = ROUTES
         .iter()
         .filter(|route| selection.enables(route.tool))
@@ -123,11 +128,13 @@ pub(crate) fn instructions(selection: &ToolSelection) -> Option<String> {
         .filter(|spec| spec.preload && selection.enables(spec.name))
         .map(|spec| format!("`{}`", spec.name))
         .collect();
-    if let Some(preloaded) = join_clauses(&preloaded) {
+    if let Some(Preload { loader, .. }) = preload
+        && let Some(preloaded) = join_clauses(&preloaded)
+    {
         write!(
             out,
             "\n{preloaded} are loaded with the session. Load another semctx tool through \
-             ToolSearch by its name."
+             {loader} by its name."
         )
         .expect("writing to a String cannot fail");
     }
@@ -136,6 +143,36 @@ pub(crate) fn instructions(selection: &ToolSelection) -> Option<String> {
          known file.",
     );
     Some(out)
+}
+
+/// The usage manual of a session.
+///
+/// A block is a heading, a paragraph, or a list item. A block that names a tool
+/// outside the session is left out, because the agent cannot call that tool. A
+/// name is a tool name when it is a code span of its own.
+pub(crate) fn manual(selection: &ToolSelection) -> String {
+    let listed = |block: &str| {
+        let mut spans = block.split('`').skip(1).step_by(2);
+        spans.all(|span| registry::spec(span).is_none() || selection.enables(span))
+    };
+    let mut out = String::with_capacity(FULL_MANUAL.len());
+    let (mut start, mut end) = (0, 0);
+    for line in FULL_MANUAL.split_inclusive('\n') {
+        // A blank line stays with the block after it.
+        if line.starts_with("- ") || line.trim().is_empty() {
+            let block = &FULL_MANUAL[start..end];
+            if listed(block) {
+                out.push_str(block);
+            }
+            start = end;
+        }
+        end += line.len();
+    }
+    let block = &FULL_MANUAL[start..];
+    if listed(block) {
+        out.push_str(block);
+    }
+    out
 }
 
 /// The graph tools that answer the next question about a symbol.
@@ -191,17 +228,27 @@ impl FollowUpsNamed {
 mod tests {
     use super::*;
     use crate::config::{McpToolConfig, ToolFilter};
-    use crate::mcp::profile::{McpClient, McpToolFlags};
+    use crate::mcp::presentation::Presentation;
+    use crate::mcp::profile::{McpToolFlags, Profile};
 
-    /// Claude Code shows at most this many characters of server instructions.
-    const CLAUDE_CODE_INSTRUCTIONS_CAP: usize = 2048;
+    /// The fewest characters of server instructions that a host shows.
+    const INSTRUCTIONS_CAP: usize = 2048;
 
-    fn claude_code() -> ToolSelection {
-        ToolSelection::resolve(
-            &McpToolConfig::default(),
-            &McpToolFlags::default(),
-            McpClient::ClaudeCode,
-        )
+    const PRELOAD: Option<Preload> = Some(Preload {
+        key: "test/load",
+        loader: "LoadTool",
+    });
+
+    fn session(profile: Profile, config: &McpToolConfig) -> ToolSelection {
+        let presentation = Presentation {
+            profile,
+            ..Presentation::UNKNOWN
+        };
+        ToolSelection::resolve(config, &McpToolFlags::default(), &presentation)
+    }
+
+    fn standard() -> ToolSelection {
+        session(Profile::Standard, &McpToolConfig::default())
     }
 
     #[test]
@@ -218,13 +265,10 @@ mod tests {
     }
 
     #[test]
-    fn claude_code_instructions_fit_the_host_cap_and_name_the_preloaded_tools() {
-        let text = instructions(&claude_code()).expect("Claude Code lists routed tools");
+    fn instructions_fit_the_cap_and_name_the_preloaded_tools() {
+        let text = instructions(&standard(), PRELOAD).expect("the session lists routed tools");
         let chars = text.chars().count();
-        assert!(
-            chars <= CLAUDE_CODE_INSTRUCTIONS_CAP,
-            "{chars} characters: {text}"
-        );
+        assert!(chars <= INSTRUCTIONS_CAP, "{chars} characters: {text}");
         assert!(text.contains("relative to the repository root"), "{text}");
         for route in ROUTES {
             assert!(
@@ -239,6 +283,10 @@ mod tests {
             ),
             "{text}"
         );
+        assert!(text.contains("through LoadTool by its name"), "{text}");
+
+        let text = instructions(&standard(), None).expect("the session lists routed tools");
+        assert!(!text.contains("loaded with the session"), "{text}");
     }
 
     #[test]
@@ -250,30 +298,55 @@ mod tests {
             }),
             ..McpToolConfig::default()
         };
-        let selection =
-            ToolSelection::resolve(&config, &McpToolFlags::default(), McpClient::ClaudeCode);
-        let text = instructions(&selection).unwrap();
+        let text = instructions(&session(Profile::Standard, &config), PRELOAD).unwrap();
         assert!(!text.contains("`trace`"), "{text}");
         assert!(!text.contains("`who_calls`"), "{text}");
         assert!(text.contains("`search_codebase`, `find_definition`, and `find_references` are"));
     }
 
     #[test]
+    fn the_manual_names_every_listed_tool_and_no_hidden_tool() {
+        let denied = McpToolConfig {
+            tools: Some(ToolFilter {
+                deny: vec!["who_calls".into()],
+                ..ToolFilter::default()
+            }),
+            ..McpToolConfig::default()
+        };
+        let every = McpToolConfig::default();
+        for (profile, config) in [
+            (Profile::Core, &every),
+            (Profile::Standard, &every),
+            (Profile::Full, &every),
+            (Profile::Full, &denied),
+        ] {
+            let selection = session(profile, config);
+            let text = manual(&selection);
+            for spec in TOOLS {
+                assert_eq!(
+                    text.contains(&format!("`{}`", spec.name)),
+                    selection.enables(spec.name),
+                    "{} in the {profile} profile",
+                    spec.name
+                );
+            }
+            assert!(text.contains("\n## When a tool fails\n"), "{text}");
+        }
+        assert_eq!(manual(&ToolSelection::full()), FULL_MANUAL);
+    }
+
+    #[test]
     fn follow_ups_name_the_listed_graph_tools_for_the_subject() {
-        let symbol = follow_up_line(&FollowUp::Symbol("dispatch".into()), &claude_code()).unwrap();
+        let symbol = follow_up_line(&FollowUp::Symbol("dispatch".into()), &standard()).unwrap();
         assert_eq!(
             symbol,
             "next: for symbol `dispatch`, `find_references` returns its uses, `who_calls` \
              returns its callers, and `trace` returns its callers and callees, in one call each."
         );
-        let file = follow_up_line(&FollowUp::File("src/run.rs".into()), &claude_code()).unwrap();
+        let file = follow_up_line(&FollowUp::File("src/run.rs".into()), &standard()).unwrap();
         assert!(file.starts_with("next: for file `src/run.rs`, `file_context` returns"));
 
-        let core = ToolSelection::resolve(
-            &McpToolConfig::default(),
-            &McpToolFlags::default(),
-            McpClient::Codex,
-        );
+        let core = session(Profile::Core, &McpToolConfig::default());
         let symbol = follow_up_line(&FollowUp::Symbol("dispatch".into()), &core).unwrap();
         assert!(!symbol.contains("`trace`"), "{symbol}");
     }

@@ -114,20 +114,11 @@ export class GraphActivityTracker {
 
 	observeCall(event: Record<string, unknown>, root: string): boolean {
 		if (typeof event.toolCallId !== "string" || typeof event.toolName !== "string") return false;
-		let name = event.toolName;
-		let input = object(event.input) ? event.input : undefined;
-		if (name === "write") {
-			if (!input || typeof input.path !== "string" || !input.path.startsWith("xd://")) return false;
-			name = input.path.slice(5);
-			const content = input.content;
-			input = undefined;
-			if (typeof content === "string" && content.length <= 64 * 1024) {
-				try { const parsed: unknown = JSON.parse(content); if (object(parsed)) input = parsed; } catch { /* Count malformed dispatch, without mapping its targets. */ }
-			}
-		}
+		const name = event.toolName;
+		const input = object(event.input) ? event.input : undefined;
 		const match = /^(mcp__semctx_semctx_|mcp__semctx_)([a-z_]{1,64})$/.exec(name);
 		if (!match) return false;
-		// xd dispatch may also emit the wrapped call with the same host call ID.
+		// One host call ID counts once.
 		if (this.calls.has(event.toolCallId)) return false;
 		const counts = this.traffic.get(root) ?? { sent: 0, received: 0, failed: 0 };
 		counts.sent++;
@@ -151,13 +142,8 @@ export class GraphActivityTracker {
 		const call = this.calls.get(event.toolCallId);
 		if (!call) return false;
 		this.calls.delete(event.toolCallId);
-		// Host ToolResultEvent carries details directly; xd write results carry xdev.inner.
-		let details = event.details;
-		let trustedRoute = event.toolName === call.name;
-		if (event.toolName === "write" && object(details) && object(details.xdev)) {
-			trustedRoute = details.xdev.mode === "execute" && details.xdev.tool === call.name;
-			details = details.xdev.inner;
-		}
+		const details = event.details;
+		const trustedRoute = event.toolName === call.name;
 		const failed = event.isError === true || (trustedRoute && object(details) && details.isError === true);
 		const counts = this.traffic.get(call.root);
 		if (counts) { counts.received++; if (failed) counts.failed++; }

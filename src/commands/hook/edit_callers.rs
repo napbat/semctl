@@ -18,17 +18,18 @@ use std::path::Path;
 
 use tokio::task::JoinSet;
 
+use super::Handled;
 use super::checkout::{LocalCheckout, local_checkout, working_dir};
+use super::event::{Change, EditedFile, Event};
 use super::message::Steer;
 use super::state::{self, CallerCount};
 use super::trace::{Outcome, Paths, path_hash};
-use super::{Handled, HookInput};
 use crate::cli::Cli;
 use crate::client::{self, Client, api};
 
 mod edited;
 
-use edited::{Change, edited_files, edited_symbols, snippet_ranges};
+use edited::{edited_symbols, snippet_ranges};
 
 /// The most edited files of one event whose declarations are looked up.
 const MAX_FILES: usize = 2;
@@ -46,23 +47,22 @@ struct Declaration {
     lookup: String,
 }
 
-/// Answer one `PostToolUse` event.
-pub(super) async fn edit_callers(cli: &Cli, input: &HookInput, steer: &Steer) -> Handled {
-    let files = edited_files(&input.tool_name, &input.tool_input);
+/// Answer an event after an edit of `files`.
+pub(super) async fn edit_callers(cli: &Cli, event: &Event, files: &[EditedFile]) -> Handled {
     if files.is_empty() {
         return Handled::outcome(Outcome::NotEdit);
     }
-    if !input.has_semctx_tools() {
+    let Some(calls) = &event.calls else {
         return Handled::outcome(Outcome::Unavailable);
-    }
-    let (Some(checkout), Some(cwd)) = (local_checkout(&input.cwd), working_dir(&input.cwd)) else {
+    };
+    let (Some(checkout), Some(cwd)) = (local_checkout(&event.cwd), working_dir(&event.cwd)) else {
         return Handled::outcome(Outcome::NotIndexed);
     };
-    let edits: Vec<(String, Change)> = files
-        .into_iter()
+    let edits: Vec<(String, &Change)> = files
+        .iter()
         .filter_map(|file| {
             let relative = checkout.relative(&cwd, Path::new(&file.path))?;
-            Some((relative, file.change))
+            Some((relative, &file.change))
         })
         .take(MAX_FILES)
         .collect();
@@ -73,7 +73,7 @@ pub(super) async fn edit_callers(cli: &Cli, input: &HookInput, steer: &Steer) ->
         target: Some(path_hash(first)),
         suggested: None,
     };
-    if input.session_id.is_empty() {
+    if event.session.is_empty() {
         return Handled::outcome(Outcome::MissingIdentity).with_paths(paths);
     }
     let Ok(client) = client::from_cli(cli) else {
@@ -86,9 +86,9 @@ pub(super) async fn edit_callers(cli: &Cli, input: &HookInput, steer: &Steer) ->
     let store = state::Store::default_store();
     let session = Session {
         store: &store,
-        id: &input.session_id,
+        id: &event.session,
     };
-    answer(&client, &checkout, &edits, session, steer)
+    answer(&client, &checkout, &edits, session, &event.steer(calls))
         .await
         .with_paths(paths)
 }
@@ -105,7 +105,7 @@ struct Session<'a> {
 async fn answer(
     client: &Client,
     checkout: &LocalCheckout,
-    edits: &[(String, Change)],
+    edits: &[(String, &Change)],
     session: Session<'_>,
     steer: &Steer,
 ) -> Handled {
@@ -149,7 +149,7 @@ fn noted_key(declaration: &Declaration) -> String {
 async fn edited_declarations(
     client: &Client,
     checkout: &LocalCheckout,
-    edits: &[(String, Change)],
+    edits: &[(String, &Change)],
 ) -> Vec<Declaration> {
     let mut declarations = Vec::new();
     for (path, change) in edits {
@@ -332,7 +332,6 @@ mod tests {
 
     use super::*;
     use crate::client::stub::{Reply, Stub};
-    use crate::commands::hook::message::ToolNameStyle;
 
     const OUTLINE: &str = "GET /v1/codebases/c/graph/outline?path=src%2Flib.rs&";
     const WHO_CALLS_RUN: &str = "GET /v1/codebases/c/graph/who-calls?symbol=crate%3A%3Arun";
@@ -389,11 +388,9 @@ mod tests {
             id: "s",
         };
         let client = Client::for_test_server(&stub.url).with_codebase("c".into());
-        let edits = [(
-            "src/lib.rs".to_string(),
-            Change::Snippets(vec!["    step();".into()]),
-        )];
-        let steer = Steer::full(ToolNameStyle::ClaudePlugin);
+        let change = Change::Snippets(vec!["    step();".into()]);
+        let edits = [("src/lib.rs".to_string(), &change)];
+        let steer = Steer::full();
 
         let first = answer(&client, &checkout, &edits, session, &steer).await;
         let second = answer(&client, &checkout, &edits, session, &steer).await;
@@ -423,10 +420,8 @@ mod tests {
         let (dir, checkout, stub) = fixture().await;
         let store = state::Store::with_dir(dir.path().join("state"));
         let client = Client::for_test_server(&stub.url).with_codebase("c".into());
-        let edits = [(
-            "src/lib.rs".to_string(),
-            Change::Snippets(vec!["not in the file".into()]),
-        )];
+        let change = Change::Snippets(vec!["not in the file".into()]);
+        let edits = [("src/lib.rs".to_string(), &change)];
 
         let handled = answer(
             &client,
@@ -436,7 +431,7 @@ mod tests {
                 store: &store,
                 id: "s",
             },
-            &Steer::full(ToolNameStyle::ClaudePlugin),
+            &Steer::full(),
         )
         .await;
 
@@ -486,7 +481,7 @@ mod tests {
         };
         let lines = [caller_line("run", &count), caller_line("stop", &one)];
 
-        let text = notice(&lines, &Steer::full(ToolNameStyle::ClaudePlugin)).expect("callers");
+        let text = notice(&lines, &Steer::full()).expect("callers");
 
         assert!(
             text.contains("- `run`: 3 callers in 2 other files (src/main.rs:4, src/cli.rs:9, …)"),
@@ -496,10 +491,7 @@ mod tests {
             text.contains("- `stop`: 1 caller in 1 other file (src/a.rs:1)"),
             "{text}"
         );
-        assert!(
-            text.contains("`mcp__plugin_semctx_semctx__who_calls`"),
-            "{text}"
-        );
-        assert_eq!(notice(&[], &Steer::full(ToolNameStyle::ClaudePlugin)), None);
+        assert!(text.contains("`mcp__semctx__who_calls`"), "{text}");
+        assert_eq!(notice(&[], &Steer::full()), None);
     }
 }

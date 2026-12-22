@@ -1,9 +1,19 @@
-//! Profile selection: the client default, the flags, and the config file, in
+//! Profile selection: the host default, the flags, and the config file, in
 //! that order of increasing precedence.
 
-use super::{McpClient, McpToolFlags, Profile, ProfileSource, ToolSelection};
+use super::{McpToolFlags, Profile, ProfileSource, ToolSelection};
 use crate::config::{McpToolConfig, ToolFilter};
+use crate::mcp::presentation::Presentation;
 use crate::mcp::registry::TOOLS;
+
+/// A host whose default is the core profile.
+const CORE: &Presentation = &Presentation::UNKNOWN;
+/// A host whose default is the standard profile.
+const STANDARD: &Presentation = &Presentation {
+    host: "Test host",
+    profile: Profile::Standard,
+    ..Presentation::UNKNOWN
+};
 
 fn flags(profile: Option<&str>, tools: &[&str]) -> McpToolFlags {
     McpToolFlags {
@@ -24,54 +34,27 @@ fn config(profile: Option<&str>, allow: &[&str], deny: &[&str]) -> McpToolConfig
 }
 
 #[test]
-fn clients_are_identified_by_their_initialize_names() {
-    for (name, client) in [
-        ("claude-code", McpClient::ClaudeCode),
-        ("codex-mcp-client", McpClient::Codex),
-        ("omp-coding-agent", McpClient::Omp),
-        ("cursor-vscode", McpClient::Cursor),
-        ("Visual Studio Code", McpClient::VsCode),
-        ("Visual Studio Code - Insiders", McpClient::VsCode),
-        ("opencode", McpClient::OpenCode),
-        ("github-copilot-cli", McpClient::CopilotCli),
-        ("some-new-host", McpClient::Other),
-    ] {
-        assert_eq!(McpClient::from_client_name(name), client, "{name}");
-    }
-}
-
-#[test]
-fn the_client_default_applies_when_nothing_else_selects_a_profile() {
-    let none = McpToolConfig::default();
-    let cases = [
-        (McpClient::ClaudeCode, Profile::Standard),
-        (McpClient::Omp, Profile::Full),
-        (McpClient::Codex, Profile::Core),
-        (McpClient::Cursor, Profile::Core),
-        (McpClient::VsCode, Profile::Core),
-        (McpClient::Other, Profile::Core),
-    ];
-    for (client, profile) in cases {
-        let selection = ToolSelection::resolve(&none, &McpToolFlags::default(), client);
-        assert_eq!(selection.profile, profile, "{client:?}");
-        assert_eq!(selection.source, ProfileSource::Client(client));
-    }
-}
-
-#[test]
-fn the_flag_wins_over_the_client_and_the_config_wins_over_the_flag() {
-    let flagged = ToolSelection::resolve(
+fn the_host_default_applies_when_nothing_else_selects_a_profile() {
+    let selection = ToolSelection::resolve(
         &McpToolConfig::default(),
-        &flags(Some("full"), &[]),
-        McpClient::Codex,
+        &McpToolFlags::default(),
+        STANDARD,
     );
+    assert_eq!(selection.profile, Profile::Standard);
+    assert_eq!(selection.source, ProfileSource::Host("Test host"));
+}
+
+#[test]
+fn the_flag_wins_over_the_host_and_the_config_wins_over_the_flag() {
+    let flagged =
+        ToolSelection::resolve(&McpToolConfig::default(), &flags(Some("full"), &[]), CORE);
     assert_eq!(flagged.profile, Profile::Full);
     assert_eq!(flagged.source, ProfileSource::Flag);
 
     let configured = ToolSelection::resolve(
         &config(Some("core"), &[], &[]),
         &flags(Some("full"), &[]),
-        McpClient::ClaudeCode,
+        STANDARD,
     );
     assert_eq!(configured.profile, Profile::Core);
     assert_eq!(configured.source, ProfileSource::Config);
@@ -82,7 +65,7 @@ fn an_unknown_profile_name_falls_through_to_the_next_source() {
     let selection = ToolSelection::resolve(
         &config(Some("everything"), &[], &[]),
         &flags(Some("STANDARD"), &[]),
-        McpClient::Codex,
+        CORE,
     );
     assert_eq!(selection.profile, Profile::Standard);
     assert_eq!(selection.source, ProfileSource::Flag);
@@ -91,8 +74,7 @@ fn an_unknown_profile_name_falls_through_to_the_next_source() {
 #[test]
 fn profiles_nest_and_full_lists_every_tool() {
     let none = McpToolConfig::default();
-    let of =
-        |profile: &str| ToolSelection::resolve(&none, &flags(Some(profile), &[]), McpClient::Other);
+    let of = |profile: &str| ToolSelection::resolve(&none, &flags(Some(profile), &[]), CORE);
     let (core, standard, full) = (of("core"), of("standard"), of("full"));
     for spec in TOOLS {
         if core.enables(spec.name) {
@@ -113,7 +95,7 @@ fn a_filter_adds_and_removes_tools_and_groups_and_removal_wins() {
     let selection = ToolSelection::resolve(
         &McpToolConfig::default(),
         &flags(None, &["flow,call_path", "-grep", "-reaches"]),
-        McpClient::Codex,
+        CORE,
     );
     assert_eq!(selection.profile, Profile::Core);
     assert!(selection.enables("call_path"));
@@ -131,7 +113,7 @@ fn the_config_filter_replaces_the_flag_filter() {
     let selection = ToolSelection::resolve(
         &config(None, &["list_files"], &["edit"]),
         &flags(None, &["call_path"]),
-        McpClient::Codex,
+        CORE,
     );
     assert!(selection.enables("list_files"));
     assert!(
@@ -139,16 +121,13 @@ fn the_config_filter_replaces_the_flag_filter() {
         "the flag filter does not apply"
     );
     assert!(!selection.enables("rename_symbol") && !selection.enables("undo_edit"));
-    assert_eq!(selection.source, ProfileSource::Client(McpClient::Codex));
+    assert_eq!(selection.source, ProfileSource::Host(CORE.host));
 }
 
 #[test]
 fn the_refusal_of_a_hidden_tool_names_every_way_to_enable_it() {
-    let selection = ToolSelection::resolve(
-        &McpToolConfig::default(),
-        &McpToolFlags::default(),
-        McpClient::Codex,
-    );
+    let selection =
+        ToolSelection::resolve(&McpToolConfig::default(), &McpToolFlags::default(), CORE);
     let reason = selection.disabled_reason("reaches");
     assert!(reason.contains("profile `core`"), "{reason}");
     assert!(reason.contains("--tools reaches"), "{reason}");

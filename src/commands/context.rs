@@ -198,9 +198,9 @@ mod tests {
     }
 
     #[test]
-    fn a_repository_that_uses_claude_md_gets_the_block_there() {
+    fn a_repository_that_uses_the_second_file_gets_the_block_there() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("CLAUDE.md"), "# Claude\r\n").unwrap();
+        std::fs::write(dir.path().join("CLAUDE.md"), "# Rules\r\n").unwrap();
         let outcome = write_block(dir.path(), &lines(), Placement::Always).unwrap();
         assert_eq!(
             outcome,
@@ -209,7 +209,7 @@ mod tests {
         let text = std::fs::read_to_string(dir.path().join("CLAUDE.md")).unwrap();
         assert_eq!(
             text,
-            format!("# Claude\r\n\r\n{START}\r\nfact one\r\nfact two\r\n{END}\r\n")
+            format!("# Rules\r\n\r\n{START}\r\nfact one\r\nfact two\r\n{END}\r\n")
         );
         assert!(!dir.path().join("AGENTS.md").exists());
     }

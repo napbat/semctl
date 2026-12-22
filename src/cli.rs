@@ -77,12 +77,11 @@ pub enum Command {
     #[command(subcommand)]
     Inspect(commands::inspect::InspectCommand),
 
-    /// Wire semctl into your AI coding tools (Claude Code, Codex CLI, Oh My Pi,
-    /// Cursor, VS Code, `OpenCode`, GitHub Copilot CLI). Interactive by default —
-    /// the checklist shows the current wiring; check a tool to install it,
-    /// uncheck to remove it. Scriptable: `semctl install claude` adds Claude
-    /// Code and leaves the other tools as they are; `--only` also removes the
-    /// tools not named; `--all` or `--none` sets every tool.
+    /// Wire semctl into your AI coding tools. Interactive by default — the
+    /// checklist shows the current wiring; check a tool to install it, uncheck
+    /// to remove it. Scriptable: `semctl install <host>` adds one tool and
+    /// leaves the other tools as they are; `--only` also removes the tools not
+    /// named; `--all` or `--none` sets every tool.
     #[command(alias = "setup")]
     Install(commands::install::InstallArgs),
 
@@ -111,10 +110,10 @@ pub enum Command {
     Uninstall(commands::install::UninstallArgs),
 
     /// Run as an MCP stdio server — exposes the code-retrieval tools to an
-    /// editor / agent (Claude Code, etc.). Launched by the host, not run
+    /// editor / agent. Launched by the host, not run
     /// interactively; reads auth from the credentials file (`semctl auth login`
     /// first). Speaks JSON-RPC over stdin/stdout — don't redirect them. The
-    /// tool set follows the client unless `--profile`, `--tools`, or the
+    /// tool set follows the host unless `--profile`, `--tools`, or the
     /// `[mcp]` table of config.toml selects one.
     Mcp(crate::mcp::profile::McpToolFlags),
 
@@ -123,8 +122,8 @@ pub enum Command {
     #[command(subcommand)]
     Daemon(commands::daemon::DaemonCommand),
 
-    /// Claude Code / Codex hook and OMP extension entry point: reads a hook event
-    /// as JSON on stdin and emits prompt/session context when the repo is indexed.
+    /// The entry point of the lifecycle hooks of a host: reads one event as JSON
+    /// on stdin and emits prompt/session context when the repo is indexed.
     /// Invoked by the packaged integration, not run by hand. `semctl hook stats`
     /// summarizes a `SEMCTX_HOOK_TRACE` file.
     #[command(hide = true)]

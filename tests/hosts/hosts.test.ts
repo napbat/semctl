@@ -85,14 +85,14 @@ for (const adapter of HOST_ADAPTERS) {
 		);
 
 		test.skipIf(adapter.id !== "omp")(
-			"the local package exposes native MCP tools and returns a server error while logged out",
+			"the local package offers the MCP tools as a command and returns a server error while logged out",
 			async () => {
 				const toolName = "mcp__semctx_current_context";
 				const session = await suite.run("show the codebase context", [
 					{
 						toolCall: {
-							name: "write",
-							arguments: { path: `xd://${toolName}`, content: "{}", i: "Reading codebase context" },
+							name: "bash",
+							arguments: { command: "mcp-semctx current_context", i: "Reading codebase context" },
 						},
 					},
 					{ text: "done" },
@@ -103,24 +103,23 @@ for (const adapter of HOST_ADAPTERS) {
 				expect(compliance, session.output).toHaveLength(1);
 				expect(compliance[0]).toMatchObject({ host: adapter.hookHost, outcome: "semctx_use" });
 
-				// OMP mounts MCP tools as xd:// devices. The model must receive
-				// those routes and the native write transport, not phantom functions.
+				// OMP offers a server with many tools as one shell command. The
+				// model must receive that command, not a function for each tool.
 				const firstRequest = JSON.parse(session.requests[0]);
-				const names = firstRequest.tools.map((tool: { function: { name: string } }) => tool.function.name);
-				expect(names, session.output).toContain("write");
-				for (const name of ["current_context", "search_codebase", "find_definition", "replace_symbol_body"]) {
-					expect(session.requests[0], session.output).toContain(`xd://mcp__semctx_${name}`);
-				}
+				const names: string[] = firstRequest.tools.map((tool: { function: { name: string } }) => tool.function.name);
+				expect(names, session.output).toContain("bash");
+				expect(names.filter(name => name.includes("semctx")), session.output).toEqual([]);
+				expect(session.requests[0], session.output).toContain("`mcp-semctx`");
 
 				const events = session.stdout
 					.split("\n")
 					.filter(line => line.trim().length > 0)
 					.map(line => JSON.parse(line));
-				const completed = events.filter(event => event.type === "tool_execution_end" && event.toolName === "write");
+				const completed = events.filter(event => event.type === "tool_execution_end" && event.toolName === "bash");
 				expect(completed, session.output).toHaveLength(1);
 				const [call] = completed;
-				expect(call.isError).toBeTrue();
-				const dispatch = call.result.details.xdev;
+				expect(call.result.details.toolCommands).toHaveLength(1);
+				const [dispatch] = call.result.details.toolCommands;
 				expect(dispatch).toMatchObject({ tool: toolName, mode: "execute", args: {} });
 				expect(dispatch.inner).toMatchObject({
 					serverName: "semctx",

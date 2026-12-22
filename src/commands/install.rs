@@ -5,10 +5,8 @@
 //! binary owns all the wiring; there's no external shell installer to keep in
 //! sync.
 //!
-//! Host-agnostic: add a host by implementing [`Host`] and registering it in
-//! [`hosts()`]. The picker and reconcile loop don't care which host they drive.
-//! A host that installs a marketplace plugin drives its own CLI; a host that
-//! reads one MCP file uses the shared config-file driver.
+//! Host-agnostic: `crate::host` holds one [`Integration`] for each host. The
+//! picker and reconcile loop don't care which host they drive.
 
 use std::collections::HashSet;
 use std::io::IsTerminal;
@@ -21,16 +19,9 @@ use inquire::{InquireError, MultiSelect};
 use crate::config;
 use crate::term::{ok, print_hint, say, warn};
 
-mod config_file;
-mod host_cli;
-mod hosts;
-pub(crate) mod mcp_config;
 mod selfpath;
 
-use crate::mcp::profile::McpClient;
-use host_cli::is_on_path;
-use hosts::{ClaudeCode, Codex, Omp};
-use mcp_config::ConfigShape;
+use crate::host::{HostStatus, Integration, integrations};
 use selfpath::BinaryRemoval;
 
 /// How this `semctl` binary got onto the machine — decides whether `upgrade`
@@ -83,9 +74,7 @@ fn running_from_cargo_bin() -> bool {
 
 #[derive(Debug, Args)]
 pub struct InstallArgs {
-    /// Hosts to install or update, e.g. `semctl install claude`. Other
-    /// installed hosts stay as they are; add `--only` to remove them. Leave
-    /// empty for the interactive picker.
+    #[arg(value_name = "HOST", help = hosts_help())]
     pub hosts: Vec<String>,
 
     /// Enable every available host (non-interactive).
@@ -102,70 +91,12 @@ pub struct InstallArgs {
     pub only: bool,
 }
 
-/// A tool semctl can wire itself into (an editor, an agent CLI, …). Every method
-/// takes `&self` so the set is trivially object-safe (`Box<dyn Host>`).
-pub trait Host {
-    /// Stable machine id — also the positional arg the user types. Kebab-case.
-    fn id(&self) -> &'static str;
-    /// Human label for the checklist.
-    fn label(&self) -> &'static str;
-    /// The MCP client that this host presents in `initialize`. It decides the
-    /// default tool profile (see [`crate::mcp::profile`]).
-    fn client(&self) -> McpClient;
-    /// The format of the host's MCP server configuration.
-    fn config_shape(&self) -> ConfigShape;
-    /// Where the host reads the MCP server configuration, for a person.
-    fn config_location(&self) -> String;
-    /// Current wiring state. `Unavailable` means we can't manage it on this
-    /// machine (e.g. the host's own CLI isn't installed); the picker greys it out
-    /// and reconcile falls back to printing [`Host::manual_install_hint`].
-    fn status(&self) -> Result<HostStatus>;
-    /// Wire semctl in. Must be idempotent — reconcile only calls it when the host
-    /// reports `NotInstalled`, but re-runs shouldn't break.
-    fn install(&self) -> Result<()>;
-    /// Bring an already-installed integration up to date. Reconcile calls this on
-    /// every run for an installed, still-desired host, so it must be idempotent
-    /// and a no-op when current. Default no-op (for hosts where "installed"
-    /// implies "current"); override when the host pulls from a mutable remote
-    /// (e.g. a plugin marketplace).
-    fn update(&self) -> Result<()> {
-        Ok(())
-    }
-    /// Remove semctl's wiring. Called only when the host reports `Installed`.
-    fn uninstall(&self) -> Result<()>;
-    /// Copy-pasteable manual steps, shown when the host is `Unavailable` but the
-    /// user asked to enable it (e.g. the host CLI is missing so we can't do it).
-    fn manual_install_hint(&self) -> Option<String> {
-        None
-    }
-    /// Retire this host's *legacy* `semctx` wiring — the old plugin and its
-    /// marketplace registration (same names as now, but sourced from the previous
-    /// repo) — so a fresh [`install`](Host::install) re-adds it from semctl's
-    /// source. Best-effort, idempotent, default no-op; called only during the
-    /// one-time legacy migration.
-    fn remove_legacy(&self) {}
-}
-
-#[derive(Clone)]
-pub enum HostStatus {
-    Installed,
-    NotInstalled,
-    /// Can't be managed here; carries a one-line reason for the user.
-    Unavailable(String),
-}
-
-/// The registry. Append a host here and the rest of the command picks it up:
-/// install, uninstall, `semctl agents print-config`, and `semctl doctor`.
-pub(crate) fn hosts() -> Vec<Box<dyn Host>> {
-    vec![
-        Box::new(ClaudeCode),
-        Box::new(Codex),
-        Box::new(Omp),
-        Box::new(hosts::cursor()),
-        Box::new(hosts::vscode()),
-        Box::new(hosts::opencode()),
-        Box::new(hosts::copilot_cli()),
-    ]
+fn hosts_help() -> String {
+    format!(
+        "Hosts to install or update: {}. Other installed hosts stay as they are; add `--only` to \
+         remove them. Leave empty for the interactive picker",
+        crate::host::ids()
+    )
 }
 
 /// Refresh every integration that is already installed.
@@ -174,11 +105,10 @@ pub(crate) fn hosts() -> Vec<Box<dyn Host>> {
 /// integration. It uses the same reconcile path as [`run`], so each host keeps
 /// one update implementation for plugin, hook, and MCP configuration changes.
 pub(crate) fn refresh_installed() -> Result<usize> {
-    let hosts = hosts();
-    refresh_installed_hosts(&hosts)
+    refresh_installed_hosts(&integrations())
 }
 
-fn refresh_installed_hosts(hosts: &[Box<dyn Host>]) -> Result<usize> {
+fn refresh_installed_hosts(hosts: &[Box<dyn Integration>]) -> Result<usize> {
     let snap = snapshot_hosts(hosts);
     let desired = snap
         .iter()
@@ -194,7 +124,7 @@ fn refresh_installed_hosts(hosts: &[Box<dyn Host>]) -> Result<usize> {
 }
 
 /// Snapshot every host once. A failed probe must not block another host.
-fn snapshot_hosts(hosts: &[Box<dyn Host>]) -> Vec<(&dyn Host, HostStatus)> {
+fn snapshot_hosts(hosts: &[Box<dyn Integration>]) -> Vec<(&dyn Integration, HostStatus)> {
     hosts
         .iter()
         .map(|host| {
@@ -207,7 +137,7 @@ fn snapshot_hosts(hosts: &[Box<dyn Host>]) -> Vec<(&dyn Host, HostStatus)> {
 }
 
 pub fn run(args: &InstallArgs) -> Result<()> {
-    let hosts = hosts();
+    let hosts = integrations();
     validate_requested_hosts(args, &hosts)?;
 
     // Retire any previous `semctx` install first, so the snapshot below reflects
@@ -232,7 +162,7 @@ pub fn run(args: &InstallArgs) -> Result<()> {
     Ok(())
 }
 
-fn validate_requested_hosts(args: &InstallArgs, hosts: &[Box<dyn Host>]) -> Result<()> {
+fn validate_requested_hosts(args: &InstallArgs, hosts: &[Box<dyn Integration>]) -> Result<()> {
     let known: Vec<&str> = hosts.iter().map(|host| host.id()).collect();
     for wanted in &args.hosts {
         if !known.contains(&wanted.as_str()) {
@@ -245,7 +175,7 @@ fn validate_requested_hosts(args: &InstallArgs, hosts: &[Box<dyn Host>]) -> Resu
 /// One-time retirement of a previous `semctx` install (the CLI's old name) so
 /// semctl fully supersedes it. Gated on legacy artifacts, so it's a no-op once
 /// nothing old remains. A failed config copy stops all retirement steps.
-fn migrate_legacy(hosts: &[Box<dyn Host>]) -> Result<()> {
+fn migrate_legacy(hosts: &[Box<dyn Integration>]) -> Result<()> {
     let legacy = config::legacy_present()
         || selfpath::legacy_binary().is_some()
         || selfpath::legacy_path_block_present();
@@ -300,7 +230,7 @@ pub struct UninstallArgs {
 /// failure never aborts the rest (so it's infallible — nothing to bubble up).
 pub fn run_uninstall(args: &UninstallArgs) {
     // 1. Unwire every host integration that's currently installed.
-    for h in hosts() {
+    for h in integrations() {
         match h.status() {
             Ok(HostStatus::Installed) => match h.uninstall() {
                 Ok(()) => ok(&format!("removed the {} integration", h.label())),
@@ -372,7 +302,7 @@ fn ensure_semctl_on_path() {
                 ok(&format!("{lead} (on your PATH)"));
             } else {
                 ok(&format!("{lead}; added its directory to PATH"));
-                print_hint("Restart your shell (and Claude Code) so the new PATH takes effect.");
+                print_hint("Restart your shell and your agent so the new PATH takes effect.");
             }
             if let Some(other) = shadowed {
                 warn(&format!(
@@ -410,7 +340,10 @@ fn ensure_semctl_on_path() {
 
 /// The end state of a scripted `semctl install <host>…`: the named hosts plus
 /// every host that is installed now. With `--only`, the named hosts alone.
-fn scripted_desired(args: &InstallArgs, snap: &[(&dyn Host, HostStatus)]) -> HashSet<String> {
+fn scripted_desired(
+    args: &InstallArgs,
+    snap: &[(&dyn Integration, HostStatus)],
+) -> HashSet<String> {
     let mut desired: HashSet<String> = args.hosts.iter().cloned().collect();
     if !args.only {
         desired.extend(
@@ -426,7 +359,7 @@ fn scripted_desired(args: &InstallArgs, snap: &[(&dyn Host, HostStatus)]) -> Has
 /// the user cancelled the interactive picker — do nothing.
 fn resolve_desired(
     args: &InstallArgs,
-    snap: &[(&dyn Host, HostStatus)],
+    snap: &[(&dyn Integration, HostStatus)],
 ) -> Result<Option<HashSet<String>>> {
     let available = |s: &HostStatus| !matches!(s, HostStatus::Unavailable(_));
 
@@ -451,8 +384,8 @@ fn resolve_desired(
     // Interactive picker — needs a TTY.
     if !std::io::stdin().is_terminal() {
         bail!(
-            "no TTY for the interactive picker — pass host names, --all, or --none \
-             (e.g. `semctl install claude`)"
+            "no TTY for the interactive picker — pass host names ({}), --all, or --none",
+            crate::host::ids()
         );
     }
 
@@ -498,7 +431,7 @@ fn resolve_desired(
 /// Drive each host toward the desired state, printing what happens. Tolerant per
 /// host: one failure is reported and counted but doesn't abort the others.
 fn reconcile(
-    snap: &[(&dyn Host, HostStatus)],
+    snap: &[(&dyn Integration, HostStatus)],
     desired: &HashSet<String>,
     idle_message: &str,
 ) -> Result<usize> {
@@ -564,7 +497,7 @@ fn reconcile(
 }
 
 /// Print a note + manual steps for every host we can't manage on this machine.
-fn note_unavailable(snap: &[(&dyn Host, HostStatus)]) {
+fn note_unavailable(snap: &[(&dyn Integration, HostStatus)]) {
     for (h, s) in snap {
         if let HostStatus::Unavailable(reason) = s {
             warn(&format!("{} — unavailable ({reason})", h.label()));
@@ -594,6 +527,8 @@ mod tests {
     use std::rc::Rc;
 
     use super::*;
+    use crate::host::mcp_config::ConfigShape;
+    use crate::host::{HOSTS, Host};
 
     #[derive(Clone, Default)]
     struct Calls {
@@ -609,7 +544,11 @@ mod tests {
         update_fails: bool,
     }
 
-    impl Host for FakeHost {
+    impl Integration for FakeHost {
+        fn host(&self) -> &'static Host {
+            HOSTS[0]
+        }
+
         fn id(&self) -> &'static str {
             self.id
         }
@@ -618,12 +557,8 @@ mod tests {
             self.id
         }
 
-        fn client(&self) -> McpClient {
-            McpClient::Other
-        }
-
         fn config_shape(&self) -> ConfigShape {
-            ConfigShape::McpServers
+            ConfigShape::MCP_SERVERS
         }
 
         fn config_location(&self) -> String {
@@ -657,7 +592,7 @@ mod tests {
         id: &'static str,
         status: HostStatus,
         update_fails: bool,
-    ) -> (Box<dyn Host>, Calls) {
+    ) -> (Box<dyn Integration>, Calls) {
         let calls = Calls::default();
         (
             Box::new(FakeHost {
@@ -723,20 +658,20 @@ mod tests {
         assert!(error.to_string().starts_with("unknown host"));
     }
 
-    /// `semctl install omp` used to remove the Claude Code plugin, because a
-    /// scripted install reconciled to the named hosts only.
+    /// `semctl install <host>` used to remove every other integration, because
+    /// a scripted install reconciled to the named hosts only.
     #[test]
     fn a_scripted_install_keeps_other_installed_hosts_unless_only_is_set() {
-        let (claude, _) = fake_host("claude", HostStatus::Installed, false);
-        let (omp, _) = fake_host("omp", HostStatus::NotInstalled, false);
-        let (codex, _) = fake_host("codex", HostStatus::NotInstalled, false);
-        let hosts = [claude, omp, codex];
-        let snap: Vec<(&dyn Host, HostStatus)> = hosts
+        let (installed, _) = fake_host("installed", HostStatus::Installed, false);
+        let (wanted, _) = fake_host("wanted", HostStatus::NotInstalled, false);
+        let (other, _) = fake_host("other", HostStatus::NotInstalled, false);
+        let hosts = [installed, wanted, other];
+        let snap: Vec<(&dyn Integration, HostStatus)> = hosts
             .iter()
             .map(|host| (host.as_ref(), host.status().unwrap()))
             .collect();
         let mut args = InstallArgs {
-            hosts: vec!["omp".into()],
+            hosts: vec!["wanted".into()],
             all: false,
             none: false,
             only: false,
@@ -744,13 +679,13 @@ mod tests {
 
         assert_eq!(
             scripted_desired(&args, &snap),
-            HashSet::from(["claude".to_string(), "omp".to_string()])
+            HashSet::from(["installed".to_string(), "wanted".to_string()])
         );
 
         args.only = true;
         assert_eq!(
             scripted_desired(&args, &snap),
-            HashSet::from(["omp".to_string()])
+            HashSet::from(["wanted".to_string()])
         );
     }
 }

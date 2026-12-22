@@ -158,24 +158,17 @@ describe("typed completion receipts", () => {
 		expect(h.tracker.snapshot(cwd, overview()).targets).toEqual([]);
 		h.tracker.reset();
 	});
-	test("supports xd inner details and raw namespaced MCP identity, deduplicating nested host events", () => {
+	test("supports the marketplace MCP identity and counts one host call ID once", () => {
 		const h = trackerHarness(), name = "mcp__semctx_semctx_search_codebase";
-		const event = { type: "tool_call", toolName: "write", toolCallId: "xd", input: { path: `xd://${name}`, content: JSON.stringify({ query: "run" }) } };
+		const event = { type: "tool_call", toolName: name, toolCallId: "one", input: { query: "run" } };
 		expect(h.tracker.observeCall(event, cwd)).toBe(true);
-		expect(h.tracker.observeCall({ ...event, toolName: name, input: { query: "run" } }, cwd)).toBe(false);
-		const details = { xdev: { tool: name, mode: "execute", args: { query: "run" }, inner: {
-			serverName: "semctx:semctx", mcpToolName: "search_codebase", mcpMeta: { semctlDisplay: search() },
-		} } };
-		expect(h.tracker.observeResult(completed("xd", undefined, "search_codebase", { toolName: "write", details }), overview(), true)).toBe(true);
-		expect(h.tracker.observeResult(completed("xd"), overview(), true)).toBe(false);
+		expect(h.tracker.observeCall(event, cwd)).toBe(false);
+		const details = { serverName: "semctx:semctx", mcpToolName: "search_codebase", mcpMeta: { semctlDisplay: search() } };
+		expect(h.tracker.observeResult(completed("one", undefined, "search_codebase", { toolName: name, details }), overview(), true)).toBe(true);
+		expect(h.tracker.observeResult(completed("one"), overview(), true)).toBe(false);
 		expect(h.tracker.snapshot(cwd, overview()).requests).toEqual({ sent: 1, received: 1, failed: 0 });
 		expect(h.tracker.snapshot(cwd, overview()).recent?.[0].targets).toEqual(["src/a.ts"]);
 		h.tracker.reset();
-		for (const wrong of [{ ...details.xdev, mode: "help" }, { ...details.xdev, tool: "mcp__other_search_codebase" }]) {
-			h.tracker.observeCall(event, cwd);
-			h.tracker.observeResult(completed("xd", undefined, "search_codebase", { toolName: "write", details: { xdev: wrong } }), overview(), true);
-			expect(h.tracker.snapshot(cwd, overview()).recent).toEqual([]);
-		}
 	});
 	test("extracts search, batch, source and graph paths while honoring per-hit codebase identities", () => {
 		const hits = [match(), match({ path: "src/foreign.ts", codebaseId: "foreign" }), match({ path: "../escape.ts" }), match({ path: "src/inherited.ts", codebaseId: null })];
@@ -214,14 +207,13 @@ describe("typed completion receipts", () => {
 		expect(h.tracker.snapshot(cwd, overview()).recent).toHaveLength(1);
 		h.tracker.reset();
 	});
-	test("an outer successful xd write cannot hide inner MCP failure", () => {
-		const h = trackerHarness(), name = "mcp__semctx_read_source";
-		h.tracker.observeCall({ toolCallId: "xd-error", toolName: "write",
-			input: { path: `xd://${name}`, content: JSON.stringify({ path: "src/request.ts", codebase: identity.codebaseId }) } }, cwd);
-		h.tracker.observeResult(completed("xd-error", undefined, "read_source", {
-			toolName: "write", isError: false, details: { xdev: { tool: name, mode: "execute", inner: {
+	test("a successful host call cannot hide an MCP failure", () => {
+		const h = trackerHarness();
+		call(h.tracker, "failed", { path: "src/request.ts", codebase: identity.codebaseId });
+		h.tracker.observeResult(completed("failed", undefined, "read_source", {
+			isError: false, details: {
 				serverName: "semctx", mcpToolName: "read_source", isError: true, mcpMeta: { semctlDisplay: source("src/not-returned.ts") },
-			} } },
+			},
 		}), overview(), true);
 		expect(h.tracker.snapshot(cwd, overview()).requests).toEqual({ sent: 1, received: 1, failed: 1 });
 		expect(h.tracker.snapshot(cwd, overview()).recent?.[0]).toEqual({ id: 1, operation: "read_source", outcome: "failed", targets: ["src/request.ts"] });

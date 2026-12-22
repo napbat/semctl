@@ -5,21 +5,22 @@
 //! checkout lookup reads the codebase cache, and the copy names only the
 //! tools that the session lists.
 
+use super::Handled;
 use super::checkout::local_checkout;
+use super::event::Event;
 use super::message::Steer;
 use super::trace::Outcome;
-use super::{Handled, HookInput};
 use crate::mcp::steering::join_clauses;
 
 /// Answer one `SubagentStart` event.
-pub(super) fn subagent_steer(input: &HookInput, steer: &Steer) -> Handled {
-    if !input.has_semctx_tools() {
+pub(super) fn subagent_steer(event: &Event) -> Handled {
+    let Some(calls) = &event.calls else {
         return Handled::outcome(Outcome::Unavailable);
-    }
-    if local_checkout(&input.cwd).is_none() {
+    };
+    if local_checkout(&event.cwd).is_none() {
         return Handled::outcome(Outcome::NotIndexed);
     }
-    match steer_text(steer) {
+    match steer_text(&event.steer(calls)) {
         Some(text) => Handled::emit(text, Outcome::Steered),
         None => Handled::outcome(Outcome::NoVisibleTool),
     }
@@ -50,20 +51,21 @@ fn steer_text(steer: &Steer) -> Option<String> {
     Some(format!(
         "semctl indexes this repository. For repository evidence that your task does \
          not supply, use {route}. {} Local Read/Grep fits a known path and current bytes.",
-        super::message::WORKTREE_NOTE
+        steer.call_note()
     ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::commands::hook::message::ToolNameStyle;
+    use crate::commands::hook::event::ToolCalls;
     use crate::config::McpToolConfig;
+    use crate::mcp::presentation::Presentation;
     use crate::mcp::profile::{McpToolFlags, ToolSelection};
 
     #[test]
     fn the_steer_names_the_discovery_tools_of_a_full_session() {
-        let text = steer_text(&Steer::full(ToolNameStyle::ClaudePlugin)).expect("tools listed");
+        let text = steer_text(&Steer::full()).expect("tools listed");
 
         for tool in [
             "search_codebase",
@@ -73,7 +75,7 @@ mod tests {
             "grep",
         ] {
             assert!(
-                text.contains(&format!("`mcp__plugin_semctx_semctx__{tool}`")),
+                text.contains(&format!("`mcp__semctx__{tool}`")),
                 "{tool}: {text}"
             );
         }
@@ -90,9 +92,10 @@ mod tests {
                 }),
             },
             &McpToolFlags::default(),
-            Steer::client(ToolNameStyle::CodexPlugin),
+            &Presentation::UNKNOWN,
         );
-        let steer = Steer::new(ToolNameStyle::CodexPlugin, selection);
+        let calls = ToolCalls::new("mcp__semctx__");
+        let steer = Steer::new(calls, selection, &Presentation::UNKNOWN);
 
         let text = steer_text(&steer).expect("core lists search tools");
 

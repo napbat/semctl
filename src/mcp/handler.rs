@@ -18,7 +18,8 @@ use tokio::time::Instant;
 use tracing::{info, warn};
 
 use super::budget::{call_budget, deadline_result};
-use super::profile::{McpClient, ToolSelection};
+use super::presentation::Presentation;
+use super::profile::ToolSelection;
 use super::{McpServer, envelope, registry, steering};
 use crate::client::PartialAnswer;
 use crate::query::{FailureKind, ToolError};
@@ -36,8 +37,7 @@ impl McpServer {
 
     /// Decide the tools of this session from the configuration file, the
     /// command-line flags, and the client that `initialize` names.
-    async fn select_tools(&self, client_name: &str) {
-        let client = McpClient::from_client_name(client_name);
+    async fn select_tools(&self, client_name: &str, presentation: &Presentation) {
         let config = match self.shared.context.tool_config.load().await {
             Ok(config) => config,
             Err(error) => {
@@ -50,7 +50,8 @@ impl McpServer {
                 crate::config::McpToolConfig::default()
             }
         };
-        let selection = ToolSelection::resolve(&config, &self.shared.context.tool_flags, client);
+        let selection =
+            ToolSelection::resolve(&config, &self.shared.context.tool_flags, presentation);
         info!(
             client = client_name,
             profile = %selection.profile,
@@ -63,9 +64,10 @@ impl McpServer {
         let _ = self.shared.selection.set(selection);
     }
 
-    /// Whether `tools/list` marks the preloaded tools. See `Shared::preload`.
-    fn preload(&self) -> bool {
-        self.shared.preload.get().copied().unwrap_or(false)
+    /// How this session shows its tools. See `Shared::presentation`.
+    fn presentation(&self) -> &Presentation {
+        const UNKNOWN: &Presentation = &Presentation::UNKNOWN;
+        self.shared.presentation.get().unwrap_or(UNKNOWN)
     }
 
     /// Whether the launch checkout has a known index: a pinned codebase, or
@@ -87,7 +89,7 @@ impl McpServer {
 
     fn listed(&self) -> impl Iterator<Item = Tool> + '_ {
         let selection = self.selection();
-        let preload = self.preload();
+        let presentation = self.presentation();
         self.tool_router
             .list_all()
             .into_iter()
@@ -95,7 +97,7 @@ impl McpServer {
                 let spec = registry::spec(&tool.name)?;
                 selection
                     .enables(spec.name)
-                    .then(|| spec.describe(tool, preload))
+                    .then(|| spec.describe(tool, presentation))
             })
     }
 }
@@ -106,30 +108,31 @@ impl ServerHandler for McpServer {
         request: InitializeRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<InitializeResult, ErrorData> {
-        let client = McpClient::from_client_name(&request.client_info.name);
-        self.select_tools(&request.client_info.name).await;
-        let preload = client == McpClient::ClaudeCode && self.index_known().await;
+        let client_name = &request.client_info.name;
+        let mut presentation = crate::host::presentation_of(client_name);
+        self.select_tools(client_name, &presentation).await;
+        // Preloaded schemas and instructions cost context in every session, so
+        // only a session whose checkout has an index gets them.
+        let costs_context = presentation.preload.is_some() || presentation.reads_instructions;
+        if costs_context && !self.index_known().await {
+            presentation.preload = None;
+            presentation.reads_instructions = false;
+        }
         // A second `initialize` on one session is a host error; the first
         // decision stays, as for the selection.
-        let _ = self.shared.preload.set(preload);
+        let _ = self.shared.presentation.set(presentation);
         context.peer.set_peer_info(request);
         let mut info = self.get_info();
-        // Claude Code shows server instructions once per session. Other hosts
-        // can prepend them to every tool description, so they get none, and
-        // the session hook delivers the manual instead.
-        if preload {
-            info.instructions = steering::instructions(self.selection());
+        // The session hook delivers the manual to a host that gets none here.
+        if presentation.reads_instructions {
+            info.instructions = steering::instructions(self.selection(), presentation.preload);
         }
         Ok(info)
     }
 
     async fn on_initialized(&self, context: NotificationContext<RoleServer>) {
-        // Only the OMP adapter reads `notifications/semctl/sync_status`. Another
-        // client gets no stream of custom notifications that it cannot use.
-        let omp = context.peer.peer_info().is_some_and(|info| {
-            McpClient::from_client_name(&info.client_info.name) == McpClient::Omp
-        });
-        if omp {
+        // A client that does not read the notification gets no stream of it.
+        if self.presentation().sync_events {
             self.shared.sync_notifications.start(context.peer).await;
         } else {
             self.shared.sync_notifications.stop();
@@ -229,7 +232,7 @@ impl ServerHandler for McpServer {
         self.tool_router
             .get(name)
             .cloned()
-            .map(|tool| spec.describe(tool, self.preload()))
+            .map(|tool| spec.describe(tool, self.presentation()))
     }
 
     fn get_info(&self) -> ServerInfo {

@@ -1,5 +1,5 @@
 //! The command line of a host that installs semctl through its own plugin
-//! marketplace: `claude`, `codex`, and `omp`.
+//! marketplace.
 //!
 //! One [`HostCli`] runs every subcommand of one host program, so the PATH
 //! lookup, the Windows npm shims, and the terminal handling exist once.
@@ -18,10 +18,10 @@ pub(super) enum CliStdio {
     Inherit,
     /// The program runs without a terminal, and semctl replays its output.
     ///
-    /// Claude Code probes terminal capabilities when stdout or stderr is a
-    /// terminal. Some terminals answer those probes on the shared input queue
-    /// after Claude exits, which leaves escape replies for the user's shell to
-    /// execute. Capturing both streams suppresses the probes.
+    /// A host program can probe terminal capabilities when stdout or stderr is
+    /// a terminal. Some terminals answer those probes on the shared input queue
+    /// after the program exits, which leaves escape replies for the user's
+    /// shell to execute. Capturing both streams suppresses the probes.
     Captured,
 }
 
@@ -170,8 +170,8 @@ mod tests {
     use super::run_captured;
 
     #[test]
-    fn claude_child_observes_non_terminal_stdio() {
-        if std::env::var_os("SEMCTX_TEST_CLAUDE_CHILD").is_none() {
+    fn captured_child_observes_non_terminal_stdio() {
+        if std::env::var_os("SEMCTX_TEST_CAPTURED_CHILD").is_none() {
             return;
         }
         assert!(!std::io::stdin().is_terminal());
@@ -184,10 +184,10 @@ mod tests {
         let mut child = Command::new(std::env::current_exe().expect("current test binary"));
         child.args([
             "--exact",
-            "commands::install::host_cli::tests::claude_child_observes_non_terminal_stdio",
+            "host::plugin_cli::tests::captured_child_observes_non_terminal_stdio",
             "--nocapture",
         ]);
-        child.env("SEMCTX_TEST_CLAUDE_CHILD", "1");
+        child.env("SEMCTX_TEST_CAPTURED_CHILD", "1");
 
         let status = run_captured(child).expect("run child test");
         assert!(status.success(), "child saw terminal-attached stdio");

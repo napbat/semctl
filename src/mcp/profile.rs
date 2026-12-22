@@ -7,11 +7,10 @@
 //!
 //! 1. the `[mcp]` table of `~/.config/semctl/config.toml`;
 //! 2. the `semctl mcp --profile` and `--tools` flags;
-//! 3. the default of the client, from the `clientInfo` name that the host sends
-//!    in `initialize`.
+//! 3. the default of the host (see [`Presentation::profile`]).
 //!
 //! A source sets the profile and the filter independently, so a config file
-//! that sets only `tools` keeps the profile of the flag or of the client.
+//! that sets only `tools` keeps the profile of the flag or of the host.
 //!
 //! A tool outside the selection is not listed and is not callable. A call to it
 //! returns a tool error that names the ways to enable it, because a host that
@@ -23,6 +22,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
+use super::presentation::Presentation;
 use super::registry::{TOOLS, ToolGroup, ToolSpec};
 use crate::config::{McpToolConfig, ToolFilter};
 
@@ -80,65 +80,6 @@ impl ToolGroup {
     }
 }
 
-/// The MCP hosts that semctl knows, identified by the `clientInfo` name of
-/// `initialize`. The host drivers of `semctl install` use the same values, so
-/// `semctl doctor` reports the tool set that each host gets.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum McpClient {
-    ClaudeCode,
-    Codex,
-    Omp,
-    Cursor,
-    VsCode,
-    OpenCode,
-    CopilotCli,
-    /// A host that semctl does not know.
-    Other,
-}
-
-impl McpClient {
-    /// Identify a host from its `clientInfo` name.
-    pub(crate) fn from_client_name(name: &str) -> Self {
-        let name = name.trim().to_ascii_lowercase();
-        if name.starts_with("claude-code") {
-            Self::ClaudeCode
-        } else if name.starts_with("codex") {
-            Self::Codex
-        } else if name.starts_with("omp") {
-            Self::Omp
-        } else if name.starts_with("cursor") {
-            Self::Cursor
-        } else if name.starts_with("visual studio code") || name.starts_with("vscode") {
-            Self::VsCode
-        } else if name.starts_with("opencode") {
-            Self::OpenCode
-        } else if name.contains("copilot") {
-            Self::CopilotCli
-        } else {
-            Self::Other
-        }
-    }
-
-    /// The profile a host gets when nothing else selects one.
-    ///
-    /// Claude Code loads tool schemas on demand, so it gets the standard set.
-    /// Oh My Pi mounts tools as devices and shows a schema only when the model
-    /// opens one, so it gets every tool. Every other host sends every schema
-    /// with every model request, so it gets the core set.
-    pub(crate) fn default_profile(self) -> Profile {
-        match self {
-            Self::ClaudeCode => Profile::Standard,
-            Self::Omp => Profile::Full,
-            Self::Codex
-            | Self::Cursor
-            | Self::VsCode
-            | Self::OpenCode
-            | Self::CopilotCli
-            | Self::Other => Profile::Core,
-        }
-    }
-}
-
 /// The `semctl mcp --profile` and `--tools` flags of one session. The daemon
 /// receives them in the attach body.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, clap::Args)]
@@ -161,7 +102,8 @@ pub struct McpToolFlags {
 pub(crate) enum ProfileSource {
     Config,
     Flag,
-    Client(McpClient),
+    /// The default of the host with this name.
+    Host(&'static str),
 }
 
 impl fmt::Display for ProfileSource {
@@ -169,7 +111,7 @@ impl fmt::Display for ProfileSource {
         match self {
             Self::Config => formatter.write_str("config.toml [mcp] profile"),
             Self::Flag => formatter.write_str("semctl mcp --profile"),
-            Self::Client(client) => write!(formatter, "client default ({client:?})"),
+            Self::Host(host) => write!(formatter, "default of {host}"),
         }
     }
 }
@@ -186,7 +128,11 @@ impl ToolSelection {
     /// Decide the tools of a session. An unknown profile or tool name is
     /// logged and skipped, so a typo in a configuration file never stops the
     /// server.
-    pub(crate) fn resolve(config: &McpToolConfig, flags: &McpToolFlags, client: McpClient) -> Self {
+    pub(crate) fn resolve(
+        config: &McpToolConfig,
+        flags: &McpToolFlags,
+        presentation: &Presentation,
+    ) -> Self {
         let configured = config
             .profile
             .as_deref()
@@ -198,7 +144,7 @@ impl ToolSelection {
         let (profile, source) = match (configured, flagged) {
             (Some(profile), _) => (profile, ProfileSource::Config),
             (None, Some(profile)) => (profile, ProfileSource::Flag),
-            (None, None) => (client.default_profile(), ProfileSource::Client(client)),
+            (None, None) => (presentation.profile, ProfileSource::Host(presentation.host)),
         };
         let filter = config
             .tools

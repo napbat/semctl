@@ -3,7 +3,8 @@
 
 use std::collections::BTreeSet;
 
-use super::{ALWAYS_LOAD, TOOLS, ToolEffect, spec};
+use super::{TOOLS, ToolEffect, spec};
+use crate::mcp::presentation::{Preload, Presentation};
 use crate::mcp::profile::Profile;
 use crate::mcp::tools;
 
@@ -96,7 +97,7 @@ fn only_the_edit_tools_change_files_and_have_no_deadline() {
     assert!(spec("no_such_tool").is_none());
 }
 
-/// Claude Code sends a preloaded schema with every model request, so the
+/// A host sends a preloaded schema with every model request, so the
 /// preloaded set stays at the tools that answer the most common questions.
 #[test]
 fn the_preloaded_tools_are_the_four_read_only_core_lookups() {
@@ -121,8 +122,15 @@ fn the_preloaded_tools_are_the_four_read_only_core_lookups() {
 }
 
 #[test]
-fn only_a_preloaded_tool_of_a_preloading_session_carries_always_load() {
-    let always_load = |name: &str, preload: bool| {
+fn only_a_preloaded_tool_of_a_preloading_session_carries_the_key() {
+    let preloading = Presentation {
+        preload: Some(Preload {
+            key: "test/load",
+            loader: "LoadTool",
+        }),
+        ..Presentation::UNKNOWN
+    };
+    let loads = |name: &str, presentation: &Presentation| {
         let tool = tools::router()
             .list_all()
             .into_iter()
@@ -130,12 +138,12 @@ fn only_a_preloaded_tool_of_a_preloading_session_carries_always_load() {
             .unwrap();
         spec(name)
             .unwrap()
-            .describe(tool, preload)
+            .describe(tool, presentation)
             .meta
-            .and_then(|meta| meta.get(ALWAYS_LOAD).cloned())
+            .and_then(|meta| meta.get("test/load").cloned())
     };
-    assert_eq!(always_load("find_definition", true), Some(true.into()));
-    assert_eq!(always_load("find_definition", false), None);
-    assert_eq!(always_load("call_path", true), None);
-    assert_eq!(always_load("grep", true), None);
+    assert_eq!(loads("find_definition", &preloading), Some(true.into()));
+    assert_eq!(loads("find_definition", &Presentation::UNKNOWN), None);
+    assert_eq!(loads("call_path", &preloading), None);
+    assert_eq!(loads("grep", &preloading), None);
 }

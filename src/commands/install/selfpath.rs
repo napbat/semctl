@@ -1,8 +1,8 @@
-//! Put the running `semctl` binary on PATH so the Claude Code plugin's bare
+//! Put the running `semctl` binary on PATH so the plugin's bare
 //! `semctl mcp` / `semctl hook` commands resolve to it. The plugin manifest
 //! (fetched from git by the marketplace) can't carry a per-user absolute path,
 //! so it invokes `semctl` by bare name — which only works if `semctl` is on the
-//! PATH Claude Code spawns subprocesses with.
+//! PATH that the agent host spawns subprocesses with.
 //!
 //! We install the running binary into a chosen, deterministic user-scope
 //! directory and add that directory to the persistent user PATH. User-scope (no

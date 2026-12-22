@@ -100,24 +100,30 @@ function makeHarness(invoker: HookInvoker, tools = ["mcp__semctx_semctx_search_c
 }
 
 describe("semctx OMP extension", () => {
-	test("selects the mounted native or marketplace MCP identity on each event", async () => {
-		const invoker = new FakeInvoker(input => input.omp_mcp_tools);
+	test("states on each event how the session calls the mounted tools", async () => {
+		const invoker = new FakeInvoker(input => JSON.stringify(input.tools));
 		const harness = makeHarness(invoker);
+		const mounted = (prefix: string, count: number) => [
+			`${prefix}search_codebase`,
+			...Array.from({ length: count - 1 }, (_, index) => `${prefix}tool_${index}`),
+		];
+		const marketplace = "mcp__semctx_semctx_";
+		const linked = "mcp__semctx_";
 		for (const [tools, expected] of [
-			[["mcp__semctx_search_codebase"], "native"],
-			[["mcp__semctx_semctx_search_codebase"], "marketplace"],
-			[["mcp__semctx_semctx_search_codebase", "mcp__semctx_search_codebase"], "native"],
-			[[], "unavailable"],
-			[["mcp__other_search_codebase"], "unavailable"],
+			[mounted(linked, 1), { mounted: true, prefix: linked }],
+			[mounted(marketplace, 12), { mounted: true, prefix: marketplace }],
+			[mounted(marketplace, 13), { mounted: true, prefix: "mcp-semctx_semctx ", shell: true }],
+			[mounted(linked, 13), { mounted: true, prefix: "mcp-semctx ", shell: true }],
+			[[...mounted(marketplace, 40), ...mounted(linked, 1)], { mounted: true, prefix: linked }],
+			[[], { mounted: false }],
+			[["mcp__other_search_codebase"], { mounted: false }],
 		] as const) {
 			harness.setTools([...tools]);
 			await harness.emit("session_start");
 			await harness.emit("before_agent_start", { prompt: "find the parser" });
 			await harness.emit("tool_call", { toolName: "grep", input: { pattern: "parser" } });
-			expect(invoker.calls.slice(-3).map(call => call.input.omp_mcp_tools)).toEqual([
-				expected, expected, expected,
-			]);
-			expect(harness.sent.at(-1)?.message.content).toBe(expected);
+			expect(invoker.calls.slice(-3).map(call => call.input.tools)).toEqual([expected, expected, expected]);
+			expect(harness.sent.at(-1)?.message.content).toBe(JSON.stringify(expected));
 		}
 	});
 
@@ -128,7 +134,7 @@ describe("semctx OMP extension", () => {
 			await harness.emit("tool_call", { toolName, input: {} });
 			expect(invoker.calls.at(-1)?.input).toMatchObject({
 				hook_event_name: "PreToolUse",
-				omp_mcp_tools: "native",
+				tools: { mounted: true, prefix: "mcp__semctx_" },
 				tool_name: toolName,
 				tool_input: {},
 			});

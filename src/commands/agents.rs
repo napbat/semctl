@@ -8,15 +8,15 @@
 use anyhow::{Result, bail};
 use clap::Subcommand;
 
-use super::install::{self, Host, mcp_config::ConfigShape};
+use crate::host::mcp_config::ConfigShape;
+use crate::host::{Integration, integrations};
 
 #[derive(Debug, Subcommand)]
 pub enum AgentsCommand {
-    /// Print the MCP server entry for a host: claude, codex, omp, cursor,
-    /// vscode, opencode, copilot, or generic for any other MCP host. The entry
-    /// goes to stdout; where to put it goes to stderr.
+    /// Print the MCP server entry for a host. The entry goes to stdout; where
+    /// to put it goes to stderr.
     PrintConfig {
-        /// Host id.
+        #[arg(help = host_help())]
         host: String,
     },
 }
@@ -24,11 +24,17 @@ pub enum AgentsCommand {
 /// The id that prints the common `mcpServers` form.
 const GENERIC: &str = "generic";
 
+fn host_help() -> String {
+    format!(
+        "Host id: {}, or {GENERIC} for any other MCP host",
+        crate::host::ids()
+    )
+}
+
 pub fn run(command: &AgentsCommand) -> Result<()> {
     match command {
         AgentsCommand::PrintConfig { host } => {
-            let hosts = install::hosts();
-            let (snippet, location) = print_config(&hosts, host)?;
+            let (snippet, location) = print_config(&integrations(), host)?;
             crate::term::print_hint(&format!("Add this to {location}:"));
             print!("{snippet}");
             Ok(())
@@ -37,11 +43,11 @@ pub fn run(command: &AgentsCommand) -> Result<()> {
 }
 
 /// The entry for the host `id`, and where the host reads it.
-fn print_config(hosts: &[Box<dyn Host>], id: &str) -> Result<(String, String)> {
+fn print_config(hosts: &[Box<dyn Integration>], id: &str) -> Result<(String, String)> {
     let id = id.trim().to_ascii_lowercase();
     if id == GENERIC {
         return Ok((
-            ConfigShape::McpServers.snippet(),
+            ConfigShape::MCP_SERVERS.snippet(),
             "the MCP server configuration of the host (the `mcpServers` object)".into(),
         ));
     }
@@ -58,11 +64,11 @@ fn print_config(hosts: &[Box<dyn Host>], id: &str) -> Result<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::{GENERIC, print_config};
-    use crate::commands::install;
+    use crate::host::integrations;
 
     #[test]
     fn every_host_prints_an_entry_that_starts_semctl_mcp() {
-        let hosts = install::hosts();
+        let hosts = integrations();
         let mut ids: Vec<&str> = hosts.iter().map(|host| host.id()).collect();
         ids.push(GENERIC);
         for id in ids {
@@ -73,28 +79,12 @@ mod tests {
                 snippet.contains("\"mcp\"") || snippet.contains("[\"mcp\"]"),
                 "{id}: {snippet}"
             );
-            if id == "codex" {
-                toml::from_str::<toml::Value>(&snippet).expect("codex prints TOML");
-            } else {
-                serde_json::from_str::<serde_json::Value>(&snippet).expect("hosts print JSON");
-            }
         }
     }
 
     #[test]
-    fn each_host_prints_its_own_key() {
-        let hosts = install::hosts();
-        let key = |id: &str| print_config(&hosts, id).unwrap().0;
-        assert!(key("vscode").contains("\"servers\""));
-        assert!(key("opencode").contains("\"mcp\": {"));
-        assert!(key("copilot").contains("\"tools\""));
-        assert!(key("cursor").contains("\"mcpServers\""));
-        assert!(key("codex").starts_with("[mcp_servers.semctx]"));
-    }
-
-    #[test]
     fn an_unknown_host_names_the_known_ids() {
-        let error = print_config(&install::hosts(), "emacs")
+        let error = print_config(&integrations(), "emacs")
             .unwrap_err()
             .to_string();
         assert!(

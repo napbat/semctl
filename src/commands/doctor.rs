@@ -11,7 +11,7 @@ use std::fmt::Write;
 
 use anyhow::Result;
 
-use super::install::{self, HostStatus};
+use crate::host::{HostStatus, integrations};
 use crate::mcp::profile::{McpToolFlags, ToolSelection};
 use crate::session::CredentialSource;
 
@@ -30,7 +30,7 @@ pub fn run() -> Result<()> {
         Err(error) => format!("credentials unreadable — {error:#}"),
     };
     let flags = McpToolFlags::default();
-    let rows: Vec<HostRow> = install::hosts()
+    let rows: Vec<HostRow> = integrations()
         .iter()
         .map(|host| HostRow {
             label: host.label(),
@@ -40,7 +40,7 @@ pub fn run() -> Result<()> {
                 Ok(HostStatus::Unavailable(reason)) => format!("unavailable ({reason})"),
                 Err(error) => format!("unknown ({error:#})"),
             },
-            selection: ToolSelection::resolve(&config.mcp, &flags, host.client()),
+            selection: ToolSelection::resolve(&config.mcp, &flags, &host.host().presentation),
         })
         .collect();
     print!(
@@ -74,7 +74,8 @@ fn render(rows: &[HostRow]) -> String {
 mod tests {
     use super::{HostRow, render};
     use crate::config::{McpToolConfig, ToolFilter};
-    use crate::mcp::profile::{McpClient, McpToolFlags, ToolSelection};
+    use crate::mcp::presentation::Presentation;
+    use crate::mcp::profile::{McpToolFlags, Profile, ToolSelection};
 
     #[test]
     fn each_host_row_names_its_profile_and_tool_count() {
@@ -86,16 +87,22 @@ mod tests {
                 deny: Vec::new(),
             }),
         };
-        let core = ToolSelection::resolve(&config, &flags, McpClient::Codex);
-        let standard = ToolSelection::resolve(&config, &flags, McpClient::ClaudeCode);
+        let of = |profile| {
+            let presentation = Presentation {
+                profile,
+                ..Presentation::UNKNOWN
+            };
+            ToolSelection::resolve(&config, &flags, &presentation)
+        };
+        let (core, standard) = (of(Profile::Core), of(Profile::Standard));
         let rows = [
             HostRow {
-                label: "Codex CLI",
+                label: "First host",
                 state: "installed".into(),
                 selection: core.clone(),
             },
             HostRow {
-                label: "Claude Code",
+                label: "Second host",
                 state: "not installed".into(),
                 selection: standard.clone(),
             },
@@ -103,14 +110,14 @@ mod tests {
         let report = render(&rows);
         assert!(
             report.contains(&format!(
-                "| Codex CLI | installed | core | {} |",
+                "| First host | installed | core | {} |",
                 core.len()
             )),
             "{report}"
         );
         assert!(
             report.contains(&format!(
-                "| Claude Code | not installed | standard | {} |",
+                "| Second host | not installed | standard | {} |",
                 standard.len()
             )),
             "{report}"
