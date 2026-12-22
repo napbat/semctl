@@ -119,6 +119,8 @@ struct Shared {
     /// checkout has a known index, so an unindexed repository costs the
     /// session no schema.
     preload: OnceLock<bool>,
+    /// The host of this session, set once by `initialize`.
+    client: OnceLock<profile::McpClient>,
     /// The follow-up kinds that this session's results have named.
     follow_ups: steering::FollowUpsNamed,
 }
@@ -187,6 +189,7 @@ impl McpServer {
                 sync_notifications: Arc::new(SyncNotifications::default()),
                 selection: OnceLock::new(),
                 preload: OnceLock::new(),
+                client: OnceLock::new(),
                 follow_ups: steering::FollowUpsNamed::default(),
             }),
             tool_router: tools::router(),

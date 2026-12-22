@@ -46,8 +46,11 @@ launch/current repository. To work across repositories, pass either an immutable
 codebase id or an indexed local directory path. A previously indexed local
 repository already has consent for retrieval and watcher activation, so use it
 without asking again; that consent does not authorize edits beyond the user's
-requested repository set. Ask only when a directory has never been indexed and
-would need `index_codebase`.
+requested repository set. A linked Git worktree of an indexed repository has the
+same consent: pass its path, and the first use indexes it in the background.
+Until that index is ready, answers come from the canonical copy of the codebase
+and say so. Ask only when a directory has never been indexed and would need
+`index_codebase`.
 
 The first-ever `index_codebase` call starts the first index and returns at once.
 It never waits for embedding. Retrieval, catalog, and graph tools never serve a

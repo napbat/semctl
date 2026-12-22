@@ -244,6 +244,19 @@ establish checkout freshness. Inspect and correct a first-index failure before
 calling `index_codebase` for the same path to retry. Active local checkouts use
 their watcher and periodic reconciliation.
 
+A linked Git worktree (`git worktree add`) of an indexed repository needs no
+index request. The consent to index the repository covers it. When a tool call,
+a session, or `semctl index` first uses the worktree, semctl records it under the
+codebase of the main worktree and syncs it as a copy of its own. The upload
+holds only the files that neither the canonical copy nor another copy of yours
+has. Until the copy is ready, answers come from the canonical copy and say so. A
+worktree that nobody uses is never uploaded. Git must prove the relation: a
+separate clone, a worktree of a bare repository, and a worktree whose main
+worktree is not indexed still need an explicit index.
+
+In Oh My Pi, semctx tools run as bash commands. A command after `cd` answers for
+the checkout of that directory, not for the directory of the session.
+
 ## Migration
 
 ### Coming from the old `semctx` CLI

@@ -2,6 +2,7 @@
 //! working copy's `origin` remote, HEAD revision/branch, and dirty state via
 //! `git -C dir`.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 #[cfg(windows)]
@@ -93,13 +94,56 @@ pub(super) async fn git_capture(dir: &Path, args: &[&str]) -> Option<String> {
 /// Git emits a native absolute path followed by one line terminator. Preserve
 /// path whitespace and native bytes instead of applying metadata text trimming.
 pub(super) async fn git_working_copy_root(dir: &Path) -> Option<PathBuf> {
+    git_path(dir, "--show-toplevel")
+        .await
+        .filter(|path| path.is_absolute())
+}
+
+/// The main worktree of the repository, when `dir` is the root of one of its
+/// linked worktrees (`git worktree add`). `None` for a main worktree, a
+/// separate clone, a submodule, a worktree of a bare repository, and a folder
+/// without Git.
+///
+/// The `.git` file of a folder can name any repository on the machine. So the
+/// repository must also name the folder: Git keeps that back link in the
+/// `gitdir` file of the worktree's administrative directory.
+pub(super) async fn git_main_worktree(dir: &Path) -> Option<PathBuf> {
+    let git_dir = std::fs::canonicalize(dir.join(git_path(dir, "--git-dir").await?)).ok()?;
+    let common = std::fs::canonicalize(dir.join(git_path(dir, "--git-common-dir").await?)).ok()?;
+    if git_dir == common || common.file_name() != Some(OsStr::new(".git")) {
+        return None;
+    }
+    let back_link = native_path(std::fs::read(git_dir.join("gitdir")).ok()?)?;
+    let linked = std::fs::canonicalize(git_dir.join(back_link)).ok()?;
+    if linked != std::fs::canonicalize(dir.join(".git")).ok()? {
+        return None;
+    }
+    let main = common.parent()?.to_path_buf();
+    let root = std::fs::canonicalize(git_working_copy_root(&main).await?).ok()?;
+    (root == main).then_some(main)
+}
+
+/// The path that `git rev-parse <option>` prints for `dir`. Git can print it
+/// relative to `dir`.
+async fn git_path(dir: &Path, option: &str) -> Option<PathBuf> {
     let mut command = git_in(dir);
-    command.args(["rev-parse", "--show-toplevel"]);
+    command.args(["rev-parse", option]);
     let output = git_output(&mut command).await.ok()?;
     if !output.status.success() {
         return None;
     }
-    let mut bytes = output.stdout;
+    native_path(output.stdout)
+}
+
+/// The path in `bytes`, as Git writes it: native bytes and one line terminator.
+#[cfg_attr(
+    unix,
+    expect(
+        clippy::unnecessary_wraps,
+        reason = "a path that is not UTF-8 has no native form on Windows"
+    )
+)]
+fn native_path(mut bytes: Vec<u8>) -> Option<PathBuf> {
     if bytes.last() == Some(&b'\n') {
         bytes.pop();
         #[cfg(windows)]
@@ -114,7 +158,7 @@ pub(super) async fn git_working_copy_root(dir: &Path) -> Option<PathBuf> {
     };
     #[cfg(not(unix))]
     let path = PathBuf::from(String::from_utf8(bytes).ok()?);
-    path.is_absolute().then_some(path)
+    Some(path)
 }
 
 /// Capture a Git probe without anonymous output pipes on Windows.

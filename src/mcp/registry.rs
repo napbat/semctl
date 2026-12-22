@@ -98,6 +98,33 @@ impl ToolSpec {
 /// The tool metadata key that makes Claude Code load a schema with the session.
 pub(crate) const ALWAYS_LOAD: &str = "anthropic/alwaysLoad";
 
+/// The schema key by which Oh My Pi passes the directory of its shell in a
+/// parameter that the caller leaves out.
+pub(crate) const SHELL_DIRECTORY: &str = "x-omp-path";
+
+/// Let the shell directory select the checkout that `tool` answers for.
+///
+/// Oh My Pi runs semctx tools as bash commands, but the MCP server keeps the
+/// directory in which the session started. Without this mark, a command after
+/// `cd <worktree>` answers for the wrong checkout and does not say so. Oh My Pi
+/// passes the directory only when it differs from the session's.
+pub(crate) fn follow_shell_directory(mut tool: Tool) -> Tool {
+    let parameter = if tool.name == "index_codebase" {
+        "path"
+    } else {
+        "codebase"
+    };
+    let schema = std::sync::Arc::make_mut(&mut tool.input_schema);
+    if let Some(property) = schema
+        .get_mut("properties")
+        .and_then(|properties| properties.get_mut(parameter))
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        property.insert(SHELL_DIRECTORY.into(), "cwd".into());
+    }
+    tool
+}
+
 /// The row of the tool `name`, or `None` for a name that no tool has.
 pub(crate) fn spec(name: &str) -> Option<&'static ToolSpec> {
     TOOLS.iter().find(|spec| spec.name == name)

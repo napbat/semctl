@@ -134,6 +134,10 @@ pub(super) struct HookInput {
     host: String,
     #[serde(default)]
     omp_mcp_tools: Option<OmpMcpTools>,
+    // OMP: the semctx tools are subcommands of one bash command. A field of its
+    // own, because an older semctl refuses an unknown `omp_mcp_tools` value.
+    #[serde(default)]
+    omp_tool_commands: bool,
     // OMP: `sub` in a task subagent session. Claude Code and Codex report a
     // subagent through `SubagentStart` only.
     #[serde(default)]
@@ -212,9 +216,11 @@ impl HookInput {
 
     fn tool_name_style(&self) -> message::ToolNameStyle {
         if self.host.eq_ignore_ascii_case("omp") {
-            match self.omp_mcp_tools {
-                Some(OmpMcpTools::Native) => message::ToolNameStyle::OmpNative,
-                _ => message::ToolNameStyle::OmpMarketplace,
+            match (self.omp_mcp_tools, self.omp_tool_commands) {
+                (Some(OmpMcpTools::Native), true) => message::ToolNameStyle::OmpNativeCommand,
+                (Some(OmpMcpTools::Native), false) => message::ToolNameStyle::OmpNative,
+                (_, true) => message::ToolNameStyle::OmpMarketplaceCommand,
+                (_, false) => message::ToolNameStyle::OmpMarketplace,
             }
         } else if self.is_codex() {
             message::ToolNameStyle::CodexPlugin
@@ -510,7 +516,8 @@ fn indexed_orientation(steer: &Steer) -> String {
         "This repository is indexed by semctl. Results name files relative to the repository \
          root. {routing}Local Read and Grep show the current bytes of a known path. Omit \
          `codebase` for this checkout; for another, pass its immutable codebase ID or local \
-         directory path. See the codebase-retrieval skill."
+         directory path. {} See the codebase-retrieval skill.",
+        steer.worktree_note()
     )
 }
 

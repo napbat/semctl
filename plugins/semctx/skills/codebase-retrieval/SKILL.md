@@ -60,7 +60,10 @@ the launch/current repo; pass either an immutable codebase id or an indexed loca
 directory path for cross-repo work. A path-based call keeps that checkout watched
 for the rest of the MCP session. A previously indexed repo already has consent
 for retrieval and watcher activation, so use it without asking again; that consent
-does not authorize edits outside the user's requested repository set. Only when a
+does not authorize edits outside the user's requested repository set. A linked
+Git worktree of an indexed repo has the same consent: pass its path, and the
+first use indexes it in the background. In Oh My Pi, run the tool in bash from
+the worktree directory; the path is passed for you. Only when a
 repo has never been indexed should you tell the user and call `index_codebase`
 after explicit opt-in. That first-ever index runs in the background:
 `index_codebase` returns at once and never waits for embedding. Retrieval,
@@ -136,8 +139,9 @@ the last complete index.
 
 ## Stale views while you edit
 
-- Answers describe the last synced snapshot of an indexed checkout. A scratch or
-  isolated checkout that was never indexed has no index of its own: query the
+- Answers describe the last synced snapshot of an indexed checkout. A linked Git
+  worktree of an indexed repo gets its own copy on first use. Another scratch
+  checkout that was never indexed has no index of its own: query the
   indexed source checkout read-only and treat the answers as pre-edit state.
   After you move or rename a symbol, re-check with local Grep in your checkout.
 - After edits in an indexed checkout, the watcher catches up; check

@@ -15,6 +15,10 @@ export { extractAdditionalContext } from "./hook-process";
 const HOST = "omp";
 const OMP_SEMCTX_TOOL_PREFIX = "mcp__semctx_";
 const OMP_MARKETPLACE_TOOL_PREFIX = "mcp__semctx_semctx_";
+// OMP 19.8.2 and later present an MCP server with more tools than
+// `mcp.namespaceThreshold` (12 by default) as one bash command, `mcp-<server>`.
+const OMP_COMMAND_VERSION = [19, 8, 2];
+const OMP_COMMAND_THRESHOLD = 12;
 const SESSION_TIMEOUT_MS = 8_000;
 const PROMPT_TIMEOUT_MS = 12_000;
 const TOOL_TIMEOUT_MS = 6_000;
@@ -38,6 +42,8 @@ type OmpMcpTools = "native" | "marketplace" | "unavailable";
 export interface SemctlHookInput {
 	host: typeof HOST;
 	omp_mcp_tools?: OmpMcpTools;
+	/** The semctx tools are subcommands of one bash command. */
+	omp_tool_commands?: boolean;
 	/** `sub` in a task subagent session. Rust then gives a steer, not the manual. */
 	agent_kind?: AgentKind;
 	hook_event_name: HookEventName;
@@ -132,7 +138,28 @@ function ompMcpTools(pi: ExtensionAPI): OmpMcpTools {
 	return "unavailable";
 }
 
-export function createSemctxExtension(host: NativeHost, invoker: HookInvoker = createSemctlHookInvoker(), appearance?: GraphAppearanceStore) {
+/** Whether `version` of OMP presents the mounted semctx tools as one bash command. */
+function ompToolCommands(pi: ExtensionAPI, version: string): boolean {
+	const parts = version.split(".").map(part => Number.parseInt(part, 10) || 0);
+	const changed = OMP_COMMAND_VERSION.findIndex((part, index) => (parts[index] ?? 0) !== part);
+	if (changed !== -1 && (parts[changed] ?? 0) < OMP_COMMAND_VERSION[changed]) return false;
+	const marketplace = ompMcpTools(pi) === "marketplace";
+	const mounted = pi
+		.getAllTools()
+		.filter(
+			tool =>
+				tool.name.startsWith(OMP_SEMCTX_TOOL_PREFIX) &&
+				tool.name.startsWith(OMP_MARKETPLACE_TOOL_PREFIX) === marketplace,
+		);
+	return mounted.length > OMP_COMMAND_THRESHOLD;
+}
+
+export function createSemctxExtension(
+	host: NativeHost,
+	invoker: HookInvoker = createSemctlHookInvoker(),
+	appearance?: GraphAppearanceStore,
+	ompVersion = "",
+) {
 	return function semctxExtension(pi: ExtensionAPI): void {
 		const stopAppearance = appearance?.subscribe(() => setGraphColorMode(appearance.state.value.color));
 		if (appearance) {
@@ -162,7 +189,12 @@ export function createSemctxExtension(host: NativeHost, invoker: HookInvoker = c
 		const safeInvoke = async (input: SemctlHookInput, ctx: HookContext, timeoutMs: number) => {
 			try {
 				return await invoker.invoke(
-					{ ...input, omp_mcp_tools: ompMcpTools(pi), agent_kind: ctx.agent?.kind },
+					{
+						...input,
+						omp_mcp_tools: ompMcpTools(pi),
+						omp_tool_commands: ompToolCommands(pi, ompVersion) || undefined,
+						agent_kind: ctx.agent?.kind,
+					},
 					ctx,
 					timeoutMs,
 				);

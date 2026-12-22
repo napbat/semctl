@@ -17,6 +17,7 @@ use crate::mcp::McpServer;
 use crate::mcp::profile::{McpClient, McpToolFlags, ToolSelection};
 use crate::mcp::registry;
 use crate::mcp::test_host::{Host, server_for, text_of, texts_of};
+use crate::mcp::tools;
 use crate::session::{SessionContext, ToolConfigSource};
 
 /// A session context that has no `[mcp]` table and no flags, so the client
@@ -128,6 +129,51 @@ async fn an_invalid_enumerated_value_is_dropped_and_reported_on_a_real_call() {
             .any(|line| line.starts_with("POST /v1/search")),
         "the call still reaches the server: {:?}",
         stub.request_lines()
+    );
+}
+
+/// The listed tools whose `parameter` takes the directory of the host's shell.
+async fn following_the_shell(host: &mut Host, parameter: &str) -> BTreeSet<String> {
+    let id = host.start("tools/list", json!({})).await;
+    let listed = host.response(id).await;
+    listed["tools"]
+        .as_array()
+        .expect("tools/list answers a tool array")
+        .iter()
+        .filter(|tool| {
+            tool["inputSchema"]["properties"][parameter][registry::SHELL_DIRECTORY] == "cwd"
+        })
+        .map(|tool| tool["name"].as_str().expect("a tool name").to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn omp_passes_its_shell_directory_to_every_codebase_scoped_tool() {
+    let server = server_for(client_default_context(), Client::for_test("c", None));
+    let mut omp = Host::connect_as(server, "omp-coding-agent").await;
+    let scoped: BTreeSet<String> = tools::router()
+        .list_all()
+        .into_iter()
+        .filter(|tool| {
+            tool.input_schema
+                .get("properties")
+                .is_some_and(|properties| properties.get("codebase").is_some())
+        })
+        .map(|tool| tool.name.to_string())
+        .collect();
+    assert!(scoped.contains("who_calls"), "{scoped:?}");
+    assert_eq!(following_the_shell(&mut omp, "codebase").await, scoped);
+    assert_eq!(
+        following_the_shell(&mut omp, "path").await,
+        BTreeSet::from(["index_codebase".to_string()])
+    );
+
+    // Another host can reject a schema key that it does not know.
+    let server = server_for(client_default_context(), Client::for_test("c", None));
+    let mut codex = Host::connect_as(server, "codex-mcp-client").await;
+    assert_eq!(
+        following_the_shell(&mut codex, "codebase").await,
+        BTreeSet::new()
     );
 }
 

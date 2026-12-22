@@ -96,6 +96,20 @@ fn omp_registry_selector_chooses_validated_tool_names() {
         ("native", message::ToolNameStyle::OmpNative),
         ("marketplace", message::ToolNameStyle::OmpMarketplace),
     ] {
+        let commands: HookInput = serde_json::from_value(serde_json::json!({
+            "host": "omp",
+            "omp_mcp_tools": selector,
+            "omp_tool_commands": true,
+        }))
+        .unwrap();
+        let command = match expected {
+            message::ToolNameStyle::OmpNative => "`mcp-semctx who_calls`",
+            _ => "`mcp-semctx_semctx who_calls`",
+        };
+        assert_eq!(
+            message::Steer::full(commands.tool_name_style()).qualified(&["who_calls"]),
+            Some(command.to_string())
+        );
         let input: HookInput = serde_json::from_value(serde_json::json!({
             "host": "omp",
             "omp_mcp_tools": selector,

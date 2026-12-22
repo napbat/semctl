@@ -84,13 +84,14 @@ impl Config {
     /// uses this to absolutize the server's codebase-relative hit paths.
     /// If more than one directory maps to the same id (indexed from two
     /// checkouts), prefer one that contains `prefer` (the launch cwd) so
-    /// the paths resolve under the checkout the host is actually in.
+    /// the paths resolve under the checkout the host is actually in. Without
+    /// such a root, the order of [`RootStanding`] decides, then the path.
     pub fn codebase_root(
         &self,
         codebase_id: &str,
         prefer: Option<&std::path::Path>,
     ) -> Option<PathBuf> {
-        let mut matches = self
+        let matches = self
             .codebase_cache
             .iter()
             .filter(|(_, id)| id.as_str() == codebase_id)
@@ -106,9 +107,9 @@ impl Config {
             {
                 return Some(hit.clone());
             }
-            return all.into_iter().next();
+            return preferred_root(all);
         }
-        matches.next()
+        preferred_root(matches)
     }
 
     /// Bind the codebase cache to the account that `owner` names, and clear
@@ -125,6 +126,55 @@ impl Config {
         }
         self.codebase_cache_owner = owner;
     }
+}
+
+/// How well a recorded root stands for its codebase when the caller is in none
+/// of its checkouts. Linked worktrees come and go, so the main checkout answers
+/// first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum RootStanding {
+    /// A main checkout, or a folder without Git.
+    Main,
+    /// A checkout whose `.git` is a file: a linked worktree or a submodule.
+    Linked,
+    /// The folder does not exist now.
+    Missing,
+}
+
+impl RootStanding {
+    fn of(root: &Path) -> Self {
+        if !root.is_dir() {
+            Self::Missing
+        } else if root.join(".git").is_file() {
+            Self::Linked
+        } else {
+            Self::Main
+        }
+    }
+}
+
+/// The root that stands for a codebase among all its recorded `roots`.
+fn preferred_root(roots: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
+    roots
+        .into_iter()
+        .min_by_key(|root| (RootStanding::of(root), root.clone()))
+}
+
+/// Record the linked worktree `dir` under the codebase of its repository, and
+/// drop the entries of that codebase whose folder is gone. Worktrees are
+/// short-lived, so their entries would pile up. A folder that comes back
+/// resolves again by its source id or its main worktree.
+pub(crate) async fn cache_worktree(dir: &Path, codebase_id: &str) -> Result<()> {
+    let key = cache_key(dir);
+    let id = codebase_id.to_string();
+    super::update(move |cfg| {
+        cfg.codebase_cache.retain(|key, value| {
+            *value != id || path_from_key(key).is_none_or(|root| root.is_dir())
+        });
+        cfg.codebase_cache.insert(key, id);
+    })
+    .await?;
+    Ok(())
 }
 
 /// Record `dir → codebase_id` in the on-disk cache (load, update, save).
@@ -283,6 +333,30 @@ mod tests {
         );
         assert_eq!(config.codebase_root("first", None), Some(first));
         assert_eq!(config.codebase_root("second", None), Some(second));
+    }
+
+    #[test]
+    fn a_main_checkout_stands_for_its_codebase_before_a_worktree_and_a_missing_folder() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(temp.path()).unwrap();
+        // The names sort against the expected order.
+        let (missing, linked, main) = (base.join("a"), base.join("b"), base.join("c"));
+        std::fs::create_dir_all(main.join(".git")).unwrap();
+        std::fs::create_dir_all(linked.join("src")).unwrap();
+        std::fs::write(linked.join(".git"), "gitdir: elsewhere").unwrap();
+        let mut config = Config::default();
+        for root in [&missing, &linked, &main] {
+            config
+                .codebase_cache
+                .insert(cache_key(root), "shared".into());
+        }
+
+        assert_eq!(config.codebase_root("shared", None), Some(main.clone()));
+        assert_eq!(config.codebase_root("shared", Some(&base)), Some(main));
+        assert_eq!(
+            config.codebase_root("shared", Some(&linked.join("src"))),
+            Some(linked)
+        );
     }
 
     #[cfg(unix)]
