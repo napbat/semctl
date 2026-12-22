@@ -35,8 +35,8 @@ const RESYNC_SECS_VAR: &str = "SEMCTX_MCP_RESYNC_SECS";
 const MAX_RESYNC_SECS: u64 = 7 * 24 * 60 * 60;
 /// Seconds that one read-only tool call may take before the server ends it.
 const TOOL_DEADLINE_VAR: &str = "SEMCTX_TOOL_DEADLINE_SECS";
-/// The default call deadline. Oh My Pi ends an MCP request after 30 seconds, so
-/// the server must answer, or report a failure, before that.
+/// The default call deadline. A host can end an MCP request after 30 seconds,
+/// so the server must answer, or report a failure, before that.
 const DEFAULT_TOOL_DEADLINE_SECS: u64 = 25;
 /// Shortest call deadline a session may ask for. A shorter deadline would end
 /// calls that need one ordinary round trip and one retry.

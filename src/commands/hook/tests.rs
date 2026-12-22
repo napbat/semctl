@@ -1,19 +1,6 @@
+use super::event::{Moment, Search, SearchKind, Shell, ToolUse};
 use super::scope::{SearchScope, search_scope};
 use super::*;
-
-// Claude Code sends the hook payload in snake_case (`hook_event_name`,
-// `tool_name`, `transcript_path`, …). A camelCase-only struct silently
-// fails to bind `hook_event_name`, so dispatch sees "" and the hook is a
-// no-op — which is exactly how the original bug hid behind the
-// never-break-a-session contract.
-#[test]
-fn parses_real_snake_case_payload() {
-    let raw = r#"{"hook_event_name":"SessionStart","prompt":"how does auth work","cwd":"/repo"}"#;
-    let input: HookInput = serde_json::from_str(raw).expect("payload parses");
-    assert_eq!(input.hook_event_name, "SessionStart");
-    assert_eq!(input.prompt, "how does auth work");
-    assert_eq!(input.cwd, "/repo");
-}
 
 #[test]
 fn the_prompt_search_never_asks_for_a_top_k_outside_1_to_1000() {
@@ -31,10 +18,7 @@ fn the_prompt_search_never_asks_for_a_top_k_outside_1_to_1000() {
 
 #[test]
 fn unindexed_startup_notice_requires_opt_in_and_names_the_tool() {
-    let message = unindexed_notice(
-        std::path::Path::new("/repo"),
-        &message::Steer::full(message::ToolNameStyle::ClaudePlugin),
-    );
+    let message = unindexed_notice(std::path::Path::new("/repo"), &message::Steer::full());
     assert!(message.contains("not indexed"), "{message}");
     assert!(
         message.contains("Do not index it automatically"),
@@ -53,7 +37,7 @@ fn unindexed_startup_notice_requires_opt_in_and_names_the_tool() {
 
 #[test]
 fn indexed_orientation_keeps_discovery_signal_without_slugs() {
-    let message = indexed_orientation(&message::Steer::full(message::ToolNameStyle::ClaudePlugin));
+    let message = indexed_orientation(&message::Steer::full());
     assert!(message.starts_with("This repository is indexed by semctl."));
     for tool in [
         "search_codebase",
@@ -69,162 +53,29 @@ fn indexed_orientation_keeps_discovery_signal_without_slugs() {
     assert!(!message.contains("slug"));
 }
 
-// Belt-and-suspenders: a camelCase payload (older/other hosts) still binds.
-#[test]
-fn still_accepts_camel_case_event_name() {
-    let raw = r#"{"hookEventName":"UserPromptSubmit","cwd":"/repo"}"#;
-    let input: HookInput = serde_json::from_str(raw).expect("payload parses");
-    assert_eq!(input.hook_event_name, "UserPromptSubmit");
-}
-
-#[test]
-fn parses_omp_host_and_selects_marketplace_tool_names() {
-    let raw = r#"{"host":"omp","hook_event_name":"PreToolUse","session_id":"s","prompt_id":"p1","cwd":"/repo","tool_name":"Grep","tool_input":{"pattern":"needle"}}"#;
-    let input: HookInput = serde_json::from_str(raw).expect("OMP payload parses");
-    assert_eq!(input.host, "omp");
-    assert_eq!(input.turn_key(), "p1");
-    assert!(input.has_semctx_tools());
-    assert_eq!(
-        input.tool_name_style(),
-        message::ToolNameStyle::OmpMarketplace
-    );
-}
-
-#[test]
-fn omp_registry_selector_chooses_validated_tool_names() {
-    for (selector, expected) in [
-        ("native", message::ToolNameStyle::OmpNative),
-        ("marketplace", message::ToolNameStyle::OmpMarketplace),
-    ] {
-        let input: HookInput = serde_json::from_value(serde_json::json!({
-            "host": "omp",
-            "omp_mcp_tools": selector,
-        }))
-        .unwrap();
-        assert!(input.has_semctx_tools());
-        assert_eq!(input.tool_name_style(), expected);
-    }
-    assert!(
-        serde_json::from_value::<HookInput>(serde_json::json!({
-            "host": "omp",
-            "omp_mcp_tools": "mcp__injected_",
-        }))
-        .is_err()
-    );
-}
-
 #[tokio::test]
-async fn omp_without_mounted_tools_suppresses_lifecycle_and_search_guidance() {
+async fn a_session_without_mounted_tools_gets_no_guidance() {
     use clap::Parser;
 
     let cli = Cli::parse_from(["semctl", "hook"]);
-    let input: HookInput = serde_json::from_value(serde_json::json!({
-        "host": "omp",
-        "omp_mcp_tools": "unavailable",
-        "hook_event_name": "SessionStart",
-        "session_id": "no-mounted-tools",
-        "prompt_id": "p1",
-        "prompt": "where does authentication happen",
-        "tool_name": "Grep",
-        "tool_input": {"pattern": "authentication"},
-    }))
-    .unwrap();
+    let search = ToolUse::Search(Search {
+        kind: SearchKind::Content,
+        pattern: "authentication".into(),
+        path: None,
+    });
+    let event = Event {
+        calls: None,
+        ..Event::for_test(Moment::BeforeTool(search.clone()))
+    };
     let directory = tempfile::tempdir().unwrap();
     let store = state::Store::with_dir(directory.path().to_path_buf());
-    assert!(!input.has_semctx_tools());
-    assert!(session_start_context(&cli, &input, &store).await.is_none());
-    assert!(user_prompt_context(&cli, &input).await.is_none());
-    let (context, outcome) = pretooluse_nudge(&cli, &input).await;
+
+    assert!(session_start_context(&cli, &event, &store).await.is_none());
+    let prompt = "where does authentication happen";
+    assert!(user_prompt_context(&cli, &event, prompt).await.is_none());
+    let (context, outcome) = pretooluse_nudge(&cli, &event, &search).await;
     assert!(context.is_none());
     assert_eq!(outcome, trace::Outcome::Unavailable);
-    assert!(!store.load(&input.session_id).server_instructions_emitted);
-}
-
-#[test]
-fn claude_prompt_id_selects_plugin_scoped_tool_names() {
-    let raw = r#"{"hook_event_name":"PreToolUse","session_id":"s","prompt_id":"p1","cwd":"/repo","tool_name":"Bash","tool_input":{"command":"rg needle ."}}"#;
-    let input: HookInput = serde_json::from_str(raw).expect("Claude payload parses");
-    assert_eq!(input.turn_key(), "p1");
-    assert_eq!(
-        input.tool_name_style(),
-        message::ToolNameStyle::ClaudePlugin
-    );
-}
-
-#[test]
-fn recognizes_each_hosts_semctx_tool_namespace() {
-    assert!(is_semctx_tool_name("mcp__semctx__search_codebase"));
-    assert!(is_semctx_tool_name(
-        "mcp__plugin_semctx_semctx__search_codebase"
-    ));
-    assert!(is_semctx_tool_name("mcp__semctx_semctx_find_definition"));
-    assert!(is_semctx_tool_name("mcp__semctx_find_definition"));
-    assert!(!is_semctx_tool_name("Grep"));
-    assert!(!is_semctx_tool_name("mcp__other__search_codebase"));
-}
-
-// Codex sends the same snake_case shape as Claude but names the per-turn id
-// `turn_id` and its shell tool is `Bash` carrying `tool_input.command`. The
-// alias must bind turn_id to the dedup key, and the existing sniffer must
-// treat the Bash command as an eligible search — so one binary serves both.
-#[test]
-fn parses_codex_pretooluse_payload() {
-    let raw = r#"{"hook_event_name":"PreToolUse","session_id":"s","turn_id":"t1","cwd":"/repo","tool_name":"Bash","tool_input":{"command":"rg needle ."}}"#;
-    let input: HookInput = serde_json::from_str(raw).expect("codex payload parses");
-    assert_eq!(input.hook_event_name, "PreToolUse");
-    assert_eq!(input.prompt_id, "", "codex omits prompt_id");
-    assert_eq!(input.turn_id, "t1");
-    assert_eq!(
-        input.turn_key(),
-        "t1",
-        "turn_id drives the dedup key when prompt_id is absent"
-    );
-    assert_eq!(input.tool_name, "Bash");
-    assert_eq!(input.tool_name_style(), message::ToolNameStyle::CodexPlugin);
-    assert!(
-        sniffer::eligible_search(&input.tool_name, &input.tool_input).is_some(),
-        "codex Bash `rg` is an eligible search"
-    );
-}
-
-// Regression for the serde-alias footgun: a payload carrying BOTH `prompt_id`
-// and `turn_id` must still parse (distinct fields, not aliases of one) and
-// prefer `prompt_id`. Aliasing both onto one field was a duplicate-field parse
-// error that would have silently disabled the hook.
-#[test]
-fn both_prompt_id_and_turn_id_parse_without_error() {
-    let raw = r#"{"hook_event_name":"PreToolUse","session_id":"s","prompt_id":"p","turn_id":"t","tool_name":"Bash","tool_input":{"command":"rg x"}}"#;
-    let input: HookInput = serde_json::from_str(raw).expect("both-keys payload parses");
-    assert_eq!(
-        input.turn_key(),
-        "p",
-        "prompt_id wins when both are present"
-    );
-    assert!(
-        !input.is_codex(),
-        "prompt_id precedence also controls host-specific output"
-    );
-    assert_eq!(
-        input.tool_name_style(),
-        message::ToolNameStyle::ClaudePlugin
-    );
-}
-
-// Pins the segment-reset dispatch invariant for BOTH hosts. Unlike the
-// JSON-only wiring guard, dropping the PostCompact (or SessionStart
-// clear/compact) reset in `run` fails here.
-#[test]
-fn resets_segment_covers_both_hosts() {
-    assert!(resets_segment("PostCompact", ""), "Codex compaction");
-    assert!(resets_segment("SessionStart", "clear"), "Claude /clear");
-    assert!(
-        resets_segment("SessionStart", "compact"),
-        "Claude compaction"
-    );
-    assert!(!resets_segment("SessionStart", "startup"));
-    assert!(!resets_segment("SessionStart", "resume"));
-    assert!(!resets_segment("PreToolUse", ""));
-    assert!(!resets_segment("UserPromptSubmit", ""));
 }
 
 #[test]
@@ -430,8 +281,8 @@ fn finalize_unavailable_persists_count_but_does_not_fire() {
     let (msg, out) = finalize(
         st,
         escalation::Tier::Two,
-        &message::Steer::full(message::ToolNameStyle::CodexPlugin),
-        message::SearchKind::Content,
+        &message::Steer::full(),
+        SearchKind::Content,
         Some("x"),
         "p1",
         false,
@@ -458,8 +309,8 @@ fn finalize_available_fires_and_records() {
     let (msg, out) = finalize(
         st,
         escalation::Tier::Two,
-        &message::Steer::full(message::ToolNameStyle::CodexPlugin),
-        message::SearchKind::Content,
+        &message::Steer::full(),
+        SearchKind::Content,
         Some("parse_config"),
         "p1",
         true,
@@ -483,8 +334,8 @@ fn finalize_filename_kind_routes_to_file_tools_not_grep() {
     let (msg, _) = finalize(
         st,
         escalation::Tier::Two,
-        &message::Steer::full(message::ToolNameStyle::CodexPlugin),
-        message::SearchKind::Filename,
+        &message::Steer::full(),
+        SearchKind::Filename,
         None,
         "p1",
         true,
@@ -551,171 +402,50 @@ fn scope_fixture() -> ScopeFixture {
 
 #[test]
 fn search_scope_distinguishes_broad_single_file_and_outside_targets() {
-    use serde_json::json;
+    use SearchScope::{BroadOrUnknown, OutsideRepo, SingleFile};
+
     let fixture = scope_fixture();
     let cwd = fixture.cwd.to_str().unwrap();
-    let repo = fixture.repo.clone();
-    let inrepo_dir = fixture.inrepo_dir.clone();
-    let inrepo_file = fixture.inrepo_file.clone();
-    let outside_file = fixture.outside_file.clone();
-    let abs = |path: &std::path::Path| path.to_str().unwrap().to_string();
-
-    assert_eq!(
-        search_scope("Grep", &json!({}), cwd),
-        SearchScope::BroadOrUnknown
-    );
-    assert_eq!(
-        search_scope("Grep", &json!({ "path": "missing.rs" }), cwd),
-        SearchScope::BroadOrUnknown
-    );
-    assert_eq!(
-        search_scope("Grep", &json!({ "path": abs(&inrepo_dir) }), cwd),
-        SearchScope::BroadOrUnknown
-    );
-    assert_eq!(
-        search_scope("Grep", &json!({ "path": "lib.rs" }), cwd),
-        SearchScope::SingleFile
-    );
-    assert_eq!(
-        search_scope("Grep", &json!({ "path": abs(&inrepo_file) }), cwd),
-        SearchScope::SingleFile
-    );
-    assert_eq!(
-        search_scope("Grep", &json!({ "path": abs(&outside_file) }), cwd),
-        SearchScope::OutsideRepo
-    );
-    assert_eq!(
-        search_scope(
-            "Bash",
-            &json!({ "command": format!("rg needle {}", abs(&inrepo_file)) }),
-            cwd,
-        ),
-        SearchScope::SingleFile
-    );
-    assert_eq!(
-        search_scope(
-            "Bash",
-            &json!({ "command": format!("rg -n needle {}", abs(&inrepo_file)) }),
-            cwd,
-        ),
-        SearchScope::SingleFile
-    );
-    assert_eq!(
-        search_scope(
-            "Bash",
-            &json!({
-                "command": format!("rg --glob '*.rs' {}", abs(&outside_file))
-            }),
-            cwd,
-        ),
-        SearchScope::BroadOrUnknown
-    );
-    assert_eq!(
-        search_scope(
-            "Bash",
-            &json!({ "command": format!("rg needle {}", abs(&outside_file)) }),
-            cwd,
-        ),
-        SearchScope::OutsideRepo
-    );
-    assert_eq!(
-        search_scope(
-            "Bash",
-            &json!({ "command": format!("rg needle {} | sort", abs(&inrepo_file)) }),
-            cwd,
-        ),
-        SearchScope::BroadOrUnknown
-    );
-    assert_eq!(
-        search_scope(
-            "Glob",
-            &json!({ "path": abs(&repo), "pattern": "server.rs" }),
-            cwd,
-        ),
-        SearchScope::SingleFile
-    );
-    assert_eq!(
-        search_scope(
-            "Glob",
-            &json!({ "path": abs(&repo), "pattern": "*.rs" }),
-            cwd,
-        ),
-        SearchScope::BroadOrUnknown
-    );
-    assert_eq!(
-        search_scope("Grep", &json!({ "path": abs(&outside_file) }), ""),
-        SearchScope::BroadOrUnknown
-    );
-}
-
-// Safety-critical: the nudge output must never carry a `permissionDecision`.
-// An `allow` on a Bash/PowerShell call would auto-approve an arbitrary
-// command; this locks the serialized shape so a future field can't regress it.
-#[test]
-fn hook_output_never_carries_permission_decision() {
-    let out = HookOutput {
-        hook_specific_output: Some(HookSpecific {
-            hook_event_name: "PreToolUse".into(),
-            additional_context: "prefer semctl".into(),
-        }),
+    let text = |path: &std::path::Path| path.to_str().unwrap().to_string();
+    let (repo, directory) = (text(&fixture.repo), text(&fixture.inrepo_dir));
+    let (inside, outside) = (text(&fixture.inrepo_file), text(&fixture.outside_file));
+    let search = |kind, pattern: &str, path: Option<&str>| {
+        ToolUse::Search(Search {
+            kind,
+            pattern: pattern.into(),
+            path: path.map(str::to_string),
+        })
     };
-    let json = serde_json::to_string(&out).expect("serializes");
-    assert!(
-        !json.contains("permissionDecision"),
-        "unexpected permissionDecision: {json}"
-    );
-    let v: serde_json::Value = serde_json::from_str(&json).unwrap();
-    let inner = v["hookSpecificOutput"]
-        .as_object()
-        .expect("hookSpecificOutput object");
-    assert_eq!(inner.len(), 2, "exactly hookEventName + additionalContext");
-    assert!(inner.contains_key("hookEventName"));
-    assert!(inner.contains_key("additionalContext"));
-}
+    let content = |path: Option<&str>| search(SearchKind::Content, "needle", path);
+    let names = |pattern: &str| search(SearchKind::Filename, pattern, Some(&repo));
+    let shell = |command: String| ToolUse::Shell {
+        command,
+        shell: Shell::Platform,
+    };
 
-// Codex shows `systemMessage` to the user as a warning; only
-// `additionalContext` reaches the model. Every host and event gets the same
-// shape, so no nudge can surface as a user-facing warning.
-#[test]
-fn every_host_and_event_gets_guidance_only_as_additional_context() {
-    // (turn_id, prompt_id, host) for Codex, Claude, and OMP.
-    let hosts = [
-        ("turn-1", "", ""),
-        ("", "prompt-1", ""),
-        ("", "prompt-1", "omp"),
-    ];
-    for (turn_id, prompt_id, host) in hosts {
-        for event in [
-            "SessionStart",
-            "UserPromptSubmit",
-            "PreToolUse",
-            "PostToolUse",
-            "PostToolUseFailure",
-            "SubagentStart",
-        ] {
-            let input = HookInput {
-                hook_event_name: event.into(),
-                turn_id: turn_id.into(),
-                prompt_id: prompt_id.into(),
-                host: host.into(),
-                ..Default::default()
-            };
-            let out = serde_json::to_value(hook_output(&input, "prefer semctl")).unwrap();
-
-            let top = out.as_object().expect("hook output object");
-            assert_eq!(
-                top.keys().collect::<Vec<_>>(),
-                ["hookSpecificOutput"],
-                "{event} for {:?}: {out}",
-                input.tool_name_style()
-            );
-            assert_eq!(out["hookSpecificOutput"]["hookEventName"], event);
-            assert_eq!(
-                out["hookSpecificOutput"]["additionalContext"],
-                "prefer semctl"
-            );
-        }
+    for (tool, expected) in [
+        (content(None), BroadOrUnknown),
+        (content(Some("missing.rs")), BroadOrUnknown),
+        (content(Some(&directory)), BroadOrUnknown),
+        (content(Some("lib.rs")), SingleFile),
+        (content(Some(&inside)), SingleFile),
+        (content(Some(&outside)), OutsideRepo),
+        (names("server.rs"), SingleFile),
+        (names("*.rs"), BroadOrUnknown),
+        (shell(format!("rg needle {inside}")), SingleFile),
+        (shell(format!("rg -n needle {inside}")), SingleFile),
+        (shell(format!("rg needle {outside}")), OutsideRepo),
+        (shell(format!("rg --glob '*.rs' {outside}")), BroadOrUnknown),
+        (shell(format!("rg needle {inside} | sort")), BroadOrUnknown),
+        (shell(format!("grep -n 'fn main' {inside}")), SingleFile),
+        (shell(format!("rg \"a|b; c\" '{inside}'")), SingleFile),
+        (shell(format!("rg 'fn main' {directory}")), BroadOrUnknown),
+        (shell(format!("rg 'a b' {inside}; rg c .")), BroadOrUnknown),
+        (ToolUse::Other, BroadOrUnknown),
+    ] {
+        assert_eq!(search_scope(&tool, cwd), expected, "{tool:?}");
     }
+    assert_eq!(search_scope(&content(Some(&outside)), ""), BroadOrUnknown);
 }
 
 #[test]
@@ -727,10 +457,6 @@ fn prompt_retrieval_gate_routes_generic_and_precise_intents() {
     let raw = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {path}: {e}"));
     let evals: serde_json::Value = serde_json::from_str(&raw).expect("valid eval JSON");
     assert_eq!(evals["schema_version"], 1);
-    assert_eq!(
-        evals["hosts"],
-        serde_json::json!(["codex", "claude", "omp"])
-    );
 
     for prompt in evals["hook_injection"]["should_search"]
         .as_array()
@@ -759,11 +485,10 @@ fn prompt_retrieval_gate_routes_generic_and_precise_intents() {
     }
 }
 
-// Drift guard for the cross-host hooks contract. Keep the PreToolUse matcher
-// in lockstep with the sniffer and keep every event bounded; this file is
-// shared by every plugin host that supports the common hook schema.
+// Drift guard for the shared hook contract: keep every event wired and bounded.
+// `crate::host::lifecycle` checks the matchers.
 #[test]
-fn shared_hooks_are_wired_and_match_the_sniffer() {
+fn shared_hooks_are_wired_and_bounded() {
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/plugins/semctx/hooks/hooks.json"
@@ -779,18 +504,6 @@ fn shared_hooks_are_wired_and_match_the_sniffer() {
     assert_eq!(
         search_entry["hooks"][0]["command"], "semctl hook",
         "PreToolUse search → semctl hook"
-    );
-
-    let matcher = search_entry["matcher"]
-        .as_str()
-        .expect("search matcher is a string");
-    let mut got: Vec<&str> = matcher.split('|').collect();
-    got.sort_unstable();
-    let mut want: Vec<&str> = sniffer::HANDLED_TOOLS.to_vec();
-    want.sort_unstable();
-    assert_eq!(
-        got, want,
-        "hooks.json search matcher drifted from sniffer::HANDLED_TOOLS"
     );
 
     let compliance_entry = &pre[1];
@@ -828,24 +541,4 @@ fn shared_hooks_are_wired_and_match_the_sniffer() {
             "{event} should explain its visible work"
         );
     }
-    assert!(
-        v["hooks"].get("PostCompact").is_none(),
-        "SessionStart(source=compact) already restores context"
-    );
-
-    // Codex reports every file edit as `apply_patch`, which its matcher
-    // aliases as `Edit` and `Write`; Claude Code names each edit tool.
-    let edit_matcher = v["hooks"]["PostToolUse"][0]["matcher"]
-        .as_str()
-        .expect("edit matcher");
-    for tool in ["Edit", "MultiEdit", "Write"] {
-        assert!(edit_matcher.split('|').any(|name| name == tool), "{tool}");
-    }
-    let failure_matcher = v["hooks"]["PostToolUseFailure"][0]["matcher"]
-        .as_str()
-        .expect("failure matcher");
-    assert!(
-        !failure_matcher.split('|').any(|name| name == "Write"),
-        "a write creates its file, so its failure is never a wrong path"
-    );
 }

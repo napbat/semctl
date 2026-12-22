@@ -114,7 +114,7 @@ impl Host {
     }
 }
 
-/// oh-my-pi 19.1 sends `server/discover` before `initialize`. Without the
+/// A host can send `server/discover` before `initialize`. Without the
 /// pre-initialize transport, `rmcp` ends the session at that request.
 #[tokio::test]
 async fn a_request_before_initialize_gets_method_not_found_and_the_session_continues() {

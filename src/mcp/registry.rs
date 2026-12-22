@@ -9,6 +9,7 @@
 
 use rmcp::model::{Meta, Tool, ToolAnnotations};
 
+use super::presentation::{DirectoryMark, Preload, Presentation};
 use super::profile::Profile;
 
 /// What a tool is for. The groups decide nothing at run time; they order the
@@ -49,8 +50,8 @@ pub(crate) struct ToolSpec {
     pub(crate) doc: &'static str,
     pub(crate) title: &'static str,
     pub(crate) effect: ToolEffect,
-    /// Whether Claude Code loads the schema with the session instead of on
-    /// demand. Claude Code defers MCP schemas behind its `ToolSearch` tool, and
+    /// Whether a host that defers tool schemas loads this one with the session.
+    /// Such a host shows only the names of the other tools, and
     /// a model that sees only a name picks the names that match its own tools
     /// (`grep`, `read_source`). A preloaded schema shows what the tool
     /// returns, at the cost of its schema in every request, so only the few
@@ -66,10 +67,10 @@ impl ToolSpec {
         matches!(self.effect, ToolEffect::Edit { .. })
     }
 
-    /// Put the description, the title, and the safety annotations of this
-    /// row onto a tool that the router built. With `preload`, a preloaded row
-    /// also gets the `anthropic/alwaysLoad` metadata of Claude Code.
-    pub(crate) fn describe(&self, mut tool: Tool, preload: bool) -> Tool {
+    /// Put the description, the title, and the safety annotations of this row
+    /// onto a tool that the router built, and what `presentation` adds for its
+    /// host.
+    pub(crate) fn describe(&self, mut tool: Tool, presentation: &Presentation) -> Tool {
         tool.description = Some(self.doc.into());
         tool.title = Some(self.title.into());
         let annotations = match self.effect {
@@ -86,17 +87,36 @@ impl ToolSpec {
         let mut annotations = annotations.open_world(false);
         annotations.title = Some(self.title.into());
         tool.annotations = Some(annotations);
-        if preload && self.preload {
+        if let Some(Preload { key, .. }) = presentation.preload
+            && self.preload
+        {
             let mut meta = Meta::new();
-            meta.insert(ALWAYS_LOAD.into(), true.into());
+            meta.insert(key.into(), true.into());
             tool.meta = Some(meta);
+        }
+        if let Some(mark) = presentation.directory_mark {
+            self.mark_directory(&mut tool, mark);
         }
         tool
     }
-}
 
-/// The tool metadata key that makes Claude Code load a schema with the session.
-pub(crate) const ALWAYS_LOAD: &str = "anthropic/alwaysLoad";
+    /// Mark the parameter that selects the checkout, when the tool has one.
+    fn mark_directory(&self, tool: &mut Tool, mark: DirectoryMark) {
+        let parameter = if self.name == "index_codebase" {
+            "path"
+        } else {
+            "codebase"
+        };
+        let schema = std::sync::Arc::make_mut(&mut tool.input_schema);
+        if let Some(property) = schema
+            .get_mut("properties")
+            .and_then(|properties| properties.get_mut(parameter))
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            property.insert(mark.key.into(), mark.value.into());
+        }
+    }
+}
 
 /// The row of the tool `name`, or `None` for a name that no tool has.
 pub(crate) fn spec(name: &str) -> Option<&'static ToolSpec> {

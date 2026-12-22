@@ -1,5 +1,4 @@
-//! Hosts that read their MCP servers from one JSON file: Cursor, VS Code,
-//! `OpenCode`, and GitHub Copilot CLI.
+//! The driver of a host that reads its MCP servers from one JSON file.
 //!
 //! The driver adds, refreshes, or removes the `semctx` entry and keeps every
 //! other key of the file. A file that is not plain JSON, such as JSON with
@@ -13,16 +12,14 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value};
 
 use super::mcp_config::{ConfigShape, SERVER_NAME};
-use super::{Host, HostStatus, is_on_path};
-use crate::mcp::profile::McpClient;
+use super::plugin_cli::is_on_path;
+use super::{Host, HostStatus, Integration};
 
 /// Where a host keeps its MCP file, and how the driver tells that the host is
 /// on this machine.
 #[derive(Debug, Clone)]
 pub(crate) struct ConfigFileHost {
-    pub(crate) id: &'static str,
-    pub(crate) label: &'static str,
-    pub(crate) client: McpClient,
+    pub(crate) host: &'static Host,
     pub(crate) shape: ConfigShape,
     /// The MCP file. `None` when the home or config directory is unknown.
     pub(crate) file: Option<PathBuf>,
@@ -36,7 +33,7 @@ impl ConfigFileHost {
     fn file(&self) -> Result<&Path> {
         self.file
             .as_deref()
-            .with_context(|| format!("no configuration directory for {}", self.label))
+            .with_context(|| format!("no configuration directory for {}", self.label()))
     }
 
     fn present(&self) -> bool {
@@ -80,33 +77,25 @@ impl ConfigFileHost {
     }
 
     fn servers(root: &Map<String, Value>, shape: ConfigShape) -> Option<&Map<String, Value>> {
-        root.get(shape.container_key()).and_then(Value::as_object)
+        root.get(shape.key).and_then(Value::as_object)
     }
 
     /// Put the current entry in the file. The same call installs and updates.
     fn put_entry(&self) -> Result<()> {
         let mut root = self.read()?;
-        let key = self.shape.container_key();
+        let key = self.shape.key;
         let servers = root.entry(key).or_insert_with(|| Value::Object(Map::new()));
         let Value::Object(servers) = servers else {
             bail!("`{key}` in {} is not a JSON object", self.file()?.display());
         };
-        servers.insert(SERVER_NAME.into(), self.shape.entry());
+        servers.insert(SERVER_NAME.into(), (self.shape.entry)());
         self.write(root)
     }
 }
 
-impl Host for ConfigFileHost {
-    fn id(&self) -> &'static str {
-        self.id
-    }
-
-    fn label(&self) -> &'static str {
-        self.label
-    }
-
-    fn client(&self) -> McpClient {
-        self.client
+impl Integration for ConfigFileHost {
+    fn host(&self) -> &'static Host {
+        self.host
     }
 
     fn config_shape(&self) -> ConfigShape {
@@ -115,7 +104,7 @@ impl Host for ConfigFileHost {
 
     fn config_location(&self) -> String {
         self.file.as_deref().map_or_else(
-            || format!("the MCP configuration of {}", self.label),
+            || format!("the MCP configuration of {}", self.label()),
             |path| path.display().to_string(),
         )
     }
@@ -124,7 +113,7 @@ impl Host for ConfigFileHost {
         if !self.present() {
             return Ok(HostStatus::Unavailable(format!(
                 "{} is not installed (no {} and no `{}` on PATH)",
-                self.label,
+                self.label(),
                 self.home.as_deref().map_or_else(
                     || "config directory".into(),
                     |home| home.display().to_string()
@@ -157,7 +146,7 @@ impl Host for ConfigFileHost {
 
     fn uninstall(&self) -> Result<()> {
         let mut root = self.read()?;
-        let key = self.shape.container_key();
+        let key = self.shape.key;
         let removed = root
             .get_mut(key)
             .and_then(Value::as_object_mut)
@@ -172,7 +161,7 @@ impl Host for ConfigFileHost {
         Some(format!(
             "Add this entry to {}, or run `semctl agents print-config {}`:\n{}",
             self.config_location(),
-            self.id,
+            self.id(),
             self.shape.snippet()
         ))
     }
@@ -182,15 +171,18 @@ impl Host for ConfigFileHost {
 mod tests {
     use serde_json::{Value, json};
 
-    use super::{ConfigFileHost, Host, HostStatus};
-    use crate::commands::install::mcp_config::ConfigShape;
-    use crate::mcp::profile::McpClient;
+    use super::{ConfigFileHost, ConfigShape, HostStatus, Integration};
+    use crate::host::HOSTS;
+
+    /// A shape with another key than the common one.
+    const SERVERS: ConfigShape = ConfigShape {
+        key: "servers",
+        ..ConfigShape::MCP_SERVERS
+    };
 
     fn host(dir: &std::path::Path, shape: ConfigShape) -> ConfigFileHost {
         ConfigFileHost {
-            id: "test",
-            label: "Test host",
-            client: McpClient::Cursor,
+            host: HOSTS[0],
             shape,
             file: Some(dir.join("mcp.json")),
             home: Some(dir.to_path_buf()),
@@ -210,7 +202,7 @@ mod tests {
             r#"{"theme":"dark","servers":{"other":{"command":"other"}}}"#,
         )
         .unwrap();
-        let host = host(dir.path(), ConfigShape::VsCode);
+        let host = host(dir.path(), SERVERS);
         assert!(matches!(host.status().unwrap(), HostStatus::NotInstalled));
 
         host.install().unwrap();
@@ -218,7 +210,7 @@ mod tests {
         let file = read(dir.path());
         assert_eq!(file["theme"], "dark");
         assert_eq!(file["servers"]["other"]["command"], "other");
-        assert_eq!(file["servers"]["semctx"], ConfigShape::VsCode.entry());
+        assert_eq!(file["servers"]["semctx"], (SERVERS.entry)());
         assert!(matches!(host.status().unwrap(), HostStatus::Installed));
     }
 
@@ -230,7 +222,7 @@ mod tests {
             "\u{feff}{\"servers\":{\"other\":{\"command\":\"other\"}}}",
         )
         .unwrap();
-        let host = host(dir.path(), ConfigShape::VsCode);
+        let host = host(dir.path(), SERVERS);
         assert!(matches!(host.status().unwrap(), HostStatus::NotInstalled));
 
         host.install().unwrap();
@@ -243,7 +235,7 @@ mod tests {
     #[test]
     fn uninstall_removes_only_the_semctx_entry() {
         let dir = tempfile::tempdir().unwrap();
-        let host = host(dir.path(), ConfigShape::McpServers);
+        let host = host(dir.path(), ConfigShape::MCP_SERVERS);
         std::fs::write(
             dir.path().join("mcp.json"),
             json!({"mcpServers": {"semctx": {}, "other": {"command": "x"}}}).to_string(),
@@ -264,7 +256,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let original = "{\n  // my servers\n  \"servers\": {}\n}\n";
         std::fs::write(dir.path().join("mcp.json"), original).unwrap();
-        let host = host(dir.path(), ConfigShape::VsCode);
+        let host = host(dir.path(), SERVERS);
 
         assert!(matches!(host.status().unwrap(), HostStatus::Unavailable(_)));
         assert!(host.install().is_err());
@@ -279,7 +271,7 @@ mod tests {
     #[test]
     fn a_host_without_its_directory_or_command_is_unavailable() {
         let dir = tempfile::tempdir().unwrap();
-        let mut host = host(dir.path(), ConfigShape::OpenCode);
+        let mut host = host(dir.path(), SERVERS);
         host.home = Some(dir.path().join("absent"));
         assert!(matches!(host.status().unwrap(), HostStatus::Unavailable(_)));
     }

@@ -53,6 +53,8 @@ the OIDC (OpenID Connect) device-code flow.
   hand-typed wire types, which mirror the C# records of the server.
 - `src/query.rs`: the tool bodies. Each one calls one REST endpoint and renders
   the text that an MCP host shows the model.
+- `src/host.rs`: the coding agents that semctl integrates with, one child module
+  for each: its facts, its installer, and the reader of its hook payload.
 - `src/mcp.rs`: the MCP stdio server. The tool registry is `TOOLS` in
   `src/mcp/registry.rs`. The tool documentation and the server instructions are
   in `src/mcp/docs/`.
@@ -106,6 +108,13 @@ the OIDC (OpenID Connect) device-code flow.
   `TOOLS`; the tests of `src/mcp/tests.rs` check this.
 - Keep backward compatibility at the protocol, configuration, and command-line
   boundaries unless the task explicitly removes it.
+- semctl supports the current release of each coding agent that it integrates
+  with. Do not keep code for an older release of one.
+- Only the host layer (`src/host.rs`, `src/host/`) names a coding agent. The
+  other modules use the facts that it states: `Presentation` for an MCP session,
+  and `Event` for a lifecycle hook. When a host needs a new behavior, add a fact
+  that any host can state, not a test for that host. Rule 7 of
+  `scripts/check_policy.py` checks it.
 - Fail closed when an operation can corrupt, delete, or misidentify indexed
   state.
 - Do not log credentials, tokens, private source, or other secrets.

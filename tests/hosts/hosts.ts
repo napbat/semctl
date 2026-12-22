@@ -41,7 +41,7 @@ export interface HostContext {
 
 export interface HostAdapter {
 	id: "omp" | "claude" | "codex";
-	/** The `host` value that this host's hook payload carries. */
+	/** The host id that `semctl hook` records for this host. */
 	hookHost: string;
 	wire: WireFormat;
 	defaultCommand: string[];
@@ -128,7 +128,7 @@ const omp: HostAdapter = {
 
 const claude: HostAdapter = {
 	id: "claude",
-	hookHost: "",
+	hookHost: "claude",
 	wire: "anthropic-messages",
 	defaultCommand: ["claude"],
 	setup() {},
@@ -161,9 +161,9 @@ const claude: HostAdapter = {
 	toolCall(intent) {
 		switch (intent) {
 			case "broad-search":
-				return { name: "Glob", arguments: { pattern: "src/**/*.rs" } };
+				return { name: "Bash", arguments: { command: "grep -rn 'fn main' src", description: "Search the source" } };
 			case "single-file-search":
-				return { name: "Grep", arguments: { pattern: "fn main", path: "src/main.rs" } };
+				return { name: "Bash", arguments: { command: "grep -n 'fn main' src/main.rs", description: "Search one file" } };
 			case "non-search":
 				return { name: "Read", arguments: { file_path: "src/main.rs" } };
 			// Claude's Bash tool has no working-directory argument, and Claude has
@@ -177,7 +177,7 @@ const claude: HostAdapter = {
 
 const codex: HostAdapter = {
 	id: "codex",
-	hookHost: "",
+	hookHost: "codex",
 	wire: "openai-responses",
 	defaultCommand: ["codex"],
 	setup({ command, env, home }) {

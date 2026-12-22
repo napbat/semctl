@@ -68,9 +68,10 @@ impl Connection {
         }
     }
 
-    /// An OMP session, which receives the status notifications.
+    /// A session of a host that reads the status notifications.
     async fn connect(server: McpServer) -> Self {
-        let mut connection = Self::initialize(server, "omp").await;
+        let reader = crate::host::client_with(|presentation| presentation.sync_events);
+        let mut connection = Self::initialize(server, reader).await;
         let reset: Value = serde_json::from_str(&next_line(&mut connection.lines).await)
             .expect("JSON reset notification");
         assert_eq!(reset["method"], METHOD);
@@ -256,7 +257,7 @@ async fn late_leases_emit_initial_status_and_gate_transitions_without_polling() 
 }
 
 #[tokio::test]
-async fn a_client_other_than_omp_gets_no_status_notifications() {
+async fn a_client_that_does_not_read_status_notifications_gets_none() {
     async fn ping(connection: &mut Connection, id: u32) {
         let request = serde_json::json!({"jsonrpc": "2.0", "id": id, "method": "ping"});
         connection
@@ -273,12 +274,12 @@ async fn a_client_other_than_omp_gets_no_status_notifications() {
     }
 
     let engine = Engine::for_test(Arc::new(IdleReconciler));
-    let (server, client, root) = session(&engine, "/status-claude-checkout", "claude");
-    let mut connection = Connection::initialize(server.clone(), "claude-code").await;
+    let (server, client, root) = session(&engine, "/status-other-checkout", "other");
+    let mut connection = Connection::initialize(server.clone(), "some-new-host").await;
     // The answer comes after the server has seen `initialized`.
     ping(&mut connection, 2).await;
     let gate = first_index(&server, client, &root).await;
-    gate.register_codebase("claude".into()).await;
+    gate.register_codebase("other".into()).await;
     assert!(
         server
             .shared

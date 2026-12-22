@@ -10,15 +10,12 @@
 use std::path::Path;
 use std::time::Duration;
 
+use super::Handled;
 use super::checkout::{LocalCheckout, local_checkout, working_dir};
+use super::event::{Change, ToolUse};
 use super::trace::{Outcome, Paths, path_hash};
-use super::{Handled, HookInput};
 use crate::cli::Cli;
 use crate::client;
-
-/// The file tools whose failure can be a missing path. A write creates its
-/// file, so a write failure is never a wrong path.
-const FILE_TOOLS: &[&str] = &["Read", "Edit", "MultiEdit", "NotebookEdit"];
 /// The most indexed files that one rescue lists.
 const MAX_LISTED: usize = 3;
 /// The most catalog pages that the server fallback reads.
@@ -26,15 +23,15 @@ const MAX_CATALOG_PAGES: u32 = 5;
 /// The bound of the server fallback, inside the event budget.
 const CATALOG_TIMEOUT: Duration = Duration::from_millis(2_500);
 
-/// Answer one `PostToolUseFailure` event.
-pub(super) async fn path_rescue(cli: &Cli, input: &HookInput) -> Handled {
-    let Some(given) = missing_path(input) else {
+/// Answer the failure `error` of one tool call in the directory `cwd`.
+pub(super) async fn path_rescue(cli: &Cli, tool: &ToolUse, error: &str, cwd: &str) -> Handled {
+    let Some(given) = missing_path(tool, error) else {
         return Handled::outcome(Outcome::NotPathFailure);
     };
-    let Some(checkout) = local_checkout(&input.cwd) else {
+    let Some(checkout) = local_checkout(cwd) else {
         return Handled::outcome(Outcome::NotIndexed);
     };
-    let Some(cwd) = working_dir(&input.cwd) else {
+    let Some(cwd) = working_dir(cwd) else {
         return Handled::outcome(Outcome::NotIndexed);
     };
     let Some(relative) = checkout.relative(&cwd, Path::new(given)) else {
@@ -77,15 +74,20 @@ pub(super) async fn path_rescue(cli: &Cli, input: &HookInput) -> Handled {
     }
 }
 
-/// The path of a file tool call that failed because the path is missing.
-fn missing_path(input: &HookInput) -> Option<&str> {
-    if !FILE_TOOLS.contains(&input.tool_name.as_str()) || !is_missing_path_error(&input.error) {
+/// The path of a file tool call that failed because the path is missing. A
+/// whole write creates its file, so its failure is never a wrong path.
+fn missing_path<'a>(tool: &'a ToolUse, error: &str) -> Option<&'a str> {
+    if !is_missing_path_error(error) {
         return None;
     }
-    ["file_path", "notebook_path", "path"]
-        .iter()
-        .find_map(|key| input.tool_input.get(key)?.as_str())
-        .filter(|path| !path.trim().is_empty())
+    match tool {
+        ToolUse::File(path) => Some(path),
+        ToolUse::Edit(files) => files
+            .iter()
+            .find(|file| file.change != Change::Whole)
+            .map(|file| file.path.as_str()),
+        _ => None,
+    }
 }
 
 /// Whether a tool error says that a path does not exist.
@@ -141,50 +143,38 @@ fn rescue_text(given: &str, file_name: &str, found: &[String]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
     use super::*;
+    use crate::commands::hook::event::{EditedFile, Shell};
 
-    fn failure(tool: &str, input: serde_json::Value, error: &str) -> HookInput {
-        HookInput {
-            hook_event_name: "PostToolUseFailure".into(),
-            tool_name: tool.into(),
-            tool_input: input,
-            error: error.into(),
-            ..HookInput::default()
+    #[test]
+    fn only_a_missing_path_of_a_file_tool_is_rescued() {
+        let read = ToolUse::File("src/lib.rs".into());
+        let edit = |change| {
+            ToolUse::Edit(vec![EditedFile {
+                path: "src/lib.rs".into(),
+                change,
+            }])
+        };
+        let shell = ToolUse::Shell {
+            command: "cat x".into(),
+            shell: Shell::Platform,
+        };
+        let rescued = Some("src/lib.rs");
+        for (case, tool, error, expected) in [
+            ("read", &read, "File does not exist.", rescued),
+            ("errno", &read, "ENOENT: no such file", rescued),
+            (
+                "edit",
+                &edit(Change::Snippets(Vec::new())),
+                "not found",
+                rescued,
+            ),
+            ("denied", &read, "Permission denied", None),
+            ("write", &edit(Change::Whole), "does not exist", None),
+            ("shell", &shell, "No such file", None),
+        ] {
+            assert_eq!(missing_path(tool, error), expected, "{case}");
         }
-    }
-
-    #[test]
-    fn a_missing_path_of_a_file_tool_is_found_in_its_input() {
-        let read = failure(
-            "Read",
-            json!({"file_path": "src/lib.rs"}),
-            "File does not exist.",
-        );
-        assert_eq!(missing_path(&read), Some("src/lib.rs"));
-        let notebook = failure(
-            "NotebookEdit",
-            json!({"notebook_path": "a.ipynb"}),
-            "ENOENT: no such file or directory",
-        );
-        assert_eq!(missing_path(&notebook), Some("a.ipynb"));
-    }
-
-    #[test]
-    fn other_failures_and_other_tools_are_not_rescued() {
-        let denied = failure(
-            "Read",
-            json!({"file_path": "src/lib.rs"}),
-            "Permission denied",
-        );
-        assert_eq!(missing_path(&denied), None);
-        let bash = failure("Bash", json!({"command": "cat x"}), "No such file");
-        assert_eq!(missing_path(&bash), None);
-        let write = failure("Write", json!({"file_path": "x"}), "does not exist");
-        assert_eq!(missing_path(&write), None);
-        let empty = failure("Read", json!({"file_path": " "}), "does not exist");
-        assert_eq!(missing_path(&empty), None);
     }
 
     #[test]

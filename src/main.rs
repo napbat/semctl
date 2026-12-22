@@ -22,6 +22,7 @@ mod config;
 mod daemon;
 mod editing;
 mod engine;
+mod host;
 mod ipc;
 mod mcp;
 mod query;
@@ -54,7 +55,7 @@ fn main() -> Result<()> {
 ///
 /// The default when `RUST_LOG` is unset is `info`, except for `semctl hook`:
 /// the plugin invokes it directly (no shell shim to silence it), so it defaults
-/// to `off` — a hook must never spew tracing onto a Claude Code session. The
+/// to `off` — a hook must never spew tracing onto an agent session. The
 /// hook's own stderr diagnostics are a separate **compile-time** `hook-debug`
 /// feature (off by default), not a runtime env switch, so release builds can't
 /// leak internal detail onto a session.

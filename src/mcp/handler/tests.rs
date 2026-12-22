@@ -3,19 +3,12 @@
 //! call.
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
-use std::sync::Arc;
 
-use serde_json::{Value, json};
+use serde_json::json;
 
 use crate::client::Client;
 use crate::client::stub::{Reply, Stub};
 use crate::config::McpToolConfig;
-use crate::engine::Engine;
-use crate::engine::coordinator::IdleReconciler;
-use crate::mcp::McpServer;
-use crate::mcp::profile::{McpClient, McpToolFlags, ToolSelection};
-use crate::mcp::registry;
 use crate::mcp::test_host::{Host, server_for, text_of, texts_of};
 use crate::session::{SessionContext, ToolConfigSource};
 
@@ -39,43 +32,25 @@ async fn listed_names(host: &mut Host) -> BTreeSet<String> {
 }
 
 #[tokio::test]
-async fn tools_list_holds_the_default_profile_of_each_client_name() {
-    for (client_name, call_path_listed) in [
-        ("codex-mcp-client", false),
-        ("some-unknown-host", false),
-        ("claude-code", true),
-        ("omp", true),
-    ] {
-        let server = server_for(client_default_context(), Client::for_test("c", None));
-        let mut host = Host::connect_as(server, client_name).await;
+async fn a_flag_selects_the_tools_that_the_session_lists() {
+    for (profile, call_path_listed) in [(None, false), (Some("standard"), true)] {
+        let mut context = client_default_context();
+        context.tool_flags.profile = profile.map(str::to_string);
+        let server = server_for(context, Client::for_test("c", None));
+        let mut host = Host::connect(server).await;
 
         let names = listed_names(&mut host).await;
 
-        let selection = ToolSelection::resolve(
-            &McpToolConfig::default(),
-            &McpToolFlags::default(),
-            McpClient::from_client_name(client_name),
-        );
-        let expected: BTreeSet<String> = registry::TOOLS
-            .iter()
-            .filter(|spec| selection.enables(spec.name))
-            .map(|spec| spec.name.to_string())
-            .collect();
-        assert_eq!(names, expected, "{client_name}");
-        assert!(names.contains("search_codebase"), "{client_name}");
-        assert!(names.contains("file_context"), "{client_name}");
-        assert_eq!(
-            names.contains("call_path"),
-            call_path_listed,
-            "{client_name}"
-        );
+        assert!(names.contains("search_codebase"), "{profile:?}");
+        assert!(names.contains("file_context"), "{profile:?}");
+        assert_eq!(names.contains("call_path"), call_path_listed, "{profile:?}");
     }
 }
 
 #[tokio::test]
 async fn a_call_to_a_hidden_tool_is_a_tool_error_that_names_the_ways_to_enable_it() {
     let server = server_for(client_default_context(), Client::for_test("c", None));
-    let mut host = Host::connect_as(server, "codex-mcp-client").await;
+    let mut host = Host::connect(server).await;
 
     let result = host
         .call_tool("call_path", json!({"from": "a", "to": "b"}))
@@ -131,63 +106,6 @@ async fn an_invalid_enumerated_value_is_dropped_and_reported_on_a_real_call() {
     );
 }
 
-/// The `anthropic/alwaysLoad` value of each listed tool that carries one.
-async fn always_loaded(host: &mut Host) -> BTreeSet<String> {
-    let id = host.start("tools/list", json!({})).await;
-    let listed = host.response(id).await;
-    listed["tools"]
-        .as_array()
-        .expect("tools/list answers a tool array")
-        .iter()
-        .filter(|tool| tool["_meta"][registry::ALWAYS_LOAD] == Value::Bool(true))
-        .map(|tool| tool["name"].as_str().expect("a tool name").to_string())
-        .collect()
-}
-
-#[tokio::test]
-async fn an_indexed_claude_code_session_gets_instructions_and_preloaded_lookups() {
-    let server = server_for(client_default_context(), Client::for_test("c", None));
-    let mut host = Host::connect_as(server, "claude-code").await;
-
-    let instructions = host.info["instructions"]
-        .as_str()
-        .expect("an indexed Claude Code session gets instructions");
-    assert!(
-        instructions.contains("relative to the repository root"),
-        "{instructions}"
-    );
-    assert!(
-        instructions.contains("`call_path` returns"),
-        "{instructions}"
-    );
-    let preloaded: BTreeSet<String> = registry::TOOLS
-        .iter()
-        .filter(|spec| spec.preload)
-        .map(|spec| spec.name.to_string())
-        .collect();
-    assert_eq!(always_loaded(&mut host).await, preloaded);
-}
-
-#[tokio::test]
-async fn other_hosts_and_an_unindexed_checkout_keep_every_schema_deferred() {
-    let server = server_for(client_default_context(), Client::for_test("c", None));
-    let mut codex = Host::connect_as(server, "codex-mcp-client").await;
-    assert!(codex.info.get("instructions").is_none(), "{}", codex.info);
-    assert!(always_loaded(&mut codex).await.is_empty());
-
-    // No pinned codebase, and no cache entry for the launch directory.
-    let unindexed = McpServer::with_parts(
-        client_default_context(),
-        Client::for_test_server("http://127.0.0.1:9"),
-        PathBuf::from("semctl-test-unindexed-launch"),
-        false,
-        Engine::for_test(Arc::new(IdleReconciler)),
-    );
-    let mut claude = Host::connect_as(unindexed, "claude-code").await;
-    assert!(claude.info.get("instructions").is_none(), "{}", claude.info);
-    assert!(always_loaded(&mut claude).await.is_empty());
-}
-
 #[tokio::test]
 async fn the_first_definition_result_names_the_graph_tools_for_its_symbol() {
     let hit = r#"[{"domainId":"code","id":"d","score":0.0,"path":"src/run.rs",
@@ -199,8 +117,9 @@ async fn the_first_definition_result_names_the_graph_tools_for_its_symbol() {
     )])
     .await;
     let client = Client::for_test_server(&stub.url).with_codebase("c".into());
-    let server = server_for(client_default_context(), client);
-    let mut host = Host::connect_as(server, "claude-code").await;
+    let mut context = client_default_context();
+    context.tool_flags.profile = Some("standard".into());
+    let mut host = Host::connect(server_for(context, client)).await;
 
     let first = host
         .call_tool("find_definition", json!({"symbol": "run"}))

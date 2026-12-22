@@ -220,7 +220,7 @@ overview, the appearance settings, and the limits.
 ## MCP server
 
 Every read-only MCP tool call ends within one deadline. The default is 25
-seconds, below the 30 seconds after which Oh My Pi ends an MCP request. Set
+seconds, below the 30 seconds after which a host can end an MCP request. Set
 `SEMCTX_TOOL_DEADLINE_SECS` to change it. A value from 5 to 600 applies as
 given, a smaller or larger value is held to that range, and `0` or an
 unreadable value means the default. Inside the deadline, a request that meets a

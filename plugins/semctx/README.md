@@ -41,10 +41,34 @@ inject the returned context without duplicating retrieval policy in TypeScript.
 Do not manually copy shared skills. When a host requires a projected format,
 generate it from the canonical skill and verify parity in CI.
 
-To add a plugin host, add the host in four registries:
+### The hook contract
 
-1. implement the Rust `Host` adapter and append it to `hosts()` in
-   `src/commands/install.rs`;
+`semctl hook` reads one JSON object on stdin. `src/host/lifecycle.rs` is the only
+reader. The event, tool, and field names are those that Claude Code and Codex
+share, and an adapter of another host maps its own events to them. semctl then
+works with neutral events, so the guidance does not depend on the host.
+
+A host is identified by `semctl hook --host <id>`, by the `host` field, or by the
+environment of its plugin hooks. A host that semctl does not know also works: it
+gets guidance with bare tool names. Its adapter can state how the session calls
+the tools:
+
+```json
+{"host": "my-host", "tools": {"mounted": true, "prefix": "my-semctx ", "shell": true}}
+```
+
+`mounted` is `false` when the session has no semctx tools. `prefix` is the text
+before the name of a tool in a call. `shell` is `true` when a call is a shell
+command.
+
+### Add a host
+
+semctl supports the current release of each host. To add a plugin host, add the
+host in four registries:
+
+1. add one child module of `src/host.rs` with its `Host`, and put it in `HOSTS`:
+   the facts of its MCP sessions, the prefix of its tool names, how its hook
+   process is identified, and its `Integration`;
 2. add its command builder and optional preflight to `HOST_ADAPTERS` in
    `scripts/run_skill_evals.py`;
 3. add the host id to the skill's `evals.json`; and
@@ -55,7 +79,7 @@ To add a plugin host, add the host in four registries:
 A plugin host is supported only when install, status, update, and uninstall
 behavior are implemented, its host integration tests pass, and its eval session
 passes. An MCP-only host (Cursor, VS Code, OpenCode, GitHub Copilot CLI)
-launches `semctl mcp` and needs only its entry in `hosts()`. Agents that support
+launches `semctl mcp` and needs only its module in `src/host/`. Agents that support
 the Agent Skills layout should consume the canonical skill directly. Host-native
 rules or instruction files are generated projections, not new sources of truth.
 
@@ -73,9 +97,11 @@ of OMP internal URLs (`omp://`,
 `local://`, `skill://`) or web URLs is not repository discovery, so the adapter
 does not send it to `semctl hook`.
 
-The OMP adapter reads the live tool registry to distinguish a package server
-(`mcp__semctx_*`) from a marketplace server (`mcp__semctx_semctx_*`). Rust owns
-the corresponding guidance. When neither is mounted, hooks suppress MCP advice
+The OMP adapter reads the live tool registry to state how the session calls the
+tools: a package server is `mcp__semctx_*`, a marketplace server is
+`mcp__semctx_semctx_*`, and OMP offers a server with more than 12 tools as one
+shell command, `mcp-semctx_semctx <tool>`. Rust owns the
+corresponding guidance. When no server is mounted, hooks suppress MCP advice
 but retain clear/compact resets, so guidance can recover after MCP reconnects.
 
 Tool presentation comes from the shared MCP server. Search results lead with a
@@ -118,7 +144,7 @@ freshness. Tool names and argument schemas stay stable. Failed operations set
 
 The adapter renders search, source, symbol lookup, reference, graph-analysis,
 and sync-status results inside their original OMP tool cards. Calls and results
-stay in the normal transcript, including calls routed through `xd://`. There is
+stay in the normal transcript. There is
 no above-editor result widget, second history, or replacement MCP tool. Each
 card owns its expansion state; concurrent calls cannot replace its results.
 
@@ -804,8 +830,10 @@ MCP stdout stays JSON-RPC, never ANSI escapes or Tern surface-protocol commands.
 
 The session hook loads `src/mcp/docs/instructions/server.md` once per context
 segment. Repeated startup, resume, prompt, and tool events do not reload it.
+The manual leaves out each block that names a tool outside the profile of the
+session.
 Clear and compaction events reset delivery. A prompt hook restores the manual
-when startup was missed or a `PostCompact` event could not return context.
+when startup was missed.
 Delivery requires a session id and writable session state. The manual is local
 and does not require a server connection.
 

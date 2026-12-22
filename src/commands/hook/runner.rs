@@ -9,6 +9,8 @@
 //!   silences only the `PreToolUse` reminder.
 //! - **Budgets.** Each event has a budget below the timeout of its entry in
 //!   `hooks.json`, so the hook answers before the host gives up on it.
+//! - **Neutral events.** `crate::host::lifecycle` reads the payload. Nothing
+//!   after it depends on the host.
 //! - **Exit 0.** A failure, a timeout, or a panic in an event handler gives
 //!   no context. The process still exits 0 and writes nothing but a
 //!   well-formed hook-output object to stdout.
@@ -18,60 +20,29 @@ use std::panic::AssertUnwindSafe;
 use std::task::Poll;
 use std::time::Duration;
 
-use serde::Serialize;
-
+use super::event::{Event, Moment, ToolUse};
 use super::trace::{self, Outcome, Paths};
 use super::{
-    HookInput, combine_context, debug, edit_callers, instructions, is_semctx_tool_name,
-    pretooluse_nudge, rescue, session_start_context, state, subagent, user_prompt_context,
+    combine_context, debug, edit_callers, instructions, pretooluse_nudge, rescue,
+    session_start_context, state, subagent, user_prompt_context,
 };
 use crate::cli::Cli;
+use crate::host::lifecycle;
 
 const DISABLE_ALL_ENV: &str = "SEMCTX_HOOK_DISABLE";
 const DISABLE_EVENTS_ENV: &str = "SEMCTX_HOOK_DISABLE_EVENTS";
 
-/// The events that the hook answers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum HookEvent {
-    SessionStart,
-    UserPromptSubmit,
-    PreToolUse,
-    PostToolUse,
-    PostToolUseFailure,
-    SubagentStart,
-    /// Accepted for compatibility: it resets the manual delivery state.
-    PostCompact,
-    Other,
-}
-
-impl HookEvent {
-    pub(super) fn parse(name: &str) -> Self {
-        match name {
-            "SessionStart" => Self::SessionStart,
-            "UserPromptSubmit" => Self::UserPromptSubmit,
-            "PreToolUse" => Self::PreToolUse,
-            "PostToolUse" => Self::PostToolUse,
-            "PostToolUseFailure" => Self::PostToolUseFailure,
-            "SubagentStart" => Self::SubagentStart,
-            "PostCompact" => Self::PostCompact,
-            _ => Self::Other,
-        }
-    }
-
-    /// The time the handler of this event may take. Each budget is below the
-    /// timeout of the event's `hooks.json` entry. A semctx MCP call only
-    /// records compliance, so its entry has the shortest timeout.
-    pub(super) fn budget(self, semctx_tool: bool) -> Duration {
-        let millis = match self {
-            Self::SessionStart => 7_000,
-            Self::UserPromptSubmit => 11_000,
-            Self::PreToolUse if semctx_tool => 1_000,
-            Self::PreToolUse | Self::PostToolUse => 5_000,
-            Self::PostToolUseFailure => 3_000,
-            Self::SubagentStart | Self::PostCompact | Self::Other => 1_000,
-        };
-        Duration::from_millis(millis)
-    }
+/// The time the handler of one event may take. Each budget is below the timeout
+/// of the event's `hooks.json` entry. A call of a semctx tool only records
+/// compliance, so its entry has the shortest timeout.
+fn budget(moment: &Moment) -> Duration {
+    Duration::from_millis(match moment {
+        Moment::SessionStart { .. } => 7_000,
+        Moment::Prompt(_) => 11_000,
+        Moment::BeforeTool(ToolUse::Semctx) | Moment::SubagentStart => 1_000,
+        Moment::BeforeTool(_) | Moment::AfterTool(_) => 5_000,
+        Moment::ToolFailed { .. } => 3_000,
+    })
 }
 
 /// What one handler decided.
@@ -103,62 +74,47 @@ impl Handled {
     }
 }
 
-/// The hook's stdout. Its only field is the model-visible context.
-#[derive(Serialize)]
-pub(super) struct HookOutput {
-    #[serde(rename = "hookSpecificOutput", skip_serializing_if = "Option::is_none")]
-    pub(super) hook_specific_output: Option<HookSpecific>,
-}
-
-#[derive(Serialize)]
-pub(super) struct HookSpecific {
-    #[serde(rename = "hookEventName")]
-    pub(super) hook_event_name: String,
-    #[serde(rename = "additionalContext")]
-    pub(super) additional_context: String,
-}
-
-/// Answer the hook event on stdin. Never fails: see the module doc.
-pub(super) async fn run(cli: &Cli) {
+/// Answer the hook event on stdin, from the host with the id `host` when the
+/// command line names one. Never fails: see the module doc.
+pub(super) async fn run(cli: &Cli, host: Option<&str>) {
     if std::env::var_os(DISABLE_ALL_ENV).is_some() {
         return;
     }
     // A panic in a handler must not print a report onto a host's stream.
     std::panic::set_hook(Box::new(|_| {}));
-    let Some(input) = read_input() else {
+    let Some(event) = read_event(host) else {
         return;
     };
-    let event = HookEvent::parse(&input.hook_event_name);
+    let name = event.moment.name();
     let disabled = std::env::var(DISABLE_EVENTS_ENV).unwrap_or_default();
-    let handled = if event_disabled(&input.hook_event_name, &disabled) {
+    let handled = if event_disabled(name, &disabled) {
         Handled::outcome(Outcome::Disabled)
     } else {
-        let budget = event.budget(is_semctx_tool_name(&input.tool_name));
-        match tokio::time::timeout(budget, isolated(dispatch(cli, &input, event))).await {
+        let budget = budget(&event.moment);
+        match tokio::time::timeout(budget, isolated(dispatch(cli, &event))).await {
             Ok(Some(handled)) => handled,
             Ok(None) => {
-                debug(format_args!("{event:?}: the handler panicked"));
+                debug(format_args!("{name}: the handler panicked"));
                 Handled::default()
             }
             Err(_) => {
-                debug(format_args!("{event:?}: over its budget of {budget:?}"));
+                debug(format_args!("{name}: over its budget of {budget:?}"));
                 Handled::outcome(Outcome::TimedOut)
             }
         }
     };
     // Claim manual delivery after network work. Tool events cannot claim the
-    // manual. PostCompact only resets state because its output schema
-    // rejects context.
+    // manual.
     let shared = if handled.outcome == Some(Outcome::Disabled) {
         None
     } else {
-        instructions::context(&input).await
+        instructions::context(&event).await
     };
     let text = combine_context(shared, handled.context);
     if let Some(text) = &text {
-        emit(&input, text);
+        emit(name, text);
     }
-    trace::record(&input, handled.outcome, handled.paths, text.is_some());
+    trace::record(&event, handled.outcome, handled.paths, text.is_some());
 }
 
 /// Whether `SEMCTX_HOOK_DISABLE_EVENTS` (`list`) names `event`.
@@ -168,31 +124,35 @@ fn event_disabled(event: &str, list: &str) -> bool {
         .any(|name| !name.is_empty() && name.eq_ignore_ascii_case(event))
 }
 
-async fn dispatch(cli: &Cli, input: &HookInput, event: HookEvent) -> Handled {
-    match event {
-        HookEvent::SessionStart => {
+async fn dispatch(cli: &Cli, event: &Event) -> Handled {
+    match &event.moment {
+        Moment::SessionStart { .. } => {
             let store = state::Store::default_store();
             Handled {
-                context: session_start_context(cli, input, &store).await,
+                context: session_start_context(cli, event, &store).await,
                 ..Handled::default()
             }
         }
-        HookEvent::UserPromptSubmit => Handled {
-            context: user_prompt_context(cli, input).await,
+        Moment::Prompt(prompt) => Handled {
+            context: user_prompt_context(cli, event, prompt).await,
             ..Handled::default()
         },
-        HookEvent::PreToolUse => {
-            let (context, outcome) = pretooluse_nudge(cli, input).await;
+        Moment::BeforeTool(tool) => {
+            let (context, outcome) = pretooluse_nudge(cli, event, tool).await;
             Handled {
                 context,
                 outcome: Some(outcome),
                 paths: Paths::default(),
             }
         }
-        HookEvent::PostToolUse => edit_callers::edit_callers(cli, input, &input.steer()).await,
-        HookEvent::PostToolUseFailure => rescue::path_rescue(cli, input).await,
-        HookEvent::SubagentStart => subagent::subagent_steer(input, &input.steer()),
-        HookEvent::PostCompact | HookEvent::Other => Handled::default(),
+        Moment::AfterTool(ToolUse::Edit(files)) => {
+            edit_callers::edit_callers(cli, event, files).await
+        }
+        Moment::AfterTool(_) => Handled::outcome(Outcome::NotEdit),
+        Moment::ToolFailed { tool, error } => {
+            rescue::path_rescue(cli, tool, error, &event.cwd).await
+        }
+        Moment::SubagentStart => subagent::subagent_steer(event),
     }
 }
 
@@ -210,30 +170,21 @@ async fn isolated<F: Future>(future: F) -> Option<F::Output> {
     .await
 }
 
-fn read_input() -> Option<HookInput> {
+fn read_event(host: Option<&str>) -> Option<Event> {
     use std::io::Read;
-    let mut buf = String::new();
-    std::io::stdin().read_to_string(&mut buf).ok()?;
-    serde_json::from_str(&buf).ok()
+    let mut payload = String::new();
+    std::io::stdin().read_to_string(&mut payload).ok()?;
+    let is_set = |name: &str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+    lifecycle::read(&payload, host, &is_set)
 }
 
-fn emit(input: &HookInput, context: &str) {
+fn emit(name: &str, context: &str) {
     use std::io::Write;
-    let out = hook_output(input, context);
-    if let Ok(s) = serde_json::to_string(&out) {
+    if let Some(s) = lifecycle::reply(name, context) {
         // Ignore a broken pipe (the host closing the hook's stdout early): a
         // `println!` would panic and exit nonzero, breaking the never-break
         // contract. A failed write just means no context this call.
         let _ = writeln!(std::io::stdout().lock(), "{s}");
-    }
-}
-
-pub(super) fn hook_output(input: &HookInput, context: &str) -> HookOutput {
-    HookOutput {
-        hook_specific_output: Some(HookSpecific {
-            hook_event_name: input.hook_event_name.clone(),
-            additional_context: context.to_string(),
-        }),
     }
 }
 
@@ -273,19 +224,23 @@ mod tests {
         let wiring: serde_json::Value = serde_json::from_str(&raw).expect("hooks.json is JSON");
         let events = wiring["hooks"].as_object().expect("a hooks table");
         for (name, entries) in events {
-            let event = HookEvent::parse(name);
-            assert_ne!(event, HookEvent::Other, "{name} has no handler");
             for entry in entries.as_array().expect("matcher groups") {
-                let semctx_tool = entry["matcher"]
+                // The first tool that the matcher selects.
+                let tool = entry["matcher"]
                     .as_str()
-                    .is_some_and(|matcher| matcher.starts_with("mcp__"));
+                    .and_then(|matcher| matcher.split('|').next())
+                    .unwrap_or_default()
+                    .replace(".*", "grep");
+                let payload = serde_json::json!({"hook_event_name": name, "tool_name": tool});
+                let event = lifecycle::read(&payload.to_string(), None, &|_| false)
+                    .unwrap_or_else(|| panic!("{name} has no handler"));
+                let budget = budget(&event.moment);
                 let timeout = entry["hooks"][0]["timeout"]
                     .as_u64()
                     .expect("every entry has a timeout");
                 assert!(
-                    event.budget(semctx_tool) < Duration::from_secs(timeout),
-                    "{name}: budget {:?} is not below the {timeout} s timeout",
-                    event.budget(semctx_tool)
+                    budget < Duration::from_secs(timeout),
+                    "{name}: budget {budget:?} is not below the {timeout} s timeout"
                 );
             }
         }

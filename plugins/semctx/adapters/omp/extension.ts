@@ -13,8 +13,12 @@ import { setGraphColorMode } from "./graph-colors";
 export { extractAdditionalContext } from "./hook-process";
 
 const HOST = "omp";
-const OMP_SEMCTX_TOOL_PREFIX = "mcp__semctx_";
-const OMP_MARKETPLACE_TOOL_PREFIX = "mcp__semctx_semctx_";
+/** The names of the semctx server in OMP: from the marketplace, and from a linked or npm package. */
+const MARKETPLACE_SERVER = { prefix: "mcp__semctx_semctx_", command: "mcp-semctx_semctx" };
+const PACKAGE_SERVER = { prefix: "mcp__semctx_", command: "mcp-semctx" };
+// OMP presents an MCP server with more tools than `mcp.namespaceThreshold` (12
+// by default) as one shell command with a subcommand for each tool.
+const COMMAND_THRESHOLD = 12;
 const SESSION_TIMEOUT_MS = 8_000;
 const PROMPT_TIMEOUT_MS = 12_000;
 const TOOL_TIMEOUT_MS = 6_000;
@@ -33,11 +37,19 @@ type HookContext = Pick<ExtensionContext, "cwd"> & {
 	sessionManager: Pick<ExtensionContext["sessionManager"], "getSessionId">;
 	agent?: { kind: AgentKind };
 };
-type OmpMcpTools = "native" | "marketplace" | "unavailable";
+
+/** How the agent of this session calls the semctx tools. Rust writes its guidance from these facts. */
+export interface SessionTools {
+	mounted: boolean;
+	/** The text before the name of a tool in a call. */
+	prefix?: string;
+	/** A call is a shell command. */
+	shell?: boolean;
+}
 
 export interface SemctlHookInput {
 	host: typeof HOST;
-	omp_mcp_tools?: OmpMcpTools;
+	tools?: SessionTools;
 	/** `sub` in a task subagent session. Rust then gives a steer, not the manual. */
 	agent_kind?: AgentKind;
 	hook_event_name: HookEventName;
@@ -94,7 +106,7 @@ const CONTENT_SEARCH_PATTERN: Record<string, string> = {
  */
 function hookToolCall(toolName: string, input: unknown, cwd: string): HookToolCall | undefined {
 	if (!isObject(input)) return undefined;
-	if (toolName.startsWith(OMP_SEMCTX_TOOL_PREFIX)) return { tool_name: toolName, tool_input: input, cwd };
+	if (toolName.startsWith(PACKAGE_SERVER.prefix)) return { tool_name: toolName, tool_input: input, cwd };
 	const patternField = CONTENT_SEARCH_PATTERN[toolName];
 	if (patternField !== undefined) {
 		const entries = pathEntries(input.path);
@@ -124,12 +136,19 @@ function hookToolCall(toolName: string, input: unknown, cwd: string): HookToolCa
 	}
 }
 
-/** Select the mounted server identity without rewriting Rust-owned guidance. */
-function ompMcpTools(pi: ExtensionAPI): OmpMcpTools {
-	const tools = pi.getAllTools();
-	if (tools.some(tool => tool.name === `${OMP_SEMCTX_TOOL_PREFIX}search_codebase`)) return "native";
-	if (tools.some(tool => tool.name === `${OMP_MARKETPLACE_TOOL_PREFIX}search_codebase`)) return "marketplace";
-	return "unavailable";
+/** Read the mounted server from the live tool registry. */
+function sessionTools(pi: ExtensionAPI): SessionTools {
+	const names = pi.getAllTools().map(tool => tool.name);
+	const server = [PACKAGE_SERVER, MARKETPLACE_SERVER].find(({ prefix }) => names.includes(`${prefix}search_codebase`));
+	if (server === undefined) return { mounted: false };
+	const mounted = names.filter(
+		name =>
+			name.startsWith(server.prefix) &&
+			(server === MARKETPLACE_SERVER || !name.startsWith(MARKETPLACE_SERVER.prefix)),
+	);
+	return mounted.length > COMMAND_THRESHOLD
+		? { mounted: true, prefix: `${server.command} `, shell: true }
+		: { mounted: true, prefix: server.prefix };
 }
 
 export function createSemctxExtension(host: NativeHost, invoker: HookInvoker = createSemctlHookInvoker(), appearance?: GraphAppearanceStore) {
@@ -162,7 +181,7 @@ export function createSemctxExtension(host: NativeHost, invoker: HookInvoker = c
 		const safeInvoke = async (input: SemctlHookInput, ctx: HookContext, timeoutMs: number) => {
 			try {
 				return await invoker.invoke(
-					{ ...input, omp_mcp_tools: ompMcpTools(pi), agent_kind: ctx.agent?.kind },
+					{ ...input, tools: sessionTools(pi), agent_kind: ctx.agent?.kind },
 					ctx,
 					timeoutMs,
 				);

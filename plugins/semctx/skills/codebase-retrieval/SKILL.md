@@ -46,9 +46,9 @@ from another codebase names that codebase. A search, definition, or source
 result can end with a `next:` line that names the graph tools for its subject;
 one of those calls replaces a chain of text searches and file reads.
 
-Claude Code defers MCP tool schemas behind ToolSearch. In an indexed checkout,
+Some hosts load MCP tool schemas on demand. In an indexed checkout,
 `search_codebase`, `find_definition`, `find_references`, and `who_calls` load
-with the session; load another tool through ToolSearch by its name.
+with the session there; load another tool by its name.
 
 The host lists one tool profile: core (search, exact lookup, `file_context`,
 lifecycle, and edits), standard (core plus navigation and structure tools), or

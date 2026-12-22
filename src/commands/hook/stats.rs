@@ -213,7 +213,7 @@ mod tests {
     }
 
     fn pre(session: &str, outcome: &str, context: bool) -> Value {
-        json!({"event": "PreToolUse", "host": "claude", "tool": "Grep", "session": session,
+        json!({"event": "PreToolUse", "host": "test", "tool": "Grep", "session": session,
                "outcome": outcome, "context": context})
     }
 
@@ -250,12 +250,12 @@ mod tests {
     #[test]
     fn a_path_rescue_is_followed_by_an_edit_of_the_named_file() {
         let rescue = |suggested: &str| {
-            json!({"event": "PostToolUseFailure", "host": "claude", "tool": "Read",
+            json!({"event": "PostToolUseFailure", "host": "test", "tool": "Read",
                    "session": "a", "outcome": "path_rescued", "context": true,
                    "target": "missing", "suggested": suggested})
         };
         let edit = |target: &str| {
-            json!({"event": "PostToolUse", "host": "claude", "tool": "Edit", "session": "a",
+            json!({"event": "PostToolUse", "host": "test", "tool": "Edit", "session": "a",
                    "outcome": "no_outside_callers", "context": false, "target": target})
         };
         let text = lines(&[rescue("h1"), edit("h1"), rescue("h2"), edit("other")]);

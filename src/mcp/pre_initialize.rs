@@ -1,10 +1,9 @@
 //! Messages that a host sends before `initialize`.
 //!
 //! `rmcp` accepts only `ping` before `initialize`. Any other message ends the
-//! handshake with an error, and the session ends. oh-my-pi 19.1 and later send
-//! a `server/discover` request before `initialize`, so `semctl mcp` never
-//! attached to them. The [`PreInitialize`] transport keeps such a session open
-//! until `initialize` arrives:
+//! handshake with an error, and the session ends. A host can send a request of
+//! its own first, such as `server/discover`. The [`PreInitialize`] transport
+//! keeps such a session open until `initialize` arrives:
 //!
 //! - A request other than `initialize` or `ping` gets a JSON-RPC "method not
 //!   found" error with the same `id`.

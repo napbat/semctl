@@ -1,0 +1,60 @@
+//! How the host of one MCP session shows the tools, as facts.
+//!
+//! The server reads these facts and never asks which host it serves. The host
+//! layer (`crate::host`) states them for each host that it knows.
+
+use super::profile::Profile;
+
+/// The facts of one session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Presentation {
+    /// The name of the host, for a person.
+    pub(crate) host: &'static str,
+    /// The tools that the session lists when neither the configuration file nor
+    /// a flag selects them.
+    pub(crate) profile: Profile,
+    /// How the host loads some schemas with the session when it defers the
+    /// others. `None` for a host that has no such choice.
+    pub(crate) preload: Option<Preload>,
+    /// Whether the host shows the server instructions once for each session.
+    /// Another host can put them before every tool description.
+    pub(crate) reads_instructions: bool,
+    /// How the host learns which parameter takes the directory that the agent
+    /// works in.
+    pub(crate) directory_mark: Option<DirectoryMark>,
+    /// Whether the host reads `notifications/semctl/sync_status`.
+    pub(crate) sync_events: bool,
+}
+
+/// How a host that defers tool schemas loads one of them with the session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Preload {
+    /// The `_meta` key of a tool whose schema loads with the session.
+    pub(crate) key: &'static str,
+    /// The tool of the host that loads another schema.
+    pub(crate) loader: &'static str,
+}
+
+/// A schema entry of the parameter that selects the checkout. The host then
+/// passes the directory that the agent works in when a call leaves the parameter
+/// out. Without it, a call answers for the directory in which the session
+/// started, also after the agent moved to another checkout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DirectoryMark {
+    pub(crate) key: &'static str,
+    pub(crate) value: &'static str,
+}
+
+impl Presentation {
+    /// A host that semctl does not know. It can send every schema with every
+    /// model request, so it gets the smallest tool set, and nothing that needs
+    /// support of the host.
+    pub(crate) const UNKNOWN: Self = Self {
+        host: "unknown host",
+        profile: Profile::Core,
+        preload: None,
+        reads_instructions: false,
+        directory_mark: None,
+        sync_events: false,
+    };
+}

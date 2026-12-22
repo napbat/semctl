@@ -20,6 +20,10 @@ The script checks these rules:
    exists, and no `thread_local!` exists in `src/`. An owner keeps such state
    and lends it. An atomic counter for unique names and a constant table stay
    permitted.
+7. Only the host layer (`src/host.rs`, `src/host/`) names a coding agent. The
+   rest of `src/`, with its comments, tests, and documents, and the skill work
+   for every host, so they use the facts that the host layer states. The rule
+   does not look for `Cursor`, which is also an ordinary word.
 
 `policy_allowlist.py` lists the violations that the tree had when a rule came
 in. A violation of the list does not fail the check; a new violation does. An
@@ -67,6 +71,17 @@ REQUIRED_LINTS: dict[str, dict[str, str]] = {
         "dbg_macro": "deny",
     },
 }
+# The only files of the product source that name a coding agent (rule 7).
+HOST_LAYER = ("src/host.rs", "src/host/")
+# The shared texts outside `SOURCE_DIRECTORY` that rule 7 reads.
+SHARED_TEXTS = ("plugins/semctx/skills/codebase-retrieval/SKILL.md",)
+# The names of coding agents. `CLAUDE.md` is the name of a file that several
+# agents read.
+HOST_NAME = re.compile(
+    r"claude(?!\.md)|codex|opencode|copilot|oh[ -]?my[ -]?pi|vs ?code|visual studio code"
+    r"|(?<![a-z])omp(?![a-z])",
+    re.IGNORECASE,
+)
 # The types that make a `static` hold mutable or lazily filled state (rule 6).
 STATEFUL_TYPES = frozenset({"Mutex", "RwLock", "OnceLock", "OnceCell", "RefCell", "Cell"})
 # One Rust token, or whitespace or a comment. A string prefix and a raw string
@@ -326,6 +341,19 @@ def check_global_state(path: str, tokens: list[Token], report: Report) -> None:
             f"{path}:{line}: `{kind}` keeps process-wide state; let an owner keep it and lend it")
 
 
+def check_host_names(path: str, text: str, report: Report) -> None:
+    """Rule 7 for one file."""
+    shared = path.startswith(SOURCE_DIRECTORY) and not path.startswith(HOST_LAYER)
+    if not shared and path not in SHARED_TEXTS:
+        return
+    for line, content in enumerate(text.splitlines(), start=1):
+        name = HOST_NAME.search(content)
+        if name:
+            report.violations.append(
+                f"{path}:{line}: names the host `{name.group()}`; state the fact in `src/host/` "
+                "and use the fact here")
+
+
 def stale_entries(report: Report) -> None:
     """Reports each allowlist entry that matched no violation."""
     for rule, entries in (
@@ -381,6 +409,14 @@ def self_test() -> int:
     state = [kind for _, kind in global_state(tokens)]
     if state != ["static OnceLock", "static mut", "thread_local!", "static RefCell"]:
         failures.append(f"the state check reported {state}")
+    hosts = Report()
+    planted = "// Claude Code\nlet omp_tools = 1;\nVsCode\n// compute, CLAUDE.md, a cursor\n"
+    check_host_names("src/planted.rs", planted, hosts)
+    check_host_names("src/host/planted.rs", planted, hosts)
+    check_host_names("README.md", planted, hosts)
+    if [text.split(": ")[0] for text in hosts.violations] != [
+            f"src/planted.rs:{line}" for line in (1, 2, 3)]:
+        failures.append(f"the host name check reported {hosts.violations}")
     sizes = Report()
     long_text = "x\n" * (MAX_LINES + 2)
     check_file_sizes({"long.rs": long_text, "listed.rs": long_text, "short.rs": "x\n"}, sizes,
@@ -406,6 +442,8 @@ def main(argv: list[str]) -> int:
         files = repository_files()
         sources = {path: (REPOSITORY_ROOT / path).read_text(encoding="utf-8")
                    for path in files if PurePosixPath(path).suffix == ".rs"}
+        documents = {path: (REPOSITORY_ROOT / path).read_text(encoding="utf-8")
+                     for path in files if PurePosixPath(path).suffix == ".md"}
         manifest = tomllib.loads((REPOSITORY_ROOT / "Cargo.toml").read_text(encoding="utf-8"))
     except (OSError, RuntimeError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
         print(f"policy check failed to start: {error}", file=sys.stderr)
@@ -422,6 +460,8 @@ def main(argv: list[str]) -> int:
         tokens = tokenize(text)
         check_reexports(path, tokens, report)
         check_global_state(path, tokens, report)
+    for path, text in (sources | documents).items():
+        check_host_names(path, text, report)
     stale_entries(report)
 
     if report.violations:

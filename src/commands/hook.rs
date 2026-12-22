@@ -1,14 +1,10 @@
-//! `semctl hook` — the binary side of the Claude Code and Codex CLI plugin hooks.
-//! Reads a hook event as JSON on stdin and emits shared instructions plus
-//! available repository context through `additionalContext`.
+//! `semctl hook` — the binary side of the lifecycle hooks of an agent host.
+//! Reads one event on stdin and gives the model shared instructions plus
+//! available repository context.
 //!
-//! Both hosts send the same `snake_case` payload. Every event's guidance goes
-//! only through `hookSpecificOutput.additionalContext`, the field each host adds
-//! to the model's context. Codex shows `systemMessage` to the user as a warning,
-//! so the hook never emits it. The main input difference is the per-turn id:
-//! Codex uses `turn_id`, while Claude uses `prompt_id`. The parser also accepts
-//! `PostCompact` for compatibility, while the packaged hooks use
-//! `SessionStart(source=compact)` as the shared boundary.
+//! `crate::host::lifecycle` turns the payload of a host into an [`event::Event`],
+//! and writes the answer. The handlers here know no host. The names below are
+//! those of the hook contract.
 //!
 //! - **`SessionStart`** — the server manual once per context segment, plus an
 //!   orientation: semctx is available, how to
@@ -19,8 +15,7 @@
 //!   prompts: search the repo's codebase and inject a compact candidate list
 //!   (path + line range + symbol + score), not full chunk bodies. Exact graph or
 //!   tool-shaped prompts are left for the model to route directly.
-//!   This event also restores the manual if startup was missed or a compatible
-//!   `PostCompact` event cleared its delivery state.
+//!   This event also restores the manual if startup was missed.
 //! - **`PreToolUse`** — broad built-in search can emit balanced guidance about
 //!   semctx's discovery strengths and valid local-tool cases. Semctx MCP calls
 //!   silently record compliance; immediate reminders cool, then a new prompt,
@@ -48,7 +43,6 @@ use std::time::Duration;
 
 use anyhow::Result;
 use clap::{Args, Subcommand};
-use serde::Deserialize;
 
 use crate::cli::Cli;
 use crate::client::{self, Client, api};
@@ -57,6 +51,7 @@ mod availability;
 mod checkout;
 mod edit_callers;
 mod escalation;
+pub(crate) mod event;
 mod instructions;
 // Reachable from the mcp steering-tests drift guard, which pins the nudge copy
 // to the live tool registry.
@@ -71,17 +66,20 @@ mod stats;
 mod subagent;
 mod trace;
 
+use event::Event;
 use message::Steer;
+use nudge::pretooluse_nudge;
 #[cfg(test)]
 use nudge::{advance, compliance_suppresses, finalize};
-use nudge::{is_semctx_tool_name, pretooluse_nudge};
 use runner::Handled;
-#[cfg(test)]
-use runner::{HookOutput, HookSpecific, hook_output};
 
 /// `semctl hook` with no subcommand answers one hook event on stdin.
 #[derive(Debug, Args)]
 pub struct HookArgs {
+    /// The id of the host that runs the hook, for a host that cannot put it in
+    /// the payload.
+    #[arg(long, value_name = "HOST")]
+    host: Option<String>,
     #[command(subcommand)]
     command: Option<HookCommand>,
 }
@@ -93,166 +91,23 @@ enum HookCommand {
     Stats(stats::StatsArgs),
 }
 
-/// OMP reports the mounted MCP identity. Missing fields retain legacy behavior.
-#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-enum OmpMcpTools {
-    Native,
-    Marketplace,
-    Unavailable,
-}
-
-/// The agent that a hook event comes from. OMP reports it for each event.
-#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-enum AgentKind {
-    Main,
-    Sub,
-    /// A kind that a later OMP adds. It must not fail the parse of the event.
-    #[serde(other)]
-    Other,
-}
-
-/// The subset of the hook stdin payload we use. Every field defaults, so the
-/// varying event shapes never fail the parse.
-///
-/// Claude Code sends these keys in **`snake_case`** (`hook_event_name`, `cwd`, …),
-/// so the struct is `snake_case` too: a `camelCase` `rename_all` would bind
-/// `hook_event_name` from a `hookEventName` key the real payload never contains,
-/// so dispatch saw `""` and the hook silently no-op'd. The `alias`es keep a
-/// camelCase host working too, belt-and-suspenders.
-#[derive(Debug, Default, Deserialize)]
-pub(super) struct HookInput {
-    #[serde(default, alias = "hookEventName")]
-    hook_event_name: String,
-    #[serde(default)]
-    prompt: String,
-    #[serde(default)]
-    cwd: String,
-    // Host-specific adapter identity. OMP also reports its live MCP namespace.
-    #[serde(default)]
-    host: String,
-    #[serde(default)]
-    omp_mcp_tools: Option<OmpMcpTools>,
-    // OMP: `sub` in a task subagent session. Claude Code and Codex report a
-    // subagent through `SubagentStart` only.
-    #[serde(default)]
-    agent_kind: Option<AgentKind>,
-    // PreToolUse: the tool being called and its arguments.
-    #[serde(default, alias = "toolName")]
-    tool_name: String,
-    #[serde(default, alias = "toolInput")]
-    tool_input: serde_json::Value,
-    // Session identity, for per-session nudge state and per-turn dedup.
-    #[serde(default, alias = "sessionId")]
-    session_id: String,
-    // Per-turn dedup id, kept as two distinct fields — Claude sends `prompt_id`,
-    // Codex sends `turn_id` — rather than serde-aliasing both onto one. A payload
-    // carrying BOTH keys would be a serde duplicate-field error that silently
-    // disables the hook; separate optional fields parse cleanly and `turn_key()`
-    // picks whichever is present.
-    #[serde(default, alias = "promptId")]
-    prompt_id: String,
-    #[serde(default, alias = "turnId")]
-    turn_id: String,
-    // SessionStart: Claude `startup` | `resume` | `clear` | `compact`; Codex sends
-    // `startup` | `resume` here and splits compaction into its own PostCompact.
-    #[serde(default)]
-    source: String,
-    // PostToolUseFailure: the error text of the failed tool call.
-    #[serde(default)]
-    error: String,
-}
-
-impl HookInput {
-    /// The per-turn dedup key. Claude sends `prompt_id`, Codex sends `turn_id`;
-    /// prefer `prompt_id` when present, else fall back to `turn_id`. Empty when a
-    /// host sends neither (the caller then stays silent — no half-working dedup).
-    fn turn_key(&self) -> &str {
-        if self.prompt_id.is_empty() {
-            &self.turn_id
-        } else {
-            &self.prompt_id
-        }
-    }
-
-    fn is_codex(&self) -> bool {
-        self.prompt_id.is_empty() && !self.turn_id.is_empty()
-    }
-
-    fn has_semctx_tools(&self) -> bool {
-        !self.host.eq_ignore_ascii_case("omp")
-            || self.omp_mcp_tools != Some(OmpMcpTools::Unavailable)
-    }
-
-    /// Whether the event comes from a subagent session. A subagent gets the
-    /// short steer of `SubagentStart`, not the server manual.
-    fn is_subagent(&self) -> bool {
-        self.agent_kind == Some(AgentKind::Sub)
-    }
-
-    /// The tools of this host's semctx MCP session. The packaged MCP config
-    /// starts `semctl mcp` with no `--profile` or `--tools` flag, so the
-    /// config file and the host's client default decide, as in the server.
-    fn steer(&self) -> Steer {
-        let style = self.tool_name_style();
-        // An unreadable config file leaves the client default, as in the
-        // server (see `crate::mcp::handler`).
-        let config = crate::config::load().map_or_else(
-            |_| crate::config::McpToolConfig::default(),
-            |config| config.mcp,
-        );
-        let selection = crate::mcp::profile::ToolSelection::resolve(
-            &config,
-            &crate::mcp::profile::McpToolFlags::default(),
-            Steer::client(style),
-        );
-        Steer::new(style, selection)
-    }
-
-    fn tool_name_style(&self) -> message::ToolNameStyle {
-        if self.host.eq_ignore_ascii_case("omp") {
-            match self.omp_mcp_tools {
-                Some(OmpMcpTools::Native) => message::ToolNameStyle::OmpNative,
-                _ => message::ToolNameStyle::OmpMarketplace,
-            }
-        } else if self.is_codex() {
-            message::ToolNameStyle::CodexPlugin
-        } else {
-            message::ToolNameStyle::ClaudePlugin
-        }
-    }
-}
-
 pub async fn run(args: HookArgs, cli: &Cli) -> Result<()> {
     match args.command {
         Some(HookCommand::Stats(args)) => stats::run(&args),
         None => {
-            runner::run(cli).await;
+            runner::run(cli, args.host.as_deref()).await;
             Ok(())
         }
     }
 }
 
-/// Whether an event starts a fresh nudge segment because the context genuinely
-/// shrank — accumulated drift pressure should then reset. The normal shared path
-/// is `SessionStart(source=clear|compact)`; `PostCompact` remains accepted for
-/// compatibility. `run` consults this for both; the unit test pins it so
-/// the dispatch can't silently stop resetting on either host (the JSON wiring
-/// guard in the tests can't see this side).
-fn resets_segment(event: &str, source: &str) -> bool {
-    event == "PostCompact" || (event == "SessionStart" && matches!(source, "clear" | "compact"))
-}
-
 /// Per-prompt retrieval: run generic candidate search only for fuzzy discovery
 /// prompts. Direct graph/tool requests and prompts that can rely on supplied
 /// context remain model-routed, avoiding a generic search before a precise call.
-async fn user_prompt_context(cli: &Cli, input: &HookInput) -> Option<String> {
-    if !input.has_semctx_tools() {
-        return None;
-    }
+async fn user_prompt_context(cli: &Cli, event: &Event, prompt: &str) -> Option<String> {
+    event.calls.as_ref()?;
     let top_k = prompt_top_k(env_parse("SEMCTX_HOOK_TOP_K"))?;
-    let prompt = input.prompt.trim();
+    let prompt = prompt.trim();
     // A global UserPromptSubmit hook fires on every message. Keep this path
     // high-precision: the skill and MCP metadata route exact operations, while
     // automatic retrieval is reserved for fuzzy code-navigation intent.
@@ -260,7 +115,7 @@ async fn user_prompt_context(cli: &Cli, input: &HookInput) -> Option<String> {
         return None;
     }
 
-    let (client, codebase) = connect(cli, &input.cwd).await?;
+    let (client, codebase) = connect(cli, &event.cwd).await?;
     let body = api::SearchRequestBody {
         query: prompt,
         top_k,
@@ -275,10 +130,9 @@ async fn user_prompt_context(cli: &Cli, input: &HookInput) -> Option<String> {
     };
     // The client keeps no record of partial graph answers here, so the hook
     // shows none. Its stdout is the JSON context of the model, and a hook
-    // writes nothing to stderr (see `init_tracing`): the OMP adapter drops
-    // that stream, and Claude Code and Codex do not give it to the model. The
-    // hits are only candidates. The tool that the agent calls next reports a
-    // partial answer in its own result.
+    // writes nothing to stderr (see `init_tracing`), because a host does not
+    // give that stream to the model. The hits are only candidates. The tool
+    // that the agent calls next reports a partial answer in its own result.
     let search = async {
         let hits: Vec<api::SearchHit> = client.post("/v1/search", &body).await.ok()?;
         let hits = std::sync::Arc::new(hits);
@@ -461,28 +315,21 @@ const FORCE_UPDATE_NOTICE_VERSION: Option<&str> = None;
 /// one-shot update instruction. The two checks are independent and concurrent:
 /// an unindexed/logged-out repo can still report a CLI update, and a slow update
 /// endpoint cannot delay the existing orientation path.
-async fn session_start_context(
-    cli: &Cli,
-    input: &HookInput,
-    store: &state::Store,
-) -> Option<String> {
-    if !input.has_semctx_tools() {
-        return None;
-    }
+async fn session_start_context(cli: &Cli, event: &Event, store: &state::Store) -> Option<String> {
+    let steer = event.steer(event.calls.as_ref()?);
     let (orientation, update) = tokio::join!(
-        session_orientation_context(cli, input),
-        session_update_context(cli, input, store)
+        session_orientation_context(cli, &event.cwd, &steer),
+        session_update_context(cli, &event.session, store)
     );
     combine_context(orientation, update)
 }
 
 /// One-shot orientation: advertise semctx's discovery domain and the accepted
 /// current/alternate checkout selectors, or require opt-in for an unindexed repo.
-async fn session_orientation_context(cli: &Cli, input: &HookInput) -> Option<String> {
-    let steer = input.steer();
-    match resolve_connection(cli, &input.cwd).await? {
-        HookConnection::Indexed(_, _) => Some(indexed_orientation(&steer)),
-        HookConnection::Unindexed(dir) => Some(unindexed_notice(&dir, &steer)),
+async fn session_orientation_context(cli: &Cli, cwd: &str, steer: &Steer) -> Option<String> {
+    match resolve_connection(cli, cwd).await? {
+        HookConnection::Indexed(_, _) => Some(indexed_orientation(steer)),
+        HookConnection::Unindexed(dir) => Some(unindexed_notice(&dir, steer)),
     }
 }
 
@@ -511,7 +358,7 @@ fn indexed_orientation(steer: &Steer) -> String {
          root. {routing}Local Read and Grep show the current bytes of a known path. Omit \
          `codebase` for this checkout; for another, pass its immutable codebase ID or local \
          directory path. {} See the codebase-retrieval skill.",
-        message::WORKTREE_NOTE
+        steer.call_note()
     )
 }
 
@@ -534,25 +381,19 @@ fn unindexed_notice(dir: &std::path::Path, steer: &Steer) -> String {
 /// Successful "already current" results are cached too, so repeated `SessionStart`
 /// events add neither network traffic nor model context. Lookup failures stay
 /// uncached and silent.
-async fn session_update_context(
-    cli: &Cli,
-    input: &HookInput,
-    store: &state::Store,
-) -> Option<String> {
+async fn session_update_context(cli: &Cli, session: &str, store: &state::Store) -> Option<String> {
     if let Some(version) = FORCE_UPDATE_NOTICE_VERSION {
         return Some(update_notice(version));
     }
 
-    if input.session_id.is_empty()
-        || std::env::var("SEMCTX_HOOK_UPDATE_CHECK").as_deref() == Ok("0")
-    {
+    if session.is_empty() || std::env::var("SEMCTX_HOOK_UPDATE_CHECK").as_deref() == Ok("0") {
         return None;
     }
 
     // SessionStart is normally serial, but use the same best-effort lock as
     // PreToolUse so parallel resume/startup events cannot both emit.
-    let _lock = store.try_lock(&input.session_id)?;
-    let mut state = store.load(&input.session_id);
+    let _lock = store.try_lock(session)?;
+    let mut state = store.load(session);
     if state.update_notice_emitted {
         return None;
     }
@@ -561,7 +402,7 @@ async fn session_update_context(
     if update_cache_is_fresh(&state, now) {
         let notice = take_update_notice(&mut state);
         if notice.is_some() {
-            store.save(&input.session_id, &state);
+            store.save(session, &state);
         }
         return notice;
     }
@@ -588,7 +429,7 @@ async fn session_update_context(
     state.update_checked_at = now.max(1);
     state.update_latest_version = latest.unwrap_or_default();
     let notice = take_update_notice(&mut state);
-    store.save(&input.session_id, &state);
+    store.save(session, &state);
     notice
 }
 
@@ -705,7 +546,7 @@ fn env_parse<T: FromStr>(key: &str) -> Option<T> {
 
 /// Opt-in diagnostics to stderr, compiled in **only** with the `hook-debug`
 /// cargo feature — so release builds get the no-op below and there is no runtime
-/// switch that could accidentally surface internal detail onto a Claude Code
+/// switch that could accidentally surface internal detail onto an agent
 /// session. The enabled variant uses a non-panicking write so a broken stderr
 /// pipe can't break the session.
 #[cfg(feature = "hook-debug")]

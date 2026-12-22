@@ -1,10 +1,9 @@
 //! `PreToolUse`: the routing reminder after broad built-in searches, and the
 //! silent compliance record of semctx MCP calls.
 
+use super::event::{Event, SearchKind, ToolUse};
 use super::scope::{SearchScope, search_scope};
-use super::{
-    HookInput, Steer, availability, debug, env_parse, escalation, message, sniffer, state, trace,
-};
+use super::{Steer, availability, debug, env_parse, escalation, message, sniffer, state, trace};
 use crate::cli::Cli;
 
 /// `PreToolUse`: record semctx compliance silently, or emit balanced routing
@@ -13,24 +12,23 @@ use crate::cli::Cli;
 /// broad-search streak re-arms them. Emissions remain deduped and availability-gated.
 pub(super) async fn pretooluse_nudge(
     cli: &Cli,
-    input: &HookInput,
+    event: &Event,
+    tool: &ToolUse,
 ) -> (Option<String>, trace::Outcome) {
     use trace::Outcome;
 
     if std::env::var_os("SEMCTX_NUDGE_DISABLE").is_some() {
         return (None, Outcome::Disabled);
     }
-    // Need both identity fields: `session_id` keys the per-session state, the
-    // per-turn key (`turn_key`) keys the dedup — without it, parallel searches in
-    // one turn could each nudge. Both are standard PreToolUse fields (Claude
-    // `prompt_id`, Codex `turn_id`); if a host omits either, stay silent
-    // (never-break, no half-working dedup). Gets its own debug line — the
-    // likeliest host-compatibility gap.
-    let turn = input.turn_key();
-    if input.session_id.is_empty() || turn.is_empty() {
+    // Need both identity fields: the session keys the per-session state, and the
+    // turn keys the dedup — without it, parallel searches in one turn could each
+    // nudge. If a host omits either, stay silent (never-break, no half-working
+    // dedup). Gets its own debug line — the likeliest host-compatibility gap.
+    let (session, turn) = (event.session.as_str(), event.turn.as_str());
+    if session.is_empty() || turn.is_empty() {
         debug(format_args!(
-            "PreToolUse: missing identity (session_id={}, turn_key={}) — silent",
-            !input.session_id.is_empty(),
+            "PreToolUse: missing identity (session={}, turn={}) — silent",
+            !session.is_empty(),
             !turn.is_empty()
         ));
         return (None, Outcome::MissingIdentity);
@@ -38,31 +36,33 @@ pub(super) async fn pretooluse_nudge(
 
     // The compliance matcher has a state-only fast path: no availability probe,
     // message, or recursive nudge. A later broad-search streak re-arms guidance.
-    if is_semctx_tool_name(&input.tool_name) {
-        record_semctx_compliance(&input.session_id, turn);
+    let semctx = match tool {
+        ToolUse::Semctx => true,
+        ToolUse::Shell { command, .. } => sniffer::runs_semctx_tool(command),
+        _ => false,
+    };
+    if semctx {
+        record_semctx_compliance(session, turn);
         return (None, Outcome::SemctxUse);
     }
-    if !input.has_semctx_tools() {
+    let Some(calls) = &event.calls else {
         return (None, Outcome::Unavailable);
-    }
+    };
 
     // Eligibility — local, no network. Non-search calls bail here cheaply.
-    let Some(call) = sniffer::eligible_search(&input.tool_name, &input.tool_input) else {
+    let Some(call) = sniffer::eligible_search(tool) else {
         debug(format_args!(
             "PreToolUse {}: not an eligible search",
-            input.tool_name
+            event.tool
         ));
         return (None, Outcome::NotSearch);
     };
-    debug(format_args!(
-        "PreToolUse {}: eligible search",
-        input.tool_name
-    ));
+    debug(format_args!("PreToolUse {}: eligible search", event.tool));
 
     // Scope needs cwd/repo awareness, so keep the sniffer pure and decide here.
     // Known single-file work is a valid local operation and must not build drift
     // pressure; provably outside-repo searches are unrelated to this index.
-    match search_scope(&input.tool_name, &input.tool_input, &input.cwd) {
+    match search_scope(tool, &event.cwd) {
         SearchScope::SingleFile => {
             debug(format_args!("nudge: single-file target — silent"));
             return (None, Outcome::SingleFile);
@@ -77,16 +77,16 @@ pub(super) async fn pretooluse_nudge(
     // Critical section under the per-session lock: read → decide → write.
     // Contended (parallel tool calls) → skip; the holder handles the nudge.
     let store = state::Store::default_store();
-    let Some(_lock) = store.try_lock(&input.session_id) else {
+    let Some(_lock) = store.try_lock(session) else {
         debug(format_args!("nudge: session lock contended — skip"));
         return (None, Outcome::LockContended);
     };
 
-    if compliance_suppresses(&store, &input.session_id, turn, load_compliance_rearm()) {
+    if compliance_suppresses(&store, session, turn, load_compliance_rearm()) {
         return (None, Outcome::ComplianceCooled);
     }
     // advance() logs its own specific silence reason (dedup / grace / cooldown / cap).
-    let Some((mut st, tier)) = advance(&store, &input.session_id, turn, &load_thresholds()) else {
+    let Some((mut st, tier)) = advance(&store, session, turn, &load_thresholds()) else {
         return (None, Outcome::Counted);
     };
     debug(format_args!(
@@ -97,17 +97,17 @@ pub(super) async fn pretooluse_nudge(
     // Availability last (it may touch the network) — TTL-cached, strict:
     // logged out / not indexed / server down → silent. Updates the cache fields
     // on `st`, which `finalize` then persists regardless of the verdict.
-    let available = availability::is_available_cached(cli, &input.cwd, &mut st).await;
+    let available = availability::is_available_cached(cli, &event.cwd, &mut st).await;
     let (message, st) = finalize(
         st,
         tier,
-        &input.steer(),
+        &event.steer(calls),
         call.kind,
         call.pattern,
         turn,
         available,
     );
-    store.save(&input.session_id, &st);
+    store.save(session, &st);
     let outcome = match (&message, available) {
         (Some(_), _) => Outcome::Nudged,
         (None, true) => Outcome::NoVisibleTool,
@@ -115,18 +115,6 @@ pub(super) async fn pretooluse_nudge(
     };
     debug(format_args!("nudge: {tier:?} → {outcome:?}"));
     (message, outcome)
-}
-
-const SEMCTX_CODEX_TOOL_PREFIX: &str = "mcp__semctx__";
-const SEMCTX_CLAUDE_PLUGIN_TOOL_PREFIX: &str = "mcp__plugin_semctx_semctx__";
-const SEMCTX_OMP_TOOL_PREFIX: &str = "mcp__semctx_semctx_";
-const SEMCTX_OMP_NATIVE_TOOL_PREFIX: &str = "mcp__semctx_";
-
-pub(super) fn is_semctx_tool_name(tool_name: &str) -> bool {
-    tool_name.starts_with(SEMCTX_CODEX_TOOL_PREFIX)
-        || tool_name.starts_with(SEMCTX_CLAUDE_PLUGIN_TOOL_PREFIX)
-        || tool_name.starts_with(SEMCTX_OMP_TOOL_PREFIX)
-        || tool_name.starts_with(SEMCTX_OMP_NATIVE_TOOL_PREFIX)
 }
 
 fn record_semctx_compliance(session_id: &str, prompt_id: &str) {
@@ -183,7 +171,7 @@ pub(super) fn finalize(
     mut st: state::NudgeState,
     tier: escalation::Tier,
     steer: &Steer,
-    kind: message::SearchKind,
+    kind: SearchKind,
     pattern: Option<&str>,
     prompt_id: &str,
     available: bool,

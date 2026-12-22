@@ -614,7 +614,7 @@ describe("native overview popup", () => {
 		await settle();
 		h.overview.observe({ type: "tool_call", toolName: "mcp__other_trace", toolCallId: "not-semctx" }, h.ctx);
 		expect(nodes(h.views[0].describe(native)).filter(node => node.p?.role === "semctl.live.traffic")).toEqual([]);
-		h.overview.observe({ type: "tool_call", toolName: "write", input: { path: "xd://mcp__semctx_call_graph" }, toolCallId: "call" }, h.ctx);
+		h.overview.observe({ type: "tool_call", toolName: "mcp__semctx_call_graph", input: {}, toolCallId: "call" }, h.ctx);
 		expect(nodes(h.views[0].describe(native)).some(node => node.p?.title?.includes("call_graph"))).toBe(true);
 		h.overview.observe({ type: "tool_result", toolCallId: "other" }, h.ctx);
 		expect(nodes(h.views[0].describe(native)).some(node => node.p?.title?.includes("call_graph"))).toBe(true);
@@ -670,8 +670,7 @@ describe("native overview popup", () => {
 		h.overview.observe({ type: "tool_result", toolCallId: "unscoped" }, h.ctx);
 		h.overview.observe({ type: "tool_call", toolName: "mcp__semctx_trace", input: { symbol: "run", codebase: "foreign" }, toolCallId: "foreign" }, h.ctx);
 		expect(highlighted()).toBe(false);
-		h.overview.observe({ type: "tool_call", toolName: "write", input: { path: "xd://mcp__semctx_trace",
-			content: JSON.stringify({ symbol: "run", codebase: "current" }) }, toolCallId: "matched" }, h.ctx);
+		h.overview.observe({ type: "tool_call", toolName: "mcp__semctx_trace", input: { symbol: "run", codebase: "current" }, toolCallId: "matched" }, h.ctx);
 		expect(highlighted()).toBe(true);
 		h.overview.observe({ type: "tool_result", toolCallId: "foreign" }, h.ctx);
 		expect(highlighted()).toBe(true);

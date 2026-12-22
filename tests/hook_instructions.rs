@@ -9,7 +9,11 @@ use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
-const SERVER_INSTRUCTIONS: &str = include_str!("../src/mcp/docs/instructions/server.md");
+/// The first line of the manual. The rest depends on the tools of the session.
+fn manual_lead() -> &'static str {
+    let manual = include_str!("../src/mcp/docs/instructions/server.md");
+    manual.lines().next().expect("the manual has a first line")
+}
 
 async fn hook(directory: &Path, session: &str, event: &str, source: &str) -> Option<String> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_semctl"))
@@ -75,7 +79,7 @@ async fn assert_manual_copies(
         context
             .as_deref()
             .unwrap_or_default()
-            .matches(SERVER_INSTRUCTIONS)
+            .matches(manual_lead())
             .count(),
         expected,
         "{event} ({source}) must deliver the expected number of manual copies"
@@ -110,10 +114,6 @@ async fn context_resets_restore_the_manual_once() {
         assert_manual_copies(directory, "session", "SessionStart", source, 1).await;
         assert_manual_copies(directory, "session", "UserPromptSubmit", "", 0).await;
     }
-    assert_eq!(hook(directory, "session", "PostCompact", "").await, None);
-    assert_eq!(hook(directory, "session", "PreToolUse", "").await, None);
-    assert_manual_copies(directory, "session", "UserPromptSubmit", "", 1).await;
-    assert_manual_copies(directory, "session", "UserPromptSubmit", "", 0).await;
 }
 
 #[tokio::test]

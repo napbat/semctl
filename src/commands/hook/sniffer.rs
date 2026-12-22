@@ -1,9 +1,9 @@
-//! Decide whether a `PreToolUse` call is a "built-in search" the nudge should
-//! react to, and of what kind: the first-class `Grep` / `Glob` tools, or a
-//! `Bash` / `PowerShell` command that shells out to a search binary.
+//! Decide whether a tool call is a "built-in search" the nudge should react to,
+//! and of what kind: a search tool of the host, or a shell command that runs a
+//! search binary. A shell command can also run a semctx tool.
 //!
 //! The **kind** (content vs filename) drives the message: nudging a filename
-//! enumeration (`Glob`, `find`, `fd`, `Get-ChildItem -Recurse`) toward a content
+//! enumeration (`find`, `fd`, `Get-ChildItem -Recurse`) toward a content
 //! search tool like `grep` is actively wrong advice, so those route to the
 //! file-listing tools instead.
 //!
@@ -14,67 +14,37 @@
 //! a quoted string are out of scope (and may false-positive on the last). Those
 //! misses are asserted in the tests so the boundary is explicit, not silent.
 
-use serde_json::Value;
-
-use super::message::SearchKind;
-
-/// The tool names `eligible_search` handles. The `hooks.json` `PreToolUse` matcher
-/// must list exactly these — a drift guard in `hook.rs` asserts the two stay in
-/// lockstep so adding a tool here (or there) can't silently half-wire the nudge.
-pub const HANDLED_TOOLS: &[&str] = &["Grep", "Glob", "Bash", "PowerShell"];
+use super::event::{SearchKind, Shell, ToolUse, names_semctx_tool};
+use crate::host::mcp_config::SERVER_NAME;
 
 /// An eligible built-in search, with its kind and a best-effort pattern for
-/// message tailoring (`Grep`/`Glob` expose it directly; shell commands don't).
-/// Borrows from the `tool_input` it was read out of — no allocation.
+/// message tailoring. A shell command gives no pattern.
 pub struct SearchCall<'a> {
     pub kind: SearchKind,
     pub pattern: Option<&'a str>,
 }
 
-/// `Some` when `tool_name` + `tool_input` is a search we should consider
-/// nudging on, `None` otherwise. Pure and network-free — safe to run on every
-/// `PreToolUse` before any state or availability work.
-pub fn eligible_search<'a>(tool_name: &str, tool_input: &'a Value) -> Option<SearchCall<'a>> {
-    // Gate on the advertised set first, so HANDLED_TOOLS is the single source of
-    // truth the hooks.json matcher is checked against (and can't silently drift
-    // from the arms below).
-    if !HANDLED_TOOLS.contains(&tool_name) {
-        return None;
-    }
-    match tool_name {
-        // Grep/Glob require a non-empty pattern; a malformed call with no pattern
-        // is not a real search and must not count toward escalation.
-        "Grep" => str_field(tool_input, "pattern")
-            .filter(|p| !p.is_empty())
-            .map(|p| SearchCall {
-                kind: SearchKind::Content,
-                pattern: Some(p),
-            }),
-        "Glob" => str_field(tool_input, "pattern")
-            .filter(|p| !p.is_empty())
-            .map(|p| SearchCall {
-                kind: SearchKind::Filename,
-                pattern: Some(p),
-            }),
-        "Bash" => {
-            let cmd = str_field(tool_input, "command")?;
-            // Codex names its shell tool `Bash` on every OS, but on Windows runs
-            // commands through PowerShell — so a PowerShell-idiom search
-            // (`Select-String`, `findstr`, `Get-ChildItem -Recurse`) arrives here,
-            // not under `PowerShell`. Try the bash heuristic first, then fall back
-            // to the PowerShell one so those don't slip past. Additive: real Unix
-            // bash searches match first, and cross-platform names (`grep`/`rg`)
-            // are already caught on the bash pass.
-            bash_search_kind(cmd)
-                .or_else(|| powershell_search_kind(cmd))
-                .map(|kind| SearchCall {
-                    kind,
-                    pattern: None,
-                })
-        }
-        "PowerShell" => {
-            let cmd = str_field(tool_input, "command")?;
-            powershell_search_kind(cmd).map(|kind| SearchCall {
+/// `Some` when `tool` is a search we should consider nudging on. Pure and
+/// network-free — safe to run on every tool call before any state or
+/// availability work.
+pub fn eligible_search(tool: &ToolUse) -> Option<SearchCall<'_>> {
+    match tool {
+        ToolUse::Search(search) => Some(SearchCall {
+            kind: search.kind,
+            pattern: Some(&search.pattern),
+        }),
+        ToolUse::Shell { command, shell } => {
+            // The platform shell is PowerShell on Windows, so a PowerShell-idiom
+            // search (`Select-String`, `findstr`, `Get-ChildItem -Recurse`) can
+            // arrive as a command of the platform shell. Real Unix searches match
+            // first, and `grep` and `rg` match on the first pass on every platform.
+            let kind = match shell {
+                Shell::Platform => {
+                    bash_search_kind(command).or_else(|| powershell_search_kind(command))
+                }
+                Shell::PowerShell => powershell_search_kind(command),
+            };
+            kind.map(|kind| SearchCall {
                 kind,
                 pattern: None,
             })
@@ -83,8 +53,28 @@ pub fn eligible_search<'a>(tool_name: &str, tool_input: &'a Value) -> Option<Sea
     }
 }
 
-fn str_field<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
-    v.get(key).and_then(Value::as_str)
+/// The subcommands of `semctl` that answer a question about a codebase.
+const QUERY_COMMANDS: &[&str] = &["search", "graph", "files", "inspect", "edit"];
+
+/// Whether a shell command runs a semctx tool. A host can offer the MCP tools as
+/// commands: one command for the server with a subcommand for each tool, or one
+/// command for each tool. An agent can also run `semctl` itself.
+pub(super) fn runs_semctx_tool(command: &str) -> bool {
+    split_pipeline(command).into_iter().any(|segment| {
+        let mut words = segment
+            .split_whitespace()
+            .skip_while(|word| is_env_assignment(word));
+        let Some(program) = words.next().map(basename) else {
+            return false;
+        };
+        if names_semctx_tool(program) {
+            return true;
+        }
+        words.next().is_some_and(|word| {
+            (program.contains(SERVER_NAME) && crate::mcp::registry::spec(word).is_some())
+                || (program == "semctl" && QUERY_COMMANDS.contains(&word))
+        })
+    })
 }
 
 /// Content-search binaries an agent shells out to in Bash.
@@ -251,56 +241,64 @@ fn has_recurse_flag(segment: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
-    fn kind(tool: &str, input: &serde_json::Value) -> Option<SearchKind> {
-        eligible_search(tool, input).map(|c| c.kind)
+    fn kind(command: &str, shell: Shell) -> Option<SearchKind> {
+        let tool = ToolUse::Shell {
+            command: command.into(),
+            shell,
+        };
+        eligible_search(&tool).map(|call| call.kind)
     }
     fn bash(cmd: &str) -> Option<SearchKind> {
-        kind("Bash", &json!({ "command": cmd }))
+        kind(cmd, Shell::Platform)
     }
     fn pwsh(cmd: &str) -> Option<SearchKind> {
-        kind("PowerShell", &json!({ "command": cmd }))
+        kind(cmd, Shell::PowerShell)
     }
 
     #[test]
-    fn first_class_tools_and_their_kinds() {
+    fn a_search_tool_gives_its_kind_and_pattern_and_other_tools_are_no_search() {
+        let search = ToolUse::Search(crate::commands::hook::event::Search {
+            kind: SearchKind::Filename,
+            pattern: "*.rs".into(),
+            path: None,
+        });
+        let call = eligible_search(&search).expect("a search");
         assert_eq!(
-            kind("Grep", &json!({ "pattern": "foo" })),
-            Some(SearchKind::Content)
+            (call.kind, call.pattern),
+            (SearchKind::Filename, Some("*.rs"))
         );
-        assert_eq!(
-            kind("Glob", &json!({ "pattern": "**/*.rs" })),
-            Some(SearchKind::Filename)
-        );
-        assert_eq!(kind("Read", &json!({ "file_path": "a" })), None);
-        assert_eq!(kind("Edit", &json!({})), None);
+        for tool in [
+            ToolUse::Semctx,
+            ToolUse::File("a.rs".into()),
+            ToolUse::Edit(Vec::new()),
+            ToolUse::Other,
+        ] {
+            assert!(eligible_search(&tool).is_none(), "{tool:?}");
+        }
     }
 
     #[test]
-    fn grep_glob_without_a_pattern_are_not_eligible() {
-        // A malformed first-class search with no/empty pattern must not count.
-        assert_eq!(kind("Grep", &json!({})), None);
-        assert_eq!(kind("Grep", &json!({ "pattern": "" })), None);
-        assert_eq!(kind("Glob", &json!({})), None);
-    }
-
-    #[test]
-    fn every_handled_tool_is_actually_recognized() {
-        // Keeps HANDLED_TOOLS honest against eligible_search's arms (and thus
-        // against the hooks.json matcher the wiring guard checks).
-        assert!(eligible_search("Grep", &json!({ "pattern": "x" })).is_some());
-        assert!(eligible_search("Glob", &json!({ "pattern": "*.rs" })).is_some());
-        assert!(eligible_search("Bash", &json!({ "command": "grep x" })).is_some());
-        assert!(eligible_search("PowerShell", &json!({ "command": "sls x" })).is_some());
-        assert_eq!(HANDLED_TOOLS, &["Grep", "Glob", "Bash", "PowerShell"]);
-    }
-
-    #[test]
-    fn grep_pattern_is_captured_for_tailoring() {
-        let input = json!({ "pattern": "parse_config" });
-        let call = eligible_search("Grep", &input).unwrap();
-        assert_eq!(call.pattern, Some("parse_config"));
+    fn a_shell_command_that_runs_a_semctx_tool_is_recognized() {
+        for command in [
+            "mcp-semctx_semctx who_calls foo",
+            "mcp-semctx who_calls foo | grep bar",
+            "cd ../other && mcp__semctx_semctx_find_definition foo",
+            "FOO=1 semctl search 'how does retry work'",
+            "/home/me/.cargo/bin/semctl graph callers foo",
+        ] {
+            assert!(runs_semctx_tool(command), "{command}");
+        }
+        for command in [
+            "rg who_calls .",
+            "cd semctx && rg who_calls",
+            "semctl --version",
+            "semctl daemon status",
+            "mcp-other who_calls foo",
+            "echo semctx who_calls",
+        ] {
+            assert!(!runs_semctx_tool(command), "{command}");
+        }
     }
 
     #[test]
@@ -316,8 +314,8 @@ mod tests {
         assert_eq!(bash("/usr/bin/grep foo"), Some(SearchKind::Content)); // absolute path
         assert_eq!(bash("rg.exe foo"), Some(SearchKind::Content)); // .exe stripped
         // The bash heuristic is case-sensitive (Unix): `RG.EXE`→`RG` ≠ `rg`. But
-        // the PowerShell fallback (Codex runs PowerShell under its `Bash` tool on
-        // Windows) lowercases, so an all-caps `RG.EXE` is still caught as a search.
+        // the PowerShell fallback lowercases, so an all-caps `RG.EXE` is still
+        // caught as a search.
         assert_eq!(bash("RG.EXE foo"), Some(SearchKind::Content));
         // filename enumeration
         assert_eq!(bash("find . -name '*.rs'"), Some(SearchKind::Filename));
@@ -358,11 +356,10 @@ mod tests {
         }
     }
 
-    // Codex's shell tool is always `Bash`, but on Windows it runs PowerShell, so
-    // PowerShell-idiom searches arrive under the `Bash` tool and must still nudge
-    // (the Bash arm falls back to the PowerShell heuristic).
+    // The platform shell runs PowerShell on Windows, so PowerShell-idiom searches
+    // must still nudge there.
     #[test]
-    fn codex_windows_powershell_search_under_bash_tool() {
+    fn powershell_searches_in_the_platform_shell_are_eligible() {
         assert_eq!(bash("Select-String foo *.rs"), Some(SearchKind::Content));
         assert_eq!(bash("findstr foo file.txt"), Some(SearchKind::Content));
         assert_eq!(bash("sls needle"), Some(SearchKind::Content));
