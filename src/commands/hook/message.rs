@@ -36,11 +36,6 @@ pub enum ToolNameStyle {
     /// OMP namespaces a marketplace server as `semctx:semctx`, which its tool
     /// bridge sanitizes to `mcp__semctx_semctx_<tool>`.
     OmpMarketplace,
-    /// OMP presents a large native package server as one bash command with a
-    /// subcommand for each tool: `mcp-semctx <tool>`.
-    OmpNativeCommand,
-    /// The same for a marketplace server: `mcp-semctx_semctx <tool>`.
-    OmpMarketplaceCommand,
 }
 
 impl ToolNameStyle {
@@ -50,14 +45,16 @@ impl ToolNameStyle {
             Self::ClaudePlugin => "mcp__plugin_semctx_semctx__",
             Self::OmpNative => "mcp__semctx_",
             Self::OmpMarketplace => "mcp__semctx_semctx_",
-            Self::OmpNativeCommand => "mcp-semctx ",
-            Self::OmpMarketplaceCommand => "mcp-semctx_semctx ",
         }
     }
 }
 
 use crate::mcp::profile::{McpClient, ToolSelection};
 use crate::mcp::steering::join_clauses;
+
+/// How an agent reaches a linked worktree of the indexed repository.
+pub(super) const WORKTREE_NOTE: &str =
+    "A linked Git worktree of this repository is covered too: pass its path as `codebase`.";
 
 /// How the copy names semctx tools for one host session: the host prefix and
 /// the tools that the session lists.
@@ -84,26 +81,7 @@ impl Steer {
         match style {
             ToolNameStyle::CodexPlugin => McpClient::Codex,
             ToolNameStyle::ClaudePlugin => McpClient::ClaudeCode,
-            ToolNameStyle::OmpNative
-            | ToolNameStyle::OmpMarketplace
-            | ToolNameStyle::OmpNativeCommand
-            | ToolNameStyle::OmpMarketplaceCommand => McpClient::Omp,
-        }
-    }
-
-    /// How the agent of this host reaches a linked worktree of the indexed
-    /// repository, and how it calls the tools when they are bash commands.
-    pub(crate) fn worktree_note(&self) -> String {
-        match self.style {
-            ToolNameStyle::OmpNativeCommand | ToolNameStyle::OmpMarketplaceCommand => format!(
-                "Run these tools in bash as `{}<tool>`; `--help` after the tool lists its \
-                 arguments. A linked Git worktree of this repository is covered too: run the \
-                 command after `cd` into the worktree.",
-                self.style.prefix()
-            ),
-            _ => "A linked Git worktree of this repository is covered too: pass its path as \
-                  `codebase`."
-                .to_string(),
+            ToolNameStyle::OmpNative | ToolNameStyle::OmpMarketplace => McpClient::Omp,
         }
     }
 

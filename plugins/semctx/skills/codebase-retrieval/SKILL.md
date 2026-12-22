@@ -62,8 +62,7 @@ for the rest of the MCP session. A previously indexed repo already has consent
 for retrieval and watcher activation, so use it without asking again; that consent
 does not authorize edits outside the user's requested repository set. A linked
 Git worktree of an indexed repo has the same consent: pass its path, and the
-first use indexes it in the background. In Oh My Pi, run the tool in bash from
-the worktree directory; the path is passed for you. Only when a
+first use indexes it in the background. Only when a
 repo has never been indexed should you tell the user and call `index_codebase`
 after explicit opt-in. That first-ever index runs in the background:
 `index_codebase` returns at once and never waits for embedding. Retrieval,

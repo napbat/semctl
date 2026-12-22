@@ -44,7 +44,7 @@ const host: NativeHost = {
 	wrap: text => text.split("\n"),
 };
 
-function makeHarness(invoker: HookInvoker, tools = ["mcp__semctx_semctx_search_codebase"], ompVersion?: string) {
+function makeHarness(invoker: HookInvoker, tools = ["mcp__semctx_semctx_search_codebase"]) {
 	const handlers = new Map<string, Handler[]>();
 	const sent: Array<{
 		message: Record<string, unknown>;
@@ -74,7 +74,7 @@ function makeHarness(invoker: HookInvoker, tools = ["mcp__semctx_semctx_search_c
 		clearTimer: () => {},
 	};
 
-	createSemctxExtension(host, invoker, undefined, ompVersion)(pi);
+	createSemctxExtension(host, invoker)(pi);
 
 	const emit = async (event: string, payload: Record<string, unknown> = {}) => {
 		let result: unknown;
@@ -118,30 +118,6 @@ describe("semctx OMP extension", () => {
 				expected, expected, expected,
 			]);
 			expect(harness.sent.at(-1)?.message.content).toBe(expected);
-		}
-	});
-
-	test("reports tool commands only when OMP presents the server as one bash command", async () => {
-		const mounted = (prefix: string, count: number) => [
-			`${prefix}search_codebase`,
-			...Array.from({ length: count - 1 }, (_, index) => `${prefix}tool_${index}`),
-		];
-		for (const [version, tools, expected] of [
-			["19.8.2", mounted("mcp__semctx_semctx_", 13), true],
-			["19.10.0", mounted("mcp__semctx_", 13), true],
-			["20.0.0", mounted("mcp__semctx_semctx_", 40), true],
-			["19.8.2", mounted("mcp__semctx_semctx_", 12), undefined],
-			["19.8.1", mounted("mcp__semctx_semctx_", 40), undefined],
-			["18.22.0", mounted("mcp__semctx_semctx_", 40), undefined],
-			["", mounted("mcp__semctx_semctx_", 40), undefined],
-		] as const) {
-			const invoker = new FakeInvoker(() => undefined);
-			await makeHarness(invoker, [...tools], version).emit("session_start");
-			expect([version, tools.length, invoker.calls.at(-1)?.input.omp_tool_commands]).toEqual([
-				version,
-				tools.length,
-				expected,
-			]);
 		}
 	});
 

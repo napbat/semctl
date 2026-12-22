@@ -50,7 +50,7 @@ fn steer_text(steer: &Steer) -> Option<String> {
     Some(format!(
         "semctl indexes this repository. For repository evidence that your task does \
          not supply, use {route}. {} Local Read/Grep fits a known path and current bytes.",
-        steer.worktree_note()
+        super::message::WORKTREE_NOTE
     ))
 }
 

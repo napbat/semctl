@@ -85,18 +85,9 @@ impl McpServer {
         .unwrap_or(false)
     }
 
-    /// `tool` as this session's host sees it.
-    fn present(&self, spec: &registry::ToolSpec, tool: Tool) -> Tool {
-        let tool = spec.describe(tool, self.preload());
-        if self.shared.client.get() == Some(&McpClient::Omp) {
-            registry::follow_shell_directory(tool)
-        } else {
-            tool
-        }
-    }
-
     fn listed(&self) -> impl Iterator<Item = Tool> + '_ {
         let selection = self.selection();
+        let preload = self.preload();
         self.tool_router
             .list_all()
             .into_iter()
@@ -104,7 +95,7 @@ impl McpServer {
                 let spec = registry::spec(&tool.name)?;
                 selection
                     .enables(spec.name)
-                    .then(|| self.present(spec, tool))
+                    .then(|| spec.describe(tool, preload))
             })
     }
 }
@@ -117,8 +108,6 @@ impl ServerHandler for McpServer {
     ) -> Result<InitializeResult, ErrorData> {
         let client = McpClient::from_client_name(&request.client_info.name);
         self.select_tools(&request.client_info.name).await;
-        // A second `initialize` keeps the first host, as for the selection.
-        let _ = self.shared.client.set(client);
         let preload = client == McpClient::ClaudeCode && self.index_known().await;
         // A second `initialize` on one session is a host error; the first
         // decision stays, as for the selection.
@@ -240,7 +229,7 @@ impl ServerHandler for McpServer {
         self.tool_router
             .get(name)
             .cloned()
-            .map(|tool| self.present(spec, tool))
+            .map(|tool| spec.describe(tool, self.preload()))
     }
 
     fn get_info(&self) -> ServerInfo {

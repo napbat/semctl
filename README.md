@@ -254,9 +254,6 @@ worktree that nobody uses is never uploaded. Git must prove the relation: a
 separate clone, a worktree of a bare repository, and a worktree whose main
 worktree is not indexed still need an explicit index.
 
-In Oh My Pi, semctx tools run as bash commands. A command after `cd` answers for
-the checkout of that directory, not for the directory of the session.
-
 ## Migration
 
 ### Coming from the old `semctx` CLI
