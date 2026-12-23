@@ -3,9 +3,10 @@
 //!
 //! Walks a directory with [`walker`] (Git's view of a checkout, or the source
 //! policy of a folder), sends a manifest the server diffs against what it
-//! holds, then uploads only the changed files. Every candidate is read and
-//! hashed on each scan. A [`SyncCache`] keeps the hashes of the last scan, so
-//! only new or changed content is retained for upload. Restored timestamps
+//! holds, then uploads only the changed files. A [`SyncCache`] keeps the hash
+//! and the stamp of each file of the last scan. A scan reads and hashes only
+//! the files whose stamp changed, and retains only new or changed content for
+//! upload. A stamp holds the change time, so a restored modification time
 //! cannot hide changed bytes.
 //!
 //! [`crate::engine::coordinator`] drives the auto-index lifecycle (startup
@@ -19,7 +20,9 @@ mod owner;
 mod parallel;
 pub(crate) mod policy;
 mod scan;
+mod scratch;
 mod source;
+mod stamp;
 #[cfg(test)]
 mod tests;
 mod upload;
@@ -276,7 +279,11 @@ where
         limits,
         &on_progress,
     )
-    .await?;
+    .await;
+    if delivery.is_err() {
+        cache.state.lock().await.distrust(&plan.need_content);
+    }
+    let delivery = delivery?;
     // A partial delivery must not let a later sync skip the files that the
     // server still asks for.
     cache.accepted = delivery.failed.is_empty().then(|| AcceptedManifest {

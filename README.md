@@ -504,11 +504,20 @@ The codebase cache of `config.toml` belongs to one account. A login of another
 account clears it, because a codebase id that one account may sync is stale for
 another. A login of the same account keeps it.
 
-`sync-cache/` stores non-secret per-checkout content hashes of the last scan.
-Every scan reads and hashes current file bytes. Equal file sizes and timestamps
-never prove unchanged content. Source contents are never written to this cache,
-and `semctl uninstall --purge` removes it with the rest of the semctl config
-directory.
+`sync-cache/` stores a non-secret content hash of each file of the last scan,
+with the size, the change time, the modification time, and the file id. A scan
+reads a file when one of these differs. An edit can restore the modification
+time, but that moves the change time. A scan also reads a file that changed in
+the last two seconds before the previous read, and every file of a volume that
+is not a known local file system: NTFS on Windows, APFS and HFS+ on macOS, and
+the common local file systems on Linux.
+
+Some writes move no time of a file, so a scan does not see them. On Windows,
+these are a write through a memory map that keeps the size, and a write whose
+program did not close or flush the file yet. Remove `sync-cache/` to make the
+next `semctl index` read every file. Source contents are never written to this
+cache, and `semctl uninstall --purge` removes it with the rest of the semctl
+config directory.
 
 A sync of a Git checkout uploads Git's view of the working tree, which is the
 file set of the server's pull of the same commit. This is every tracked file,

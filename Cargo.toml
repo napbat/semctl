@@ -111,6 +111,11 @@ tracing = "0.1"
 idna_adapter = "=1.1.0"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
+[target.'cfg(unix)'.dependencies]
+# `statfs`, to tell a local file system from a network one. `cap-std` already
+# compiles this crate in.
+rustix = { version = "1", features = ["fs"] }
+
 [target.'cfg(windows)'.dependencies]
 tempfile = "3"
 windows-sys = { version = "0.61", features = [

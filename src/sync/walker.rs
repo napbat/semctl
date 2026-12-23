@@ -1,7 +1,8 @@
 //! Filesystem walker for `semctl index` and the `semctl mcp` auto-index.
 //!
-//! Produces the candidate file list both sync paths share. The scanner then
-//! reads and hashes every candidate. The file set:
+//! Produces the candidate file list both sync paths share, with the stamp of
+//! each file from its directory. The scanner then reads and hashes the
+//! candidates whose stamp changed. The file set:
 //!   - in a Git checkout, Git's view of the working tree: every tracked file,
 //!     whatever exclusion or leading dot it has, and every untracked file that
 //!     no Git exclusion (`.gitignore`, `info/exclude`, `core.excludesFile`)
@@ -18,14 +19,18 @@
 //! generated, minified, lock, and binary files for a checkout copy and a
 //! pulled copy alike.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
+use tracing::debug;
 
 use super::blocking::Cancellation;
+use super::parallel;
 use super::policy::SourcePolicy;
+use super::stamp::{Listed, Listing, Stamp};
 
 /// The largest file that a copy holds, in bytes. The server applies the same
 /// limit to a manifest and to the files of a pulled commit (`SourceFiles` of
@@ -35,11 +40,14 @@ pub(crate) const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 /// Both names remain supported at the indexing boundary of a folder.
 pub(crate) const IGNORE_FILES: &[&str] = &[".semctxignore", ".semctlignore"];
 
-/// A file accepted by the source policy. The scanner verifies its content.
+/// A file accepted by the source policy.
 #[derive(Debug)]
 pub struct Candidate {
     /// Forward-slashed path relative to the walk root (the server's key).
     pub rel: String,
+    /// The stamp of the file in its directory. `None` for a symbolic link and
+    /// on a volume that gives no dependable stamps: the scanner reads it.
+    pub(super) stamp: Option<Stamp>,
 }
 
 /// Tunables for [`walk`]. [`Default`] matches what the server indexes.
@@ -86,7 +94,6 @@ pub(super) fn walk(
     } else {
         folder_candidates(root, &mut policy, opts, cancellation)?
     };
-    policy.verify(cancellation)?;
     candidates.sort_unstable_by(|a, b| a.rel.cmp(&b.rel));
     Ok(WalkResult { candidates, policy })
 }
@@ -100,26 +107,89 @@ fn checkout_candidates(
     opts: WalkOptions,
     cancellation: &Cancellation,
 ) -> Result<Vec<Candidate>> {
-    let mut out = Vec::new();
-    for rel in policy.checkout_files(cancellation)? {
+    let files = policy.checkout_files(cancellation)?;
+    let mut directories: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for rel in &files {
+        let (directory, name) = rel.rsplit_once('/').unwrap_or(("", rel));
+        directories.entry(directory).or_default().push(name);
+    }
+    let root = fs::canonicalize(root).context("resolve scan root")?;
+    let listed = parallel::map(directories.into_iter().collect(), |(directory, names)| {
         cancellation.check()?;
-        let path = root.join(&rel);
-        let metadata = match fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(error)
-                if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
-            {
-                continue;
-            }
+        directory_candidates(&root, directory, &names, opts)
+    })?;
+    Ok(listed.into_iter().flatten().collect())
+}
+
+/// The files of `names` that one directory of a checkout holds. The directory
+/// must resolve inside `root`. This check and one listing serve all its files,
+/// so a file whose stamp did not change needs no call of its own.
+fn directory_candidates(
+    root: &Path,
+    directory: &str,
+    names: &[&str],
+    opts: WalkOptions,
+) -> Result<Vec<Candidate>> {
+    let resolved = if directory.is_empty() {
+        root.to_path_buf()
+    } else {
+        match fs::canonicalize(root.join(directory)) {
+            Ok(resolved) => resolved,
+            Err(error) if is_absent(&error) => return Ok(Vec::new()),
             Err(error) => {
-                return Err(error).with_context(|| format!("read metadata for {}", path.display()));
+                return Err(error)
+                    .with_context(|| format!("resolve checkout directory {directory}"));
+            }
+        }
+    };
+    let listing = list(&resolved);
+    let mut out = Vec::new();
+    for name in names {
+        let (size, stamp) = match listing.get(name) {
+            Some(Listed::Directory) => continue,
+            Some(Listed::File(stamp)) => (stamp.size, Some(stamp)),
+            // A link, a name in another letter case, an absent file, or a
+            // volume without stamps: only the metadata of the path tells.
+            None => {
+                let path = resolved.join(name);
+                match fs::symlink_metadata(&path) {
+                    Ok(metadata) if metadata.is_dir() => continue,
+                    Ok(metadata) => (metadata.len(), None),
+                    Err(error) if is_absent(&error) => continue,
+                    Err(error) => {
+                        return Err(error)
+                            .with_context(|| format!("read metadata for {}", path.display()));
+                    }
+                }
             }
         };
-        if !metadata.is_dir() && metadata.len() <= opts.max_file_bytes {
-            out.push(Candidate { rel });
+        ensure!(
+            resolved.starts_with(root),
+            "checkout path escapes its root: {directory}/{name}"
+        );
+        if size <= opts.max_file_bytes {
+            let rel = if directory.is_empty() {
+                (*name).to_string()
+            } else {
+                format!("{directory}/{name}")
+            };
+            out.push(Candidate { rel, stamp });
         }
     }
     Ok(out)
+}
+
+fn is_absent(error: &std::io::Error) -> bool {
+    matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
+}
+
+/// The stamps of `directory`. A failed listing gives none, so the metadata and
+/// the read of each file then report the failure or succeed without it.
+fn list(directory: &Path) -> Listing {
+    Listing::read(directory).unwrap_or_else(|error| {
+        debug!(%error, directory = %directory.display(), "no stamps for a directory");
+        Listing::default()
+    })
 }
 
 /// The files of a folder that is not a checkout, by the rules of `policy`.
@@ -134,6 +204,7 @@ fn folder_candidates(
     while let Some(directory) = pending.pop() {
         cancellation.check()?;
         policy.load_directory(&directory, cancellation)?;
+        let listing = list(&directory);
         for entry in
             fs::read_dir(&directory).with_context(|| format!("walk {}", directory.display()))?
         {
@@ -153,12 +224,23 @@ fn folder_candidates(
                 pending.push(path);
                 continue;
             }
-            let metadata = entry
-                .metadata()
-                .with_context(|| format!("read metadata for {}", path.display()))?;
-            if metadata.len() <= opts.max_file_bytes {
+            let stamp = entry.file_name().to_str().and_then(|name| {
+                let Some(Listed::File(stamp)) = listing.get(name) else {
+                    return None;
+                };
+                Some(stamp)
+            });
+            let size = match stamp {
+                Some(stamp) => stamp.size,
+                None => entry
+                    .metadata()
+                    .with_context(|| format!("read metadata for {}", path.display()))?
+                    .len(),
+            };
+            if size <= opts.max_file_bytes {
                 out.push(Candidate {
                     rel: rel_path(root, &path)?,
+                    stamp,
                 });
             }
         }

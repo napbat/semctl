@@ -1,4 +1,8 @@
 //! Complete filesystem scans and manifest preparation.
+//!
+//! A scan lists every directory of the file set and reads only the files that
+//! are not proven unchanged. The [`stamp`] module states what
+//! proves it and which changes it cannot see.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -9,7 +13,7 @@ use tracing::debug;
 
 use super::blocking::Cancellation;
 use super::cache::{CacheState, CachedContent, SyncCache};
-use super::{blocking, parallel, source, walker};
+use super::{blocking, parallel, source, stamp, walker};
 use crate::client::api;
 
 /// Bytes read during the manifest pass, paired with the hash of those exact
@@ -47,13 +51,15 @@ pub(super) struct ScanResult {
 // Larger syncs reread requested files and verify their manifest hashes.
 const RETAINED_CONTENT_BYTES: usize = 4 * 1024 * 1024;
 
-/// A scanned file against the cached hash of its path.
+/// A scanned file against the cached content of its path.
 enum Content {
+    /// The stamp is the cached one, so the file was not read.
+    Unread,
     /// The bytes have the cached hash.
-    Cached,
+    Cached(CachedContent),
     /// The bytes are new. They stay in memory for the upload while they fit
     /// [`RETAINED_CONTENT_BYTES`].
-    Changed(Option<PreparedFile>),
+    Changed(CachedContent, Option<PreparedFile>),
 }
 
 pub(super) async fn run(
@@ -72,8 +78,8 @@ pub(super) async fn run(
 }
 
 /// Build the desired-state manifest and retain new or changed content for
-/// upload. A file is unchanged only when the hash of its current bytes equals
-/// the cached hash, so preserved timestamps cannot hide an edit.
+/// upload. A file is unchanged when its stamp or the hash of its current
+/// bytes equals the cached one, so preserved timestamps cannot hide an edit.
 fn scan_directory(
     dir: &Path,
     cache: &mut CacheState,
@@ -89,6 +95,7 @@ fn scan_directory(
         cancellation,
         walk.candidates,
         walk.policy,
+        stamp::clock,
     )
 }
 
@@ -99,28 +106,51 @@ fn scan_candidates(
     cancellation: &Cancellation,
     candidates: Vec<walker::Candidate>,
     policy: super::policy::SourcePolicy,
+    clock: impl FnOnce() -> Option<i64>,
 ) -> Result<ScanResult> {
     let known = &cache.files;
+    let unchanged = |candidate: &walker::Candidate| {
+        known
+            .get(&candidate.rel)
+            .filter(|content| content.stamp.is_some() && content.stamp == candidate.stamp)
+    };
+    // Take the clock before the first read: a write that a read cannot see is
+    // then newer than the clock. A scan without a read needs no clock.
+    let clock = if candidates.iter().all(|c| unchanged(c).is_some()) {
+        None
+    } else {
+        clock()
+    };
     let retained_bytes = AtomicUsize::new(0);
     let seen: HashSet<String> = candidates.iter().map(|c| c.rel.clone()).collect();
     let scanned = parallel::map(candidates, |candidate| {
+        if let (Some(content), Some(stamp)) = (unchanged(&candidate), candidate.stamp) {
+            cancellation.check()?;
+            if uploads == Uploads::Text && !content.text {
+                return Ok(None);
+            }
+            let entry = manifest_entry(candidate.rel, &content.hash, stamp.size)?;
+            return Ok(Some((entry, Content::Unread)));
+        }
         let rel = candidate.rel;
-        let prepared = PreparedFile::new(source::read_bytes(dir, &rel, cancellation)?);
-        if uploads == Uploads::Text && !source::is_text(&prepared.bytes) {
+        let read = source::read(dir, &rel, cancellation)?;
+        let text = source::is_text(&read.bytes);
+        if uploads == Uploads::Text && !text {
             debug!(%rel, "skip — the server takes no binary content");
             return Ok(None);
         }
-        let entry = api::ManifestEntry {
+        let prepared = PreparedFile::new(read.bytes);
+        let current = CachedContent {
             hash: prepared.hash.clone(),
-            size: i64::try_from(prepared.bytes.len())
-                .context("source file size exceeds manifest limit")?,
-            path: rel,
+            text,
+            stamp: stamp::settled(candidate.stamp, read.stamp, clock),
         };
+        let entry = manifest_entry(rel, &prepared.hash, prepared.bytes.len() as u64)?;
         if known
             .get(&entry.path)
-            .is_some_and(|stamp| stamp.hash == prepared.hash)
+            .is_some_and(|content| content.hash == prepared.hash)
         {
-            return Ok(Some((entry, Content::Cached)));
+            return Ok(Some((entry, Content::Cached(current))));
         }
         let fits = retained_bytes
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
@@ -128,7 +158,10 @@ fn scan_candidates(
                     .filter(|held| *held <= RETAINED_CONTENT_BYTES)
             })
             .is_ok();
-        Ok(Some((entry, Content::Changed(fits.then_some(prepared)))))
+        Ok(Some((
+            entry,
+            Content::Changed(current, fits.then_some(prepared)),
+        )))
     })?;
 
     let mut manifest = Vec::with_capacity(scanned.len());
@@ -137,14 +170,17 @@ fn scan_candidates(
     let mut cache_dirty = false;
     for (entry, content) in scanned.into_iter().flatten() {
         match content {
-            Content::Cached => cached_files += 1,
-            Content::Changed(retained) => {
-                cache.files.insert(
-                    entry.path.clone(),
-                    CachedContent {
-                        hash: entry.hash.clone(),
-                    },
-                );
+            Content::Unread => cached_files += 1,
+            Content::Cached(current) => {
+                cached_files += 1;
+                // The hash is equal, but the stamp can be new.
+                if cache.files.get(&entry.path) != Some(&current) {
+                    cache.files.insert(entry.path.clone(), current);
+                    cache_dirty = true;
+                }
+            }
+            Content::Changed(current, retained) => {
+                cache.files.insert(entry.path.clone(), current);
                 cache_dirty = true;
                 if let Some(prepared) = retained {
                     changed.insert(entry.path.clone(), prepared);
@@ -155,7 +191,6 @@ fn scan_candidates(
     }
     // Drop hashes of files that vanished so the cache can't grow unbounded.
     cancellation.check()?;
-    policy.verify(cancellation)?;
     persist_scan_cache(cache, &seen, cache_dirty);
     debug!(files = manifest.len(), changed = changed.len(), "scanned");
     Ok(ScanResult {
@@ -163,6 +198,14 @@ fn scan_candidates(
         changed,
         cached_files,
         policy,
+    })
+}
+
+fn manifest_entry(path: String, hash: &str, size: u64) -> Result<api::ManifestEntry> {
+    Ok(api::ManifestEntry {
+        path,
+        hash: hash.to_string(),
+        size: i64::try_from(size).context("source file size exceeds manifest limit")?,
     })
 }
 
@@ -255,8 +298,187 @@ mod tests {
             &cancellation,
             walk.candidates,
             walk.policy,
+            stamp::clock,
         );
         assert!(result.is_err());
+    }
+
+    /// A clock at which every file that exists is settled.
+    const LATER: Option<i64> = Some(i64::MAX);
+
+    fn scan_at(
+        root: &Path,
+        cache: &mut CacheState,
+        uploads: Uploads,
+        clock: Option<i64>,
+    ) -> ScanResult {
+        let cancellation = Cancellation::default();
+        let root = fs::canonicalize(root).unwrap();
+        let walk = walker::walk(&root, walker::WalkOptions::default(), &cancellation).unwrap();
+        scan_candidates(
+            &root,
+            cache,
+            uploads,
+            &cancellation,
+            walk.candidates,
+            walk.policy,
+            || clock,
+        )
+        .unwrap()
+    }
+
+    /// Replace each cached hash. A later scan shows the marker for a file that
+    /// it did not read, and the true hash for a file that it read.
+    fn mark(cache: &mut CacheState) {
+        for content in cache.files.values_mut() {
+            content.hash = "not read".to_string();
+        }
+    }
+
+    fn read_paths(scan: &ScanResult) -> Vec<&str> {
+        scan.manifest
+            .iter()
+            .filter(|entry| entry.hash != "not read")
+            .map(|entry| entry.path.as_str())
+            .collect()
+    }
+
+    fn restore_mtime(path: &Path, modified: std::time::SystemTime) {
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+    }
+
+    /// Every edit keeps the size and restores the modification time.
+    #[test]
+    fn a_scan_reads_only_the_file_that_changed() {
+        type Edit = fn(&Path, &Path);
+        let edits: [(&str, Edit); 4] = [
+            ("nothing", |_, _| {}),
+            ("write in place", |file, _| {
+                fs::write(file, "fn b() {}\n").unwrap();
+            }),
+            ("replace by rename", |file, other| {
+                fs::write(other, "fn b() {}\n").unwrap();
+                fs::rename(other, file).unwrap();
+            }),
+            ("remove and create", |file, _| {
+                fs::remove_file(file).unwrap();
+                fs::write(file, "fn b() {}\n").unwrap();
+            }),
+        ];
+        for (name, edit) in edits {
+            let temp = tempfile::tempdir().unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            let edited = temp.path().join("src/edited.rs");
+            fs::create_dir(temp.path().join("src")).unwrap();
+            fs::write(&edited, "fn a() {}\n").unwrap();
+            fs::write(temp.path().join("src/other.rs"), "fn other() {}\n").unwrap();
+            let mut cache = CacheState::default();
+            let first = scan_at(temp.path(), &mut cache, Uploads::TextAndBinary, LATER);
+            mark(&mut cache);
+
+            let modified = fs::metadata(&edited).unwrap().modified().unwrap();
+            edit(&edited, &outside.path().join("replacement"));
+            if name != "nothing" {
+                restore_mtime(&edited, modified);
+            }
+            let second = scan_at(temp.path(), &mut cache, Uploads::TextAndBinary, LATER);
+
+            if name == "nothing" {
+                assert_eq!(read_paths(&second), Vec::<&str>::new(), "{name}");
+                assert!(second.changed.is_empty(), "{name}");
+                assert_eq!(second.cached_files, 2, "{name}");
+                assert_eq!(second.manifest[0].size, first.manifest[0].size, "{name}");
+            } else {
+                assert_eq!(read_paths(&second), ["src/edited.rs"], "{name}");
+                assert_eq!(second.changed["src/edited.rs"].bytes, b"fn b() {}\n");
+            }
+        }
+    }
+
+    /// A file as young as the scan can change again with the same change time.
+    /// The scan keeps its hash and no stamp, so the next scan reads it.
+    #[test]
+    fn a_file_that_changed_just_before_a_scan_is_read_again() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("main.rs"), "fn main() {}\n").unwrap();
+        let mut cache = CacheState::default();
+        scan_at(
+            temp.path(),
+            &mut cache,
+            Uploads::TextAndBinary,
+            stamp::clock(),
+        );
+        mark(&mut cache);
+
+        let second = scan_at(temp.path(), &mut cache, Uploads::TextAndBinary, LATER);
+        assert_eq!(read_paths(&second), ["main.rs"]);
+        mark(&mut cache);
+
+        let third = scan_at(temp.path(), &mut cache, Uploads::TextAndBinary, LATER);
+        assert_eq!(read_paths(&third), Vec::<&str>::new());
+    }
+
+    /// A Windows directory does not learn of a write through another name.
+    #[test]
+    fn a_write_through_another_name_of_a_file_is_seen() {
+        let temp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let file = temp.path().join("main.rs");
+        let alias = outside.path().join("alias.rs");
+        fs::write(&file, "fn a() {}\n").unwrap();
+        let mut cache = CacheState::default();
+        scan_at(temp.path(), &mut cache, Uploads::TextAndBinary, LATER);
+        fs::hard_link(&file, &alias).unwrap();
+        for content in ["fn b() {}\n", "fn c() {}\n"] {
+            let mut writer = fs::File::options().write(true).open(&alias).unwrap();
+            std::io::Write::write_all(&mut writer, content.as_bytes()).unwrap();
+            drop(writer);
+
+            let scan = scan_at(temp.path(), &mut cache, Uploads::TextAndBinary, LATER);
+
+            assert_eq!(
+                scan.manifest[0].hash,
+                blake3::hash(content.as_bytes()).to_hex().as_str()
+            );
+        }
+    }
+
+    /// A checkout can move from a server with binary content to one without.
+    #[test]
+    fn an_unread_binary_file_stays_out_of_a_text_manifest() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("image.png"), b"\x89PNG\r\n\x1a\n\0").unwrap();
+        fs::write(temp.path().join("main.rs"), "fn main() {}\n").unwrap();
+        let mut cache = CacheState::default();
+        scan_at(temp.path(), &mut cache, Uploads::TextAndBinary, LATER);
+        mark(&mut cache);
+
+        let text = scan_at(temp.path(), &mut cache, Uploads::Text, LATER);
+
+        assert_eq!(read_paths(&text), Vec::<&str>::new());
+        assert_eq!(text.manifest.len(), 1);
+        assert_eq!(text.manifest[0].path, "main.rs");
+    }
+
+    /// The read of an upload can find content that no stamp showed.
+    #[test]
+    fn a_distrusted_file_is_read_again() {
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("a.rs"), "fn a() {}\n").unwrap();
+        fs::write(temp.path().join("b.rs"), "fn b() {}\n").unwrap();
+        let mut cache = CacheState::default();
+        scan_at(temp.path(), &mut cache, Uploads::TextAndBinary, LATER);
+        mark(&mut cache);
+
+        cache.distrust(&["b.rs".to_string()]);
+
+        let scan = scan_at(temp.path(), &mut cache, Uploads::TextAndBinary, LATER);
+        assert_eq!(read_paths(&scan), ["b.rs"]);
     }
 
     #[test]

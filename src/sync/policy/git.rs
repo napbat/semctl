@@ -9,13 +9,13 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 
 use super::{Sources, State};
 use crate::sync::blocking::Cancellation;
+use crate::sync::scratch::Scratch;
 
 pub(super) struct Configuration {
     directory: PathBuf,
@@ -265,32 +265,6 @@ fn path_from_bytes(bytes: &[u8]) -> Result<PathBuf> {
     }
 }
 
-struct Capture {
-    path: PathBuf,
-    file: File,
-}
-
-impl Capture {
-    fn new() -> Result<Self> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let path = std::env::temp_dir().join(format!(
-            ".semctl-{:012x}-{}.tmp",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        let file = crate::config::create_private_new(&path)?;
-        Ok(Self { path, file })
-    }
-}
-
-impl Drop for Capture {
-    fn drop(&mut self) {
-        // This private scratch file contains no live state. A failed cleanup
-        // only leaves an owner-readable temporary file.
-        let _ = std::fs::remove_file(&self.path);
-    }
-}
-
 struct GitChild(Child);
 
 impl Drop for GitChild {
@@ -403,12 +377,12 @@ fn run_git_command(
     cancellation: &Cancellation,
 ) -> Result<Option<(i32, Vec<u8>)>> {
     cancellation.check()?;
-    let capture = Capture::new()?;
+    let capture = Scratch::new()?;
     // Disk handles avoid the Git for Windows anonymous-pipe startup hang, for
     // the input as for the output. The request file lives until the child ends.
     let request = input
-        .map(|bytes| -> Result<Capture> {
-            let mut request = Capture::new()?;
+        .map(|bytes| -> Result<Scratch> {
+            let mut request = Scratch::new()?;
             request
                 .file
                 .write_all(bytes)

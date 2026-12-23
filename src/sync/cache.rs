@@ -1,8 +1,8 @@
-//! Content hashes of the files of the last complete checkout scan.
+//! Content hashes and stamps of the files of the last complete checkout scan.
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufReader, BufWriter, ErrorKind, Write};
+use std::io::{BufReader, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -11,12 +11,21 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use tracing::{debug, warn};
 
-const SYNC_CACHE_FORMAT_VERSION: u32 = 5;
+use super::stamp::Stamp;
+
+/// The version of the cache file. Version 6 adds the stamp of each file. A
+/// cache of another version is not used, so the next scan reads every file.
+const SYNC_CACHE_FORMAT_VERSION: u32 = 6;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub(super) struct CachedContent {
-    /// The hash of the bytes that the last scan read.
+    /// The hash of the bytes that the last read of the file gave.
     pub(super) hash: String,
+    /// Whether those bytes are text, for a server that takes only text.
+    pub(super) text: bool,
+    /// The stamp of the file at that read. `None` when it proves nothing
+    /// (`stamp::settled`): the next scan then reads the file.
+    pub(super) stamp: Option<Stamp>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -31,10 +40,10 @@ struct StoredSyncCacheView<'a> {
     files: &'a HashMap<String, CachedContent>,
 }
 
-/// Cache of the content hashes of the last scan. Every scan reads and hashes
-/// current bytes before it calls a file unchanged. File metadata cannot prove
-/// content equality after a restore or an edit that preserves timestamps.
-/// Source is never persisted.
+/// Cache of the content hashes of the last scan. A scan calls a file unchanged
+/// when its stamp is the cached one, or when the hash of its current bytes is.
+/// The modification time alone proves nothing: an edit can restore it. The
+/// `stamp` module states what a stamp proves. Source is never persisted.
 ///
 /// The caller wraps it in a [`Mutex`], which doubles as the lock that serializes
 /// concurrent syncs (startup vs watch vs periodic) to a single codebase.
@@ -135,6 +144,18 @@ impl CacheState {
         }
     }
 
+    /// Make the next scan read `paths` again. A read for an upload can find
+    /// content that no stamp showed (see the `stamp` module). Without this,
+    /// each later sync would send the old hash and fail in the same way.
+    pub(super) fn distrust(&mut self, paths: &[String]) {
+        for path in paths {
+            if let Some(content) = self.files.get_mut(path) {
+                content.stamp = None;
+            }
+        }
+        self.save_persistent();
+    }
+
     pub(super) fn save_persistent(&self) {
         let Some(path) = self.persistence_path.as_deref() else {
             return;
@@ -159,46 +180,43 @@ fn read_persistent_cache(path: &Path) -> Result<Option<HashMap<String, CachedCon
     Ok(Some(stored.files))
 }
 
+/// Replace the cache file in one step. A crash during the write leaves the old
+/// cache, whose stamps are still correct for the files that they describe.
 fn write_persistent_cache(path: &Path, files: &HashMap<String, CachedContent>) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
-    }
-    let file = fs::File::create(path).with_context(|| format!("write {}", path.display()))?;
-    let mut writer = BufWriter::new(file);
-    serde_json::to_writer(
-        &mut writer,
-        &StoredSyncCacheView {
-            format_version: SYNC_CACHE_FORMAT_VERSION,
-            files,
-        },
-    )
+    let stored = serde_json::to_vec(&StoredSyncCacheView {
+        format_version: SYNC_CACHE_FORMAT_VERSION,
+        files,
+    })
     .context("serialize sync cache")?;
-    writer
-        .flush()
-        .with_context(|| format!("write {}", path.display()))?;
-    Ok(())
+    crate::config::atomic_write_private(path, &stored)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sync::stamp;
 
-    fn stamp() -> CachedContent {
+    fn content() -> CachedContent {
         CachedContent {
             hash: "abc123".to_string(),
+            text: true,
+            stamp: None,
         }
     }
 
     #[test]
-    fn persistent_cache_round_trips_content_hashes() {
+    fn persistent_cache_round_trips_content_hashes_and_stamps() {
         let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("source"), "fn main() {}\n").unwrap();
         let path = temp.path().join("sync-cache").join("cache.json");
         let files = HashMap::from([
-            ("src/main.rs".to_string(), stamp()),
+            ("src/main.rs".to_string(), content()),
             (
                 "generated.rs".to_string(),
                 CachedContent {
                     hash: "def456".into(),
+                    text: false,
+                    stamp: stamp::of_file(&fs::File::open(temp.path().join("source")).unwrap()),
                 },
             ),
         ]);
@@ -215,7 +233,7 @@ mod tests {
         {
             let mut state = cache.state.try_lock().expect("an idle cache");
             for path in ["z/lib.rs", "a/lib.rs", "src/mylib.rs", "lib.rs"] {
-                state.files.insert(path.to_string(), stamp());
+                state.files.insert(path.to_string(), content());
             }
         }
 
@@ -236,10 +254,28 @@ mod tests {
         let path = temp.path().join("cache.json");
         let stale = StoredSyncCache {
             format_version: SYNC_CACHE_FORMAT_VERSION + 1,
-            files: HashMap::from([("src/main.rs".to_string(), stamp())]),
+            files: HashMap::from([("src/main.rs".to_string(), content())]),
         };
         fs::write(&path, serde_json::to_vec(&stale).unwrap()).unwrap();
 
         assert_eq!(read_persistent_cache(&path).unwrap(), None);
+    }
+
+    /// The cache of semctl 0.5.0 holds a hash for each file and no stamp.
+    #[test]
+    fn a_cache_without_stamps_is_a_miss_that_the_next_write_replaces() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("cache.json");
+        fs::write(
+            &path,
+            r#"{"format_version":5,"files":{"src/main.rs":{"hash":"abc123"}}}"#,
+        )
+        .unwrap();
+        assert!(!matches!(read_persistent_cache(&path), Ok(Some(_))));
+
+        let files = HashMap::from([("src/main.rs".to_string(), content())]);
+        write_persistent_cache(&path, &files).unwrap();
+
+        assert_eq!(read_persistent_cache(&path).unwrap(), Some(files));
     }
 }
