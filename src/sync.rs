@@ -16,6 +16,7 @@ mod binding;
 pub(crate) mod blocking;
 mod cache;
 mod owner;
+mod parallel;
 pub(crate) mod policy;
 mod scan;
 mod source;

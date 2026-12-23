@@ -2,13 +2,14 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context, Result};
 use tracing::debug;
 
 use super::blocking::Cancellation;
 use super::cache::{CacheState, CachedContent, SyncCache};
-use super::{blocking, source, walker};
+use super::{blocking, parallel, source, walker};
 use crate::client::api;
 
 /// Bytes read during the manifest pass, paired with the hash of those exact
@@ -45,6 +46,15 @@ pub(super) struct ScanResult {
 // Retain a bounded amount of content to avoid a second read for small syncs.
 // Larger syncs reread requested files and verify their manifest hashes.
 const RETAINED_CONTENT_BYTES: usize = 4 * 1024 * 1024;
+
+/// A scanned file against the cached hash of its path.
+enum Content {
+    /// The bytes have the cached hash.
+    Cached,
+    /// The bytes are new. They stay in memory for the upload while they fit
+    /// [`RETAINED_CONTENT_BYTES`].
+    Changed(Option<PreparedFile>),
+}
 
 pub(super) async fn run(
     dir: PathBuf,
@@ -90,46 +100,58 @@ fn scan_candidates(
     candidates: Vec<walker::Candidate>,
     policy: super::policy::SourcePolicy,
 ) -> Result<ScanResult> {
-    let mut manifest = Vec::with_capacity(candidates.len());
-    let mut changed: HashMap<String, PreparedFile> = HashMap::new();
-    let mut seen: HashSet<String> = HashSet::with_capacity(candidates.len());
-    let mut cached_files = 0usize;
-    let mut cache_dirty = false;
-    let mut retained_bytes = 0;
-
-    for c in candidates {
-        cancellation.check()?;
-        seen.insert(c.rel.clone());
-        let prepared = PreparedFile::new(source::read_bytes(dir, &c.rel, cancellation)?);
+    let known = &cache.files;
+    let retained_bytes = AtomicUsize::new(0);
+    let seen: HashSet<String> = candidates.iter().map(|c| c.rel.clone()).collect();
+    let scanned = parallel::map(candidates, |candidate| {
+        let rel = candidate.rel;
+        let prepared = PreparedFile::new(source::read_bytes(dir, &rel, cancellation)?);
         if uploads == Uploads::Text && !source::is_text(&prepared.bytes) {
-            debug!(rel = %c.rel, "skip — the server takes no binary content");
-            continue;
+            debug!(%rel, "skip — the server takes no binary content");
+            return Ok(None);
         }
-        manifest.push(api::ManifestEntry {
-            path: c.rel.clone(),
+        let entry = api::ManifestEntry {
             hash: prepared.hash.clone(),
             size: i64::try_from(prepared.bytes.len())
                 .context("source file size exceeds manifest limit")?,
-        });
-        if cache
-            .files
-            .get(&c.rel)
+            path: rel,
+        };
+        if known
+            .get(&entry.path)
             .is_some_and(|stamp| stamp.hash == prepared.hash)
         {
-            cached_files += 1;
-            continue;
+            return Ok(Some((entry, Content::Cached)));
         }
-        cache.files.insert(
-            c.rel.clone(),
-            CachedContent {
-                hash: prepared.hash.clone(),
-            },
-        );
-        cache_dirty = true;
-        if retained_bytes + prepared.bytes.len() <= RETAINED_CONTENT_BYTES {
-            retained_bytes += prepared.bytes.len();
-            changed.insert(c.rel, prepared);
+        let fits = retained_bytes
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
+                held.checked_add(prepared.bytes.len())
+                    .filter(|held| *held <= RETAINED_CONTENT_BYTES)
+            })
+            .is_ok();
+        Ok(Some((entry, Content::Changed(fits.then_some(prepared)))))
+    })?;
+
+    let mut manifest = Vec::with_capacity(scanned.len());
+    let mut changed: HashMap<String, PreparedFile> = HashMap::new();
+    let mut cached_files = 0usize;
+    let mut cache_dirty = false;
+    for (entry, content) in scanned.into_iter().flatten() {
+        match content {
+            Content::Cached => cached_files += 1,
+            Content::Changed(retained) => {
+                cache.files.insert(
+                    entry.path.clone(),
+                    CachedContent {
+                        hash: entry.hash.clone(),
+                    },
+                );
+                cache_dirty = true;
+                if let Some(prepared) = retained {
+                    changed.insert(entry.path.clone(), prepared);
+                }
+            }
         }
+        manifest.push(entry);
     }
     // Drop hashes of files that vanished so the cache can't grow unbounded.
     cancellation.check()?;

@@ -17,7 +17,7 @@ use tracing::{debug, info, warn};
 
 use super::blocking::Cancellation;
 use super::scan::PreparedFile;
-use super::{SyncLimits, SyncProgress, blocking, source};
+use super::{SyncLimits, SyncProgress, blocking, parallel, source};
 use crate::client::{ApiFailure, Client, api};
 
 const UPLOAD_BATCH_BYTES: usize = 4 * 1024 * 1024;
@@ -113,39 +113,68 @@ impl Files {
         .context("prepare upload batch")
     }
 
+    /// Takes the next pending files that fit one batch and reads them.
     fn prepare_next(&mut self, cancellation: &Cancellation) -> Result<Batch> {
         self.policy.verify(cancellation)?;
-        let mut batch = Batch::default();
+        let mut taken = Vec::new();
         let mut bytes = 0;
         while let Some(entry) = self.pending.front() {
-            cancellation.check()?;
             let size = usize::try_from(entry.size).context("invalid manifest file size")?;
-            if !batch.files.is_empty()
-                && (batch.files.len() >= UPLOAD_BATCH_FILES || bytes + size > UPLOAD_BATCH_BYTES)
-            {
+            if !fits(taken.len(), bytes, size) {
                 break;
             }
+            bytes += size;
+            let retained = self.changed.remove(&entry.path);
+            taken.extend(self.pending.pop_front().map(|entry| (entry, retained)));
+        }
+        let root = &self.root;
+        let read = parallel::map(taken, |(entry, retained)| {
+            cancellation.check()?;
             let path = &entry.path;
-            // Check the live path even when the authorized content was retained.
-            // A file or ancestor can become a symlink after the manifest scan.
-            source::checked_path(&self.root, path)?;
-            let prepared = match self.changed.remove(path) {
-                Some(prepared) => prepared,
-                None => PreparedFile::new(source::read_bytes(&self.root, path, cancellation)?),
+            let prepared = if let Some(prepared) = retained {
+                // Check the live path of retained content too. A file or an
+                // ancestor can become a symlink after the manifest scan.
+                source::checked_path(root, path)?;
+                prepared
+            } else {
+                PreparedFile::new(source::read_bytes(root, path, cancellation)?)
             };
             ensure!(
                 prepared.hash == entry.hash,
                 "{path} changed after the manifest scan; retry sync"
             );
-            let file = file_content(path.clone(), prepared);
+            Ok((entry, prepared))
+        })?;
+
+        // Binary content grows in its upload form, so the files that no longer
+        // fit go back to the front of the queue, with the bytes that were read.
+        let mut batch = Batch::default();
+        let mut bytes = 0;
+        let mut read = VecDeque::from(read);
+        while let Some((entry, prepared)) = read.pop_front() {
+            if !fits(batch.files.len(), bytes, prepared.bytes.len()) {
+                read.push_front((entry, prepared));
+                break;
+            }
+            let file = file_content(entry.path.clone(), prepared);
             bytes += file.content.len();
             batch.files.push(file);
-            batch.entries.extend(self.pending.pop_front());
+            batch.entries.push(entry);
+        }
+        for (entry, prepared) in read.into_iter().rev() {
+            self.changed.insert(entry.path.clone(), prepared);
+            self.pending.push_front(entry);
         }
         cancellation.check()?;
         self.policy.verify(cancellation)?;
         Ok(batch)
     }
+}
+
+/// Whether a file of `size` bytes fits a batch of `files` files and `bytes`
+/// bytes. The first file always fits.
+fn fits(files: usize, bytes: usize, size: usize) -> bool {
+    files == 0 || (files < UPLOAD_BATCH_FILES && bytes + size <= UPLOAD_BATCH_BYTES)
 }
 
 /// The upload form of one file. The client declares the kind: text goes as
@@ -653,6 +682,43 @@ mod tests {
 
         assert_eq!(batch.files[0].kind, Some(api::SyncContentKind::Binary));
         assert_eq!(STANDARD.decode(&batch.files[0].content).unwrap(), bytes);
+    }
+
+    /// Base64 is a third longer than the bytes, so the size of a batch is the
+    /// size of its upload form. No file is lost or moves in the order.
+    #[test]
+    fn a_batch_of_binary_files_keeps_its_limit_as_base64() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let bytes = vec![0; UPLOAD_BATCH_BYTES / 16];
+        let hash = PreparedFile::new(bytes.clone()).hash;
+        let names: Vec<_> = (10..30).map(|n| format!("{n}.bin")).collect();
+        let entries = names.iter().map(|name| {
+            fs::write(root.join(name), &bytes).unwrap();
+            api::ManifestEntry {
+                path: name.clone(),
+                hash: hash.clone(),
+                size: i64::try_from(bytes.len()).unwrap(),
+            }
+        });
+        let mut files = Files::new(
+            root.clone(),
+            &names,
+            entries.collect(),
+            HashMap::new(),
+            super::super::policy::SourcePolicy::load(&root, &Cancellation::default()).unwrap(),
+        )
+        .unwrap();
+
+        let mut sent = Vec::new();
+        while !files.pending.is_empty() {
+            let batch = files.prepare_next(&Cancellation::default()).unwrap();
+            let size: usize = batch.files.iter().map(|file| file.content.len()).sum();
+            assert!(size <= UPLOAD_BATCH_BYTES + bytes.len() / 2, "{size}");
+            assert_eq!(batch.files.len(), batch.entries.len());
+            sent.extend(batch.files.into_iter().map(|file| file.path));
+        }
+        assert_eq!(sent, names);
     }
 
     /// A file that becomes a link uploads the scanned bytes or fails on its
