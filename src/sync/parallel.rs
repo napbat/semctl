@@ -1,7 +1,7 @@
 //! Checkout reads on several threads.
 //!
 //! A checked read opens a file and its directory several times
-//! ([`super::source::read_bytes`]). On Windows, where a scanner of the host
+//! ([`super::source::read`]). On Windows, where a scanner of the host
 //! looks at each open, one file takes milliseconds. One thread took 44 seconds
 //! for the 6,522 unchanged files of dotnet/efcore.
 

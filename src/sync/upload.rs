@@ -137,7 +137,7 @@ impl Files {
                 source::checked_path(root, path)?;
                 prepared
             } else {
-                PreparedFile::new(source::read_bytes(root, path, cancellation)?)
+                PreparedFile::new(source::read(root, path, cancellation)?.bytes)
             };
             ensure!(
                 prepared.hash == entry.hash,
@@ -166,7 +166,6 @@ impl Files {
             self.pending.push_front(entry);
         }
         cancellation.check()?;
-        self.policy.verify(cancellation)?;
         Ok(batch)
     }
 }

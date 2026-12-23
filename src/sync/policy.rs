@@ -460,12 +460,13 @@ impl SourcePolicy {
         Ok(self.includes(&self.root.join(relative), is_dir))
     }
 
+    /// Fail when a rule changed after this policy read it. A sync calls it
+    /// once before it sends the manifest and once before each upload batch.
     pub(super) fn verify(&self, cancellation: &Cancellation) -> Result<()> {
-        self.sources.verify(cancellation)?;
         for configuration in self.configurations.values() {
             configuration.verify(cancellation)?;
         }
-        // Configuration resolution can take time. Recheck rule bytes after it
+        // Configuration resolution can take time. Check rule bytes after it
         // so a rule changed during a Git probe cannot pass this verification.
         self.sources.verify(cancellation)
     }

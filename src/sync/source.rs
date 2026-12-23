@@ -1,4 +1,10 @@
 //! Checked source-file reads shared by scanning and upload preparation.
+//!
+//! Each file that a sync reads or sends gets every check of [`read`]. A file
+//! that a scan does not read, because its stamp did not change, needs only
+//! the checks of its directory: the walk resolves the directory once and
+//! refuses one that leaves the checkout root. The directory itself tells that
+//! the name is a regular file and not a link.
 
 use std::fs::{self, File};
 use std::io::Read;
@@ -7,6 +13,7 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{Context, Result, ensure};
 
 use super::blocking::Cancellation;
+use super::stamp::{self, Stamp};
 use super::walker::MAX_FILE_BYTES;
 
 /// A manifest path resolved inside the checkout root.
@@ -61,19 +68,24 @@ pub(super) fn checked_path(root: &Path, relative: &str) -> Result<Entry> {
     Ok(Entry::File(canonical))
 }
 
+/// The exact bytes of a file.
+pub(super) struct Content {
+    pub(super) bytes: Vec<u8>,
+    /// The stamp of the open file before the read. A symbolic link has none.
+    pub(super) stamp: Option<Stamp>,
+}
+
 /// Read the exact bytes of a bounded file, or the target of a symbolic link.
 /// All filesystem failures abort the scan or upload preparation.
-pub(super) fn read_bytes(
-    root: &Path,
-    relative: &str,
-    cancellation: &Cancellation,
-) -> Result<Vec<u8>> {
+pub(super) fn read(root: &Path, relative: &str, cancellation: &Cancellation) -> Result<Content> {
     cancellation.check()?;
     let entry = checked_path(root, relative)?;
+    let mut stamp = None;
     let bytes = match &entry {
         Entry::File(path) => {
             let file =
                 File::open(path).with_context(|| format!("open checkout file {relative}"))?;
+            stamp = stamp::of_file(&file);
             let mut bytes = Vec::new();
             file.take(MAX_FILE_BYTES + 1)
                 .read_to_end(&mut bytes)
@@ -93,7 +105,7 @@ pub(super) fn read_bytes(
         checked_path(root, relative)? == entry,
         "{relative} changed its target during sync"
     );
-    Ok(bytes)
+    Ok(Content { bytes, stamp })
 }
 
 /// Text is valid UTF-8 without a NUL byte. All other bytes are binary. The
@@ -149,8 +161,9 @@ mod tests {
         let root = fs::canonicalize(checkout.path()).unwrap();
         std::os::unix::fs::symlink(&secret, root.join("link")).unwrap();
 
-        let bytes = read_bytes(&root, "link", &Cancellation::default()).unwrap();
+        let content = read(&root, "link", &Cancellation::default()).unwrap();
 
-        assert_eq!(bytes, secret.as_os_str().as_encoded_bytes());
+        assert_eq!(content.bytes, secret.as_os_str().as_encoded_bytes());
+        assert_eq!(content.stamp, None);
     }
 }
