@@ -1,7 +1,7 @@
 //! Complete filesystem scans and manifest preparation.
 //!
 //! A scan lists every directory of the file set and reads only the files that
-//! are not proven unchanged. The [`stamp`](super::stamp) module states what
+//! are not proven unchanged. The [`stamp`] module states what
 //! proves it and which changes it cannot see.
 
 use std::collections::{HashMap, HashSet};
