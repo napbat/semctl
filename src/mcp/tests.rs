@@ -707,7 +707,6 @@ fn phantom_tools(text: &str, tools: &[String]) -> Vec<String> {
         "pattern",
         "path",
         "max",
-        "page",
         "page_size",
         "after",
         "symbols",
