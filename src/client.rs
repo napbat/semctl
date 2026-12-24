@@ -84,11 +84,6 @@ pub struct Client {
     /// resolves to THIS working copy rather than to what the server pulled —
     /// the code in front of you, not the code on the trunk.
     checkout_source_id: Option<String>,
-    /// What the server said it can do, read once per process and shared by
-    /// every clone — a capability does not change under a running command,
-    /// and asking again per call would put a round-trip in front of work
-    /// that has nothing to do with it.
-    capabilities: Arc<tokio::sync::OnceCell<Vec<String>>>,
     /// The engine's bound on concurrent request attempts, when this client was
     /// built by one. `None` for a one-shot command, which has nothing to bound.
     /// The handle comes from the caller: this module never reads the
@@ -169,7 +164,6 @@ impl Client {
             codebase,
             local_root: None,
             checkout_source_id: None,
-            capabilities: Arc::new(tokio::sync::OnceCell::new()),
             remote_permits,
             deadline: None,
             partial_answers: None,
@@ -447,25 +441,6 @@ impl Client {
                 false
             }
         }
-    }
-
-    /// Whether the server reports `capability`.
-    ///
-    /// Asked, never inferred. An old server ignores a query parameter it does
-    /// not know and answers as though it had applied it, so "the filter came
-    /// back with rows" says nothing about whether the filter ran. A server too
-    /// old to answer at all reports nothing, which is the right answer for it.
-    pub async fn supports(&self, capability: &str) -> bool {
-        let capabilities = self
-            .capabilities
-            .get_or_init(|| async {
-                self.get::<api::Whoami>("/v1/whoami")
-                    .await
-                    .map_or_default(|whoami| whoami.capabilities)
-            })
-            .await;
-
-        capabilities.iter().any(|name| name == capability)
     }
 
     /// GET `path`, parse the JSON response as `T`. The path is appended
@@ -765,19 +740,6 @@ struct PageEnvelope<T> {
     errors: Option<Vec<serde_json::Value>>,
     #[serde(flatten)]
     page: api::Page<T>,
-}
-
-/// Whether a codebase's `source_kind` is `Local` — the caller's own working
-/// copy, as opposed to a server-pulled (`Vcs`) index. Accepts both wire forms
-/// (the enum serializes as the number `0` today; tolerate a `"Local"` string
-/// if a converter is ever added) so a server-side change can't silently make
-/// every folder resolve to nothing.
-pub fn is_local_source(v: &serde_json::Value) -> bool {
-    match v {
-        serde_json::Value::Number(n) => n.as_i64() == Some(0),
-        serde_json::Value::String(s) => s.eq_ignore_ascii_case("local"),
-        _ => false,
-    }
 }
 
 pub mod api;

@@ -203,14 +203,9 @@ where
     debug!(codebase_id = %binding.codebase(), dir = %dir.display(), "indexing codebase");
     on_progress(&SyncProgress::Scanning { root: dir.clone() });
 
-    let uploads = if client.supports(api::CAPABILITY_BINARY_CONTENT).await {
-        scan::Uploads::TextAndBinary
-    } else {
-        scan::Uploads::Text
-    };
     // Git takes about as long as the scan of an unchanged checkout.
     let (scanned, vcs) = tokio::join!(
-        scan::run(dir.clone(), source_id.clone(), &cache, uploads),
+        scan::run(dir.clone(), source_id.clone(), &cache),
         crate::codebase::checkout_state(&dir),
     );
     let ScanResult {

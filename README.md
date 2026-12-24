@@ -296,7 +296,7 @@ the Git status of a sync rewrote the index, and Windows reported the change of
 A refused background sync does not retry. When the server answers
 `404 CodebaseNotFound` or `403 CodebaseAccessDenied` for the codebase of the
 checkout, semctl drops the cached codebase of the checkout and looks the
-checkout up once, by source id when the server reports `codebase-versions`. The
+checkout up once, by source id. The
 lookup finds only a codebase of the signed-in account, and the background sync
 never registers one. When the lookup finds another codebase, the sync continues
 there. When it finds no other codebase, or the server answers another `403`, the
@@ -478,14 +478,12 @@ Config lives at `~/.config/semctl/config.toml` (credentials in a sibling
 `0600 credentials.json`); `XDG_CONFIG_HOME` overrides the base. A non-secret
 `installation-id` in the same directory lets the server distinguish concurrent
 local checkouts without receiving a host name or local path. Local codebases are
-mapped by canonical checkout path, not guessed from Git remote or folder name:
-servers without project-key support keep separate checkout slugs. Servers with
-project-key support decide project membership from complete remote identities.
-Ordinary checkout paths retain their existing source IDs. Native paths with
-invalid UTF-8, the Unicode replacement character, or a literal Unix backslash
-receive lossless source IDs and cache keys. Old ambiguous cache entries do not
-authorize a checkout or reuse its single-manifest codebase. These paths require
-indexing again because the old encoding could identify another checkout. An older
+mapped by canonical checkout path, not guessed from Git remote or folder name.
+The server decides project membership from the complete remote identity. Native
+paths with invalid UTF-8, the Unicode replacement character, or a literal Unix
+backslash have lossless source IDs and cache keys. A cache entry that holds such
+a path in plain text does not authorize a checkout, because it can name another
+checkout. An older
 `~/.config/semctx/` install remains readable.
 Legacy credentials migrate when their JWT issuer matches the configured server's
 advertised authority. Credentials without that evidence require a new login.
@@ -546,9 +544,7 @@ configuration, and worktree `info/exclude` files.
 
 No rule looks at file content. Generated, minified, lock, empty, and binary
 files are uploaded like other files, and the server ranks them for both copies
-alike. A server that does not report the `binary-content` capability stores
-uploads as text only, so semctl does not offer it a binary file. Both copies
-leave out a file larger than 16 MiB.
+alike. Both copies leave out a file larger than 16 MiB.
 
 | Setting         | Flag         | Env               |
 | --------------- | ------------ | ----------------- |

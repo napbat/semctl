@@ -523,8 +523,7 @@ fn readiness_server(
     Server::start(move |request| {
         let completed = job_complete.load(Ordering::Acquire);
         let data = match request.path.as_str() {
-            "/v1/whoami" => json!({"capabilities": []}),
-            path if path.starts_with("/v1/codebases?") => json!([]),
+            path if path.starts_with("/v1/codebases?sourceId=") => json!([]),
             "/v1/codebases" | "/v1/codebases/A" => json!({
                 "id": "A", "slug": "a", "sourceKind": "Local"
             }),
@@ -661,74 +660,54 @@ async fn index_codebase_returns_at_once_and_scoped_search_waits_for_the_first_em
 }
 
 #[tokio::test]
-async fn older_versioned_servers_keep_unrelated_remote_basenames_separate() {
-    for project_keys in [false, true] {
-        let checkout = Checkout::new();
-        fs::write(checkout.config.join("semctl/config.toml"), "").unwrap();
-        for arguments in [
-            vec!["init", "--quiet"],
-            vec![
-                "remote",
-                "add",
-                "origin",
-                "https://example.test/our-org/repo.git",
-            ],
-        ] {
-            assert!(
-                std::process::Command::new("git")
-                    .args(arguments)
-                    .current_dir(&checkout.root)
-                    .status()
-                    .unwrap()
-                    .success()
-            );
-        }
-        let server = Server::start(move |request| {
-            let data = match (request.method.as_str(), request.path.as_str()) {
-                (_, "/v1/whoami") => json!({"capabilities": if project_keys {
-                    vec!["codebase-versions", "project-keys"]
-                } else { vec!["codebase-versions"] }}),
-                (_, path) if path.starts_with("/v1/codebases?sourceId=") => json!([]),
-                (_, path) if path.starts_with("/v1/codebases?") => json!([{
-                    "id": "UNRELATED", "slug": "repo", "sourceKind": "Git",
-                    "remoteUrl": "https://example.test/other-org/repo.git"
-                }]),
-                ("POST", "/v1/codebases") => {
-                    if project_keys {
-                        assert_eq!(request.body["slug"], "checkout-a");
-                    } else {
-                        assert!(
-                            request.body["slug"]
-                                .as_str()
-                                .unwrap()
-                                .starts_with("checkout-a-")
-                        );
-                    }
-                    json!({"id": "NEW", "slug": request.body["slug"], "sourceKind": "Local"})
-                }
-                ("POST", "/v1/codebases/NEW/sync") => {
-                    json!({"jobId": "job", "needContent": [], "toDelete": []})
-                }
-                _ => panic!("unexpected project request: {request:?}"),
-            };
-            let total = data.as_array().map_or(0, Vec::len);
-            json!({"success": true, "data": data, "page": 0, "pageSize": 500, "total": total})
-        });
-        let output = checkout
-            .run(&server, &checkout.root, &["index", "--no-wait"])
-            .await;
+async fn a_new_checkout_registers_its_remote_and_never_adopts_a_codebase_by_name() {
+    let checkout = Checkout::new();
+    fs::write(checkout.config.join("semctl/config.toml"), "").unwrap();
+    for arguments in [
+        vec!["init", "--quiet"],
+        vec![
+            "remote",
+            "add",
+            "origin",
+            "https://example.test/our-org/repo.git",
+        ],
+    ] {
         assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(
-            server
-                .requests()
-                .iter()
-                .any(|r| r.path == "/v1/codebases/NEW/sync")
+            std::process::Command::new("git")
+                .args(arguments)
+                .current_dir(&checkout.root)
+                .status()
+                .unwrap()
+                .success()
         );
     }
+    let server = Server::start(|request| {
+        let data = match (request.method.as_str(), request.path.as_str()) {
+            ("GET", path) if path.starts_with("/v1/codebases?sourceId=") => json!([]),
+            ("POST", "/v1/codebases") => {
+                assert_eq!(request.body["slug"], "checkout-a");
+                assert_eq!(
+                    request.body["vcs"]["remoteUrl"],
+                    "https://example.test/our-org/repo.git"
+                );
+                json!({"id": "NEW", "slug": request.body["slug"], "sourceKind": "Local"})
+            }
+            ("POST", "/v1/codebases/NEW/sync") => {
+                json!({"jobId": "job", "needContent": [], "toDelete": []})
+            }
+            _ => panic!("unexpected registration request: {request:?}"),
+        };
+        json!({"success": true, "data": data, "page": 0, "pageSize": 500, "total": 0})
+    });
+    let output = checkout
+        .run(&server, &checkout.root, &["index", "--no-wait"])
+        .await;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(server.requests().len(), 3, "{:?}", server.requests());
 }
 
 #[cfg(unix)]
@@ -750,7 +729,6 @@ async fn native_checkout_paths_submit_distinct_stable_source_identities() {
     let checkout = Checkout::new();
     let server = Server::start(|request| {
         let data = match request.path.as_str() {
-            "/v1/whoami" => json!({"capabilities": []}),
             "/v1/codebases/A/sync" => json!({"jobId": "job", "needContent": [], "toDelete": []}),
             path => panic!("unexpected source identity request: {path}"),
         };
@@ -793,7 +771,7 @@ async fn native_checkout_paths_submit_distinct_stable_source_identities() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn ambiguous_legacy_cache_cannot_reuse_a_shared_single_manifest_codebase() {
+async fn an_ambiguous_cache_key_cannot_bind_a_checkout_to_a_codebase() {
     let checkout = Checkout::new();
     let slash = checkout.root.join("same/checkout");
     let backslash = checkout.root.join("same\\checkout");
@@ -802,8 +780,8 @@ async fn ambiguous_legacy_cache_cannot_reuse_a_shared_single_manifest_codebase()
         fs::write(root.join("main.rs"), "fn main() {}\n").unwrap();
     }
     let cache = HashMap::from([
-        (slash.to_str().unwrap(), "LEGACY"),
-        (backslash.to_str().unwrap(), "LEGACY"),
+        (slash.to_str().unwrap(), "CACHED"),
+        (backslash.to_str().unwrap(), "CACHED"),
     ]);
     fs::write(
         checkout.config.join("semctl/config.toml"),
@@ -812,18 +790,17 @@ async fn ambiguous_legacy_cache_cannot_reuse_a_shared_single_manifest_codebase()
     .unwrap();
     let server = Server::start(|request| {
         let data = match (request.method.as_str(), request.path.as_str()) {
-            (_, "/v1/whoami") => json!({"capabilities": []}),
-            (_, "/v1/codebases/LEGACY") => {
-                json!({"id": "LEGACY", "slug": "legacy", "sourceKind": "Local"})
+            (_, "/v1/codebases/CACHED") => {
+                json!({"id": "CACHED", "slug": "cached", "sourceKind": "Local"})
             }
             (_, path) if path.starts_with("/v1/codebases?") => json!([]),
             ("POST", "/v1/codebases") => {
                 json!({"id": "NEW", "slug": request.body["slug"], "sourceKind": "Local"})
             }
-            ("POST", "/v1/codebases/LEGACY/sync" | "/v1/codebases/NEW/sync") => {
+            ("POST", "/v1/codebases/CACHED/sync" | "/v1/codebases/NEW/sync") => {
                 json!({"jobId": "job", "needContent": [], "toDelete": []})
             }
-            _ => panic!("unexpected cache migration request: {request:?}"),
+            _ => panic!("unexpected cache request: {request:?}"),
         };
         json!({"success": true, "data": data, "page": 0, "pageSize": 500, "total": 0})
     });
@@ -841,6 +818,6 @@ async fn ambiguous_legacy_cache_cannot_reuse_a_shared_single_manifest_codebase()
         .filter(|request| request.path.ends_with("/sync"))
         .collect();
     assert_eq!(manifests[0].path, "/v1/codebases/NEW/sync");
-    assert_eq!(manifests[1].path, "/v1/codebases/LEGACY/sync");
+    assert_eq!(manifests[1].path, "/v1/codebases/CACHED/sync");
     assert_ne!(manifests[0].body["sourceId"], manifests[1].body["sourceId"]);
 }

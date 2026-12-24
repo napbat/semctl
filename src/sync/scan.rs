@@ -30,16 +30,6 @@ impl PreparedFile {
     }
 }
 
-/// The file content that the server takes in an upload.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Uploads {
-    /// Text only: a server without [`api::CAPABILITY_BINARY_CONTENT`] stores
-    /// every upload as text, so a binary file stays out of the manifest.
-    Text,
-    /// Text and binary content.
-    TextAndBinary,
-}
-
 pub(super) struct ScanResult {
     pub(super) manifest: Vec<api::ManifestEntry>,
     pub(super) changed: HashMap<String, PreparedFile>,
@@ -62,16 +52,11 @@ enum Content {
     Changed(CachedContent, Option<PreparedFile>),
 }
 
-pub(super) async fn run(
-    dir: PathBuf,
-    source_id: String,
-    cache: &SyncCache,
-    uploads: Uploads,
-) -> Result<ScanResult> {
+pub(super) async fn run(dir: PathBuf, source_id: String, cache: &SyncCache) -> Result<ScanResult> {
     let mut state = cache.state.clone().lock_owned().await;
     blocking::run(move |cancellation| {
         state.load_persistent(&source_id);
-        scan_directory(&dir, &mut state, uploads, &cancellation)
+        scan_directory(&dir, &mut state, &cancellation)
     })
     .await
     .context("scan checkout")
@@ -83,7 +68,6 @@ pub(super) async fn run(
 fn scan_directory(
     dir: &Path,
     cache: &mut CacheState,
-    uploads: Uploads,
     cancellation: &Cancellation,
 ) -> Result<ScanResult> {
     let root = std::fs::canonicalize(dir).context("resolve scan root")?;
@@ -91,7 +75,6 @@ fn scan_directory(
     scan_candidates(
         &root,
         cache,
-        uploads,
         cancellation,
         walk.candidates,
         walk.policy,
@@ -102,7 +85,6 @@ fn scan_directory(
 fn scan_candidates(
     dir: &Path,
     cache: &mut CacheState,
-    uploads: Uploads,
     cancellation: &Cancellation,
     candidates: Vec<walker::Candidate>,
     policy: super::policy::SourcePolicy,
@@ -126,23 +108,14 @@ fn scan_candidates(
     let scanned = parallel::map(candidates, |candidate| {
         if let (Some(content), Some(stamp)) = (unchanged(&candidate), candidate.stamp) {
             cancellation.check()?;
-            if uploads == Uploads::Text && !content.text {
-                return Ok(None);
-            }
             let entry = manifest_entry(candidate.rel, &content.hash, stamp.size)?;
-            return Ok(Some((entry, Content::Unread)));
+            return Ok((entry, Content::Unread));
         }
         let rel = candidate.rel;
         let read = source::read(dir, &rel, cancellation)?;
-        let text = source::is_text(&read.bytes);
-        if uploads == Uploads::Text && !text {
-            debug!(%rel, "skip — the server takes no binary content");
-            return Ok(None);
-        }
         let prepared = PreparedFile::new(read.bytes);
         let current = CachedContent {
             hash: prepared.hash.clone(),
-            text,
             stamp: stamp::settled(candidate.stamp, read.stamp, clock),
         };
         let entry = manifest_entry(rel, &prepared.hash, prepared.bytes.len() as u64)?;
@@ -150,7 +123,7 @@ fn scan_candidates(
             .get(&entry.path)
             .is_some_and(|content| content.hash == prepared.hash)
         {
-            return Ok(Some((entry, Content::Cached(current))));
+            return Ok((entry, Content::Cached(current)));
         }
         let fits = retained_bytes
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
@@ -158,17 +131,14 @@ fn scan_candidates(
                     .filter(|held| *held <= RETAINED_CONTENT_BYTES)
             })
             .is_ok();
-        Ok(Some((
-            entry,
-            Content::Changed(current, fits.then_some(prepared)),
-        )))
+        Ok((entry, Content::Changed(current, fits.then_some(prepared))))
     })?;
 
     let mut manifest = Vec::with_capacity(scanned.len());
     let mut changed: HashMap<String, PreparedFile> = HashMap::new();
     let mut cached_files = 0usize;
     let mut cache_dirty = false;
-    for (entry, content) in scanned.into_iter().flatten() {
+    for (entry, content) in scanned {
         match content {
             Content::Unread => cached_files += 1,
             Content::Cached(current) => {
@@ -240,13 +210,7 @@ mod tests {
         let mut cache = CacheState::default();
         let cancellation = Cancellation::default();
 
-        let first = scan_directory(
-            temp.path(),
-            &mut cache,
-            Uploads::TextAndBinary,
-            &cancellation,
-        )
-        .unwrap();
+        let first = scan_directory(temp.path(), &mut cache, &cancellation).unwrap();
         let paths: Vec<_> = first
             .manifest
             .iter()
@@ -265,22 +229,10 @@ mod tests {
         assert_eq!(first.changed.len(), 5);
         assert_eq!(first.cached_files, 0);
 
-        let second = scan_directory(
-            temp.path(),
-            &mut cache,
-            Uploads::TextAndBinary,
-            &cancellation,
-        )
-        .unwrap();
+        let second = scan_directory(temp.path(), &mut cache, &cancellation).unwrap();
         assert_eq!(second.manifest.len(), 5);
         assert!(second.changed.is_empty());
         assert_eq!(second.cached_files, 5);
-
-        let text = scan_directory(temp.path(), &mut cache, Uploads::Text, &cancellation).unwrap();
-        assert!(
-            text.manifest.iter().all(|entry| entry.path != "image.png"),
-            "a server without binary content must not be offered a binary file"
-        );
     }
 
     #[test]
@@ -294,7 +246,6 @@ mod tests {
         let result = scan_candidates(
             &root,
             &mut CacheState::default(),
-            Uploads::TextAndBinary,
             &cancellation,
             walk.candidates,
             walk.policy,
@@ -306,19 +257,13 @@ mod tests {
     /// A clock at which every file that exists is settled.
     const LATER: Option<i64> = Some(i64::MAX);
 
-    fn scan_at(
-        root: &Path,
-        cache: &mut CacheState,
-        uploads: Uploads,
-        clock: Option<i64>,
-    ) -> ScanResult {
+    fn scan_at(root: &Path, cache: &mut CacheState, clock: Option<i64>) -> ScanResult {
         let cancellation = Cancellation::default();
         let root = fs::canonicalize(root).unwrap();
         let walk = walker::walk(&root, walker::WalkOptions::default(), &cancellation).unwrap();
         scan_candidates(
             &root,
             cache,
-            uploads,
             &cancellation,
             walk.candidates,
             walk.policy,
@@ -378,7 +323,7 @@ mod tests {
             fs::write(&edited, "fn a() {}\n").unwrap();
             fs::write(temp.path().join("src/other.rs"), "fn other() {}\n").unwrap();
             let mut cache = CacheState::default();
-            let first = scan_at(temp.path(), &mut cache, Uploads::TextAndBinary, LATER);
+            let first = scan_at(temp.path(), &mut cache, LATER);
             mark(&mut cache);
 
             let modified = fs::metadata(&edited).unwrap().modified().unwrap();
@@ -386,7 +331,7 @@ mod tests {
             if name != "nothing" {
                 restore_mtime(&edited, modified);
             }
-            let second = scan_at(temp.path(), &mut cache, Uploads::TextAndBinary, LATER);
+            let second = scan_at(temp.path(), &mut cache, LATER);
 
             if name == "nothing" {
                 assert_eq!(read_paths(&second), Vec::<&str>::new(), "{name}");
@@ -407,19 +352,14 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         fs::write(temp.path().join("main.rs"), "fn main() {}\n").unwrap();
         let mut cache = CacheState::default();
-        scan_at(
-            temp.path(),
-            &mut cache,
-            Uploads::TextAndBinary,
-            stamp::clock(),
-        );
+        scan_at(temp.path(), &mut cache, stamp::clock());
         mark(&mut cache);
 
-        let second = scan_at(temp.path(), &mut cache, Uploads::TextAndBinary, LATER);
+        let second = scan_at(temp.path(), &mut cache, LATER);
         assert_eq!(read_paths(&second), ["main.rs"]);
         mark(&mut cache);
 
-        let third = scan_at(temp.path(), &mut cache, Uploads::TextAndBinary, LATER);
+        let third = scan_at(temp.path(), &mut cache, LATER);
         assert_eq!(read_paths(&third), Vec::<&str>::new());
     }
 
@@ -432,37 +372,20 @@ mod tests {
         let alias = outside.path().join("alias.rs");
         fs::write(&file, "fn a() {}\n").unwrap();
         let mut cache = CacheState::default();
-        scan_at(temp.path(), &mut cache, Uploads::TextAndBinary, LATER);
+        scan_at(temp.path(), &mut cache, LATER);
         fs::hard_link(&file, &alias).unwrap();
         for content in ["fn b() {}\n", "fn c() {}\n"] {
             let mut writer = fs::File::options().write(true).open(&alias).unwrap();
             std::io::Write::write_all(&mut writer, content.as_bytes()).unwrap();
             drop(writer);
 
-            let scan = scan_at(temp.path(), &mut cache, Uploads::TextAndBinary, LATER);
+            let scan = scan_at(temp.path(), &mut cache, LATER);
 
             assert_eq!(
                 scan.manifest[0].hash,
                 blake3::hash(content.as_bytes()).to_hex().as_str()
             );
         }
-    }
-
-    /// A checkout can move from a server with binary content to one without.
-    #[test]
-    fn an_unread_binary_file_stays_out_of_a_text_manifest() {
-        let temp = tempfile::tempdir().unwrap();
-        fs::write(temp.path().join("image.png"), b"\x89PNG\r\n\x1a\n\0").unwrap();
-        fs::write(temp.path().join("main.rs"), "fn main() {}\n").unwrap();
-        let mut cache = CacheState::default();
-        scan_at(temp.path(), &mut cache, Uploads::TextAndBinary, LATER);
-        mark(&mut cache);
-
-        let text = scan_at(temp.path(), &mut cache, Uploads::Text, LATER);
-
-        assert_eq!(read_paths(&text), Vec::<&str>::new());
-        assert_eq!(text.manifest.len(), 1);
-        assert_eq!(text.manifest[0].path, "main.rs");
     }
 
     /// The read of an upload can find content that no stamp showed.
@@ -472,12 +395,12 @@ mod tests {
         fs::write(temp.path().join("a.rs"), "fn a() {}\n").unwrap();
         fs::write(temp.path().join("b.rs"), "fn b() {}\n").unwrap();
         let mut cache = CacheState::default();
-        scan_at(temp.path(), &mut cache, Uploads::TextAndBinary, LATER);
+        scan_at(temp.path(), &mut cache, LATER);
         mark(&mut cache);
 
         cache.distrust(&["b.rs".to_string()]);
 
-        let scan = scan_at(temp.path(), &mut cache, Uploads::TextAndBinary, LATER);
+        let scan = scan_at(temp.path(), &mut cache, LATER);
         assert_eq!(read_paths(&scan), ["b.rs"]);
     }
 
@@ -489,7 +412,6 @@ mod tests {
         let scan = scan_directory(
             temp.path(),
             &mut CacheState::default(),
-            Uploads::TextAndBinary,
             &Cancellation::default(),
         )
         .unwrap();

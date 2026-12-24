@@ -30,7 +30,7 @@ const SYNC_DEADLINE: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
 struct Request {
-    /// The method and the path, such as `GET /v1/whoami`.
+    /// The method and the path, such as `POST /v1/codebases`.
     target: String,
     body: Value,
 }
@@ -128,10 +128,6 @@ impl Drop for Server {
 fn answer(target: &str) -> (&'static str, Value) {
     let codebase = json!({"id": PROJECT, "slug": "main", "displayName": "main", "remoteUrl": null});
     match target {
-        "GET /v1/whoami" => (
-            "200 OK",
-            json!({"success": true, "data": {"capabilities": ["codebase-versions", "project-keys"]}}),
-        ),
         target if target.starts_with("GET /v1/codebases?sourceId=") => (
             "200 OK",
             json!({"success": true, "data": [], "total": 0, "page": 0, "pageSize": 2}),

@@ -54,12 +54,7 @@ impl Server {
                 }
                 let mut bytes = vec![0; length];
                 reader.read_exact(&mut bytes).unwrap();
-                // A `GET` (the capability probe of `/v1/whoami`) has no body.
-                let request: Value = if bytes.is_empty() {
-                    Value::Null
-                } else {
-                    serde_json::from_slice(&bytes).unwrap()
-                };
+                let request: Value = serde_json::from_slice(&bytes).unwrap();
                 recorded
                     .lock()
                     .unwrap()
@@ -264,27 +259,6 @@ fn manifests_hash_current_bytes_after_timestamp_preserving_edits() {
             "fn modified() {}\n"
         );
     }
-}
-
-/// A server without the `binary-content` capability takes text only. A file
-/// that becomes text with an edit that keeps its size and timestamp enters
-/// the next manifest, because every scan classifies the current bytes.
-#[test]
-fn a_text_only_server_gets_a_file_once_its_current_bytes_are_text() {
-    let before = b"\xffn main() {}\n".as_slice();
-    let after = b"fn main() {}\n".as_slice();
-    assert_eq!(before.len(), after.len());
-    let checkout = Checkout::new();
-    let file = checkout.root.join("main.rs");
-    fs::write(&file, before).unwrap();
-    let server = Server::start(|| {});
-    checkout.success(&server);
-    assert_eq!(server.bodies("POST")[0]["files"], json!([]));
-    let modified = fs::metadata(&file).unwrap().modified().unwrap();
-    fs::write(&file, after).unwrap();
-    restore_mtime(&file, modified);
-    checkout.success(&server);
-    assert_eq!(server.bodies("POST")[1]["files"][0]["path"], "main.rs");
 }
 
 #[test]

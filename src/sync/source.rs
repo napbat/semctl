@@ -108,12 +108,6 @@ pub(super) fn read(root: &Path, relative: &str, cancellation: &Cancellation) -> 
     Ok(Content { bytes, stamp })
 }
 
-/// Text is valid UTF-8 without a NUL byte. All other bytes are binary. The
-/// server pull classifies a Git blob with the same rule.
-pub(super) fn is_text(bytes: &[u8]) -> bool {
-    !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok()
-}
-
 /// The target of a symbolic link, in the form that Git stores as its blob.
 fn link_target(path: &Path) -> Result<Vec<u8>> {
     let target = fs::read_link(path)?;
@@ -133,25 +127,12 @@ fn link_target(path: &Path) -> Result<Vec<u8>> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
-    #[test]
-    fn text_is_utf8_without_a_nul_byte() {
-        for (name, bytes, text) in [
-            ("source", &b"fn main() {}\n"[..], true),
-            ("empty", b"", true),
-            ("nul", b"a\0b", false),
-            ("invalid UTF-8", b"\xff\xfe", false),
-        ] {
-            assert_eq!(is_text(bytes), text, "{name}");
-        }
-    }
-
     /// A link to a file outside the checkout is uploaded as its target path,
     /// as Git stores it. The file it names is never read.
-    #[cfg(unix)]
     #[test]
     fn a_symbolic_link_reads_as_its_target() {
         let outside = tempfile::tempdir().unwrap();

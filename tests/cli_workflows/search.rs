@@ -157,10 +157,7 @@ async fn corrupt_installation_identity_prevents_local_search_attribution() {
 async fn mcp_scoped_search_works_from_an_unindexed_directory() {
     let checkout = Checkout::new();
     fs::write(checkout.config.join("semctl/config.toml"), "").unwrap();
-    let server = Server::start(|request| match request.path.as_str() {
-        "/v1/whoami" => json!({"success": true, "data": {"capabilities": []}}),
-        _ => search_response(request, &json!([search_hit(Some("B"))])),
-    });
+    let server = Server::start(|request| search_response(request, &json!([search_hit(Some("B"))])));
     let mut child = checkout
         .command(&server, &checkout.root, &["mcp"])
         .env("SEMCTX_MCP_UPDATE_CHECK", "0")
@@ -375,7 +372,6 @@ async fn a_codebase_selector_resolves_a_directory_path_to_its_codebase() {
     ] {
         let server = Server::start(|request| match request.path.as_str() {
             "/v1/codebases/A" => json!({"success": true, "data": super::summary("A")}),
-            "/v1/whoami" => json!({"capabilities": []}),
             "/v1/search" => json!({"success": true, "data": []}),
             _ => json!({"success": false, "errors": [{"code": "Unexpected"}]}),
         });
@@ -398,10 +394,9 @@ async fn a_codebase_selector_resolves_a_directory_path_to_its_codebase() {
         );
     }
 
-    let server = Server::start(|request| match request.path.as_str() {
-        "/v1/whoami" => json!({"capabilities": []}),
-        _ => json!({"success": false, "errors": [{"code": "Unexpected"}]}),
-    });
+    let server = Server::start(
+        |_| json!({"success": true, "data": [], "page": 0, "pageSize": 1, "total": 0}),
+    );
     let output = checkout
         .run(
             &server,

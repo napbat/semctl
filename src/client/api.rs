@@ -696,39 +696,6 @@ pub struct CodebaseVersionSummary {
     pub files: i64,
 }
 
-/// `GET /v1/whoami` — who the caller is, and what this server can do.
-///
-/// Only the capability list is read here; the identity half is what the auth
-/// commands use. A server too old to report capabilities sends no such field,
-/// and the empty default is the honest answer for it.
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Whoami {
-    #[serde(default)]
-    pub capabilities: Vec<String>,
-}
-
-/// A codebase holds copies, so clones of a repository belong in one codebase
-/// rather than needing one each. Without it, resolving by project would put
-/// two checkouts on one codebase of a server that keeps only one manifest —
-/// and they would delete each other's files on every sync.
-pub const CAPABILITY_CODEBASE_VERSIONS: &str = "codebase-versions";
-
-/// The server decides what project a registration belongs to, from the remote
-/// the request already carries, and answers with the codebase that owns it.
-///
-/// Against a server reporting this, the client MUST NOT pick a codebase by
-/// slug. A slug is a label there — two codebases may share one — so a match is
-/// no longer evidence of anything, and adopting on it is how a checkout ends up
-/// pushing its manifest into an unrelated repository that happened to be
-/// cloned into a directory of the same name.
-pub const CAPABILITY_PROJECT_KEYS: &str = "project-keys";
-
-/// The server takes binary file content in a sync upload: a file with the
-/// kind `Binary` carries the Base64 of its bytes. An older server stores every
-/// upload as text, so against it the client offers no binary file.
-pub const CAPABILITY_BINARY_CONTENT: &str = "binary-content";
-
 /// `POST /v1/codebases` body. `sourceKind` and `visibility` are omitted on
 /// purpose — the server defaults them to `Local` / `Personal`, exactly what
 /// a locally-indexed working copy should be. `vcs` is sent only for a git
@@ -836,9 +803,7 @@ pub struct SyncFileContent {
     /// already staged server-side and skip re-requesting its content.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hash: Option<String>,
-    /// Absent for text, which keeps the request of a text upload as an older
-    /// server reads it. Only a server with [`CAPABILITY_BINARY_CONTENT`] reads
-    /// the field.
+    /// Absent for text, which is the default of the server.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<SyncContentKind>,
 }

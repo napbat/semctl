@@ -117,21 +117,9 @@ fn span(start: (u32, u32), end: (u32, u32)) -> Value {
 
 fn response(request: &Request, data: Value) -> Value {
     assert_eq!(request.method, "GET", "{request:?}");
-    if request.path == "/v1/whoami" {
-        json!({"success": true, "data": {"capabilities": []}})
-    } else {
-        let mut envelope = json!({"success": true});
-        envelope["data"] = data;
-        envelope
-    }
-}
-
-fn lookup_requests(server: &Server) -> Vec<Request> {
-    server
-        .requests()
-        .into_iter()
-        .filter(|request| request.path != "/v1/whoami")
-        .collect()
+    let mut envelope = json!({"success": true});
+    envelope["data"] = data;
+    envelope
 }
 
 fn assert_trace_topology(nodes: &[Value], edges: &[Value]) {
@@ -192,7 +180,7 @@ async fn lookup_tools_keep_cli_text_and_add_unprobed_native_matches_without_requ
             json!({"symbol": "target"}),
         ),
     ] {
-        let before = lookup_requests(&server).len();
+        let before = server.requests().len();
         let result = session.call(tool, arguments).await;
         assert_eq!(result["isError"], false, "{result}");
         let display = &result["_meta"]["semctlDisplay"];
@@ -212,7 +200,7 @@ async fn lookup_tools_keep_cli_text_and_add_unprobed_native_matches_without_requ
         assert!(projected["nameRange"].is_null());
         assert_eq!(projected["snippet"], hit("target")["snippet"]);
         assert!(serde_json::to_vec(display).unwrap().len() <= 32 * 1024);
-        let requests = lookup_requests(&server);
+        let requests = server.requests();
         assert_eq!(requests.len(), before + 1, "{requests:?}");
         assert_eq!(
             requests[before].path,
@@ -229,7 +217,7 @@ async fn lookup_tools_keep_cli_text_and_add_unprobed_native_matches_without_requ
         let model_text = result["content"][0]["text"].as_str().unwrap();
         assert_eq!(cli_text.trim_end(), model_text.trim_end());
         assert!(model_text.contains("lib.rs:2:5"), "{model_text}");
-        assert_eq!(lookup_requests(&server).len(), before + 2);
+        assert_eq!(server.requests().len(), before + 2);
     }
     session.finish().await;
 }
@@ -246,7 +234,7 @@ async fn expansion_keeps_its_path_and_call_path_graphs_preserve_directed_sequenc
         response(request, hits)
     });
     let mut session = Session::start(&checkout, &server).await;
-    let before = lookup_requests(&server).len();
+    let before = server.requests().len();
     let expanded = session
         .call(
             "expand_chunk",
@@ -283,7 +271,7 @@ async fn expansion_keeps_its_path_and_call_path_graphs_preserve_directed_sequenc
     assert_eq!(edges.len(), 1);
     assert_eq!(edges[0]["from"], from["id"]);
     assert_eq!(edges[0]["to"], to["id"]);
-    let requests = lookup_requests(&server);
+    let requests = server.requests();
     assert_eq!(requests.len(), before + 2, "{requests:?}");
     assert_eq!(
         requests[before].path,
@@ -313,7 +301,7 @@ async fn empty_exact_lookups_keep_near_miss_suggestions_in_the_text_fallback() {
         ("find_definition", "definitions"),
         ("find_references", "references"),
     ] {
-        let before = lookup_requests(&server).len();
+        let before = server.requests().len();
         let result = session.call(tool, json!({"symbol": "Target"})).await;
         assert_eq!(result["isError"], false, "{result}");
         assert!(result["_meta"].get("semctlDisplay").is_none(), "{result}");
@@ -322,7 +310,7 @@ async fn empty_exact_lookups_keep_near_miss_suggestions_in_the_text_fallback() {
             text.contains("Did you mean") && text.contains("`target`"),
             "{text}"
         );
-        let requests = lookup_requests(&server);
+        let requests = server.requests();
         assert_eq!(requests.len(), before + 2, "{requests:?}");
         assert_eq!(
             requests[before].path,
@@ -350,7 +338,7 @@ async fn lookup_display_limits_fall_back_without_truncating_model_evidence() {
     });
     let mut session = Session::start(&checkout, &server).await;
     for (symbol, final_evidence) in [("many", "target_32"), ("large", "END_OF_EVIDENCE")] {
-        let before = lookup_requests(&server).len();
+        let before = server.requests().len();
         let result = session
             .call("find_references", json!({"symbol": symbol}))
             .await;
@@ -362,7 +350,7 @@ async fn lookup_display_limits_fall_back_without_truncating_model_evidence() {
                 .unwrap()
                 .contains(final_evidence)
         );
-        assert_eq!(lookup_requests(&server).len(), before + 1);
+        assert_eq!(server.requests().len(), before + 1);
     }
     session.finish().await;
 }
@@ -385,7 +373,7 @@ async fn symbol_search_keeps_rank_filters_and_cli_text_without_source_probes() {
         )
     });
     let mut session = Session::start(&checkout, &server).await;
-    let before = lookup_requests(&server).len();
+    let before = server.requests().len();
     let result = session
         .call(
             "search_symbols",
@@ -409,7 +397,7 @@ async fn symbol_search_keeps_rank_filters_and_cli_text_without_source_probes() {
         model_text.contains("lib.rs:1:8  crate::target"),
         "{model_text}"
     );
-    let requests = lookup_requests(&server);
+    let requests = server.requests();
     assert_eq!(requests.len(), before + 1, "{requests:?}");
     assert_eq!(
         requests[before].path,
@@ -445,20 +433,16 @@ async fn symbol_search_keeps_rank_filters_and_cli_text_without_source_probes() {
         String::from_utf8(output.stdout).unwrap().trim_end(),
         result["content"][0]["text"].as_str().unwrap().trim_end()
     );
-    assert_eq!(lookup_requests(&server).len(), before + 2);
+    assert_eq!(server.requests().len(), before + 2);
     session.finish().await;
 }
 
 #[tokio::test]
 async fn lookup_tool_errors_keep_the_mcp_error_route_without_display_metadata() {
     let checkout = Checkout::new();
-    let server = Server::start(|request| {
-        if request.path == "/v1/whoami" {
-            response(request, Value::Null)
-        } else {
-            json!({"success": false, "errors": [{"code": "InvalidArgument", "message": "lookup rejected"}]})
-        }
-    });
+    let server = Server::start(
+        |_| json!({"success": false, "errors": [{"code": "InvalidArgument", "message": "lookup rejected"}]}),
+    );
     let mut session = Session::start(&checkout, &server).await;
     for (tool, arguments) in [
         ("find_definition", json!({"symbol": "target"})),
@@ -490,23 +474,20 @@ async fn lookup_tool_errors_keep_the_mcp_error_route_without_display_metadata() 
         ("list_projects", json!({})),
         ("file_outline", json!({"path": "src/lib.rs"})),
     ] {
-        let before = lookup_requests(&server).len();
+        let before = server.requests().len();
         let result = session.call(tool, arguments).await;
         assert_eq!(result["isError"], true, "{result}");
         assert!(result.get("_meta").is_none(), "{result}");
         let text = result["content"][0]["text"].as_str().unwrap();
         assert!(text.starts_with(&format!("{tool} failed:")), "{text}");
         assert!(text.contains("lookup rejected"), "{text}");
-        assert_eq!(lookup_requests(&server).len(), before + 1);
+        assert_eq!(server.requests().len(), before + 1);
     }
     session.finish().await;
 }
 
 fn graph_response(request: &Request) -> Value {
     let path = request.path.as_str();
-    if path == "/v1/whoami" {
-        return response(request, Value::Null);
-    }
     let data = if path.contains("/graph/call-graph?") {
         json!({
             "nodes": [hit("a"), hit("b"), hit("c")],
@@ -614,7 +595,7 @@ async fn graph_tools_retain_structure_caveats_and_pagination_without_source_prob
             json!({"path": "src/lib.rs", "include_body": true}),
         ),
     ] {
-        let before = lookup_requests(&server).len();
+        let before = server.requests().len();
         let result = session.call(tool, arguments).await;
         assert_eq!(result["isError"], false, "{tool}: {result}");
         let graph = &result["_meta"]["semctlDisplay"];
@@ -664,14 +645,14 @@ async fn graph_tools_retain_structure_caveats_and_pagination_without_source_prob
             assert!(edges.iter().all(|edge| edge["label"] != "calls"), "{graph}");
         }
         assert_eq!(
-            lookup_requests(&server).len(),
+            server.requests().len(),
             before + 1,
             "{tool}: {:?}",
-            lookup_requests(&server)
+            server.requests()
         );
         if tool == "unused" {
             assert_eq!(
-                lookup_requests(&server)[before].path,
+                server.requests()[before].path,
                 "/v1/codebases/A/graph/unused?page=0&pageSize=1"
             );
         }
@@ -726,7 +707,7 @@ async fn symbol_at_position_keeps_input_coordinates_and_compact_unprobed_matches
     let checkout = Checkout::new();
     let server = Server::start(graph_response);
     let mut session = Session::start(&checkout, &server).await;
-    let before = lookup_requests(&server).len();
+    let before = server.requests().len();
     let result = session
         .call(
             "symbol_at_position",
@@ -745,7 +726,7 @@ async fn symbol_at_position_keeps_input_coordinates_and_compact_unprobed_matches
         "not-probed"
     );
     assert!(display["symbols"][0]["hits"][0]["score"].is_null());
-    let requests = lookup_requests(&server);
+    let requests = server.requests();
     assert_eq!(requests.len(), before + 1);
     assert_eq!(
         requests[before].path,
@@ -772,6 +753,6 @@ async fn symbol_at_position_keeps_input_coordinates_and_compact_unprobed_matches
         String::from_utf8(output.stdout).unwrap().trim_end(),
         result["content"][0]["text"].as_str().unwrap().trim_end()
     );
-    assert_eq!(lookup_requests(&server).len(), before + 2);
+    assert_eq!(server.requests().len(), before + 2);
     session.finish().await;
 }
