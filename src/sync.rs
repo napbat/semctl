@@ -208,12 +208,17 @@ where
     } else {
         scan::Uploads::Text
     };
+    // Git takes about as long as the scan of an unchanged checkout.
+    let (scanned, vcs) = tokio::join!(
+        scan::run(dir.clone(), source_id.clone(), &cache, uploads),
+        crate::codebase::checkout_state(&dir),
+    );
     let ScanResult {
         manifest,
         changed,
         cached_files,
         policy,
-    } = scan::run(dir.clone(), source_id.clone(), &cache, uploads).await?;
+    } = scanned?;
     on_progress(&SyncProgress::Planning {
         files: manifest.len(),
         cached_files,
@@ -222,7 +227,7 @@ where
     let mut request = api::SyncManifestRequest {
         files: manifest,
         source_id: source_id.clone(),
-        vcs: crate::codebase::checkout_state(&dir).await,
+        vcs,
     };
     // The server reads the manifest as a set. One order makes equal sets
     // equal digests.

@@ -24,7 +24,7 @@ use crate::client::{
     ApiFailure, Client, api, api::CAPABILITY_CODEBASE_VERSIONS, api::CAPABILITY_PROJECT_KEYS,
     is_local_source,
 };
-use git::{git_capture, git_is_dirty, git_main_worktree, git_remote, git_working_copy_root};
+use git::{git_capture, git_head, git_main_worktree, git_remote, git_working_copy_root};
 
 pub(crate) use checkout_path::relative_path;
 pub(crate) use identity::{path_from_key, path_key, source_id as checkout_source_id};
@@ -39,17 +39,13 @@ pub(crate) use identity::{path_from_key, path_key, source_id as checkout_source_
 /// it, so saying it once would leave that identity describing a repository this
 /// copy no longer tracks.
 pub(crate) async fn checkout_state(dir: &Path) -> Option<api::CheckoutVcsInfo> {
-    let ref_name = git_capture(dir, &["rev-parse", "--abbrev-ref", "HEAD"]).await;
-    let revision = git_capture(dir, &["rev-parse", "HEAD"]).await;
-    if ref_name.is_none() && revision.is_none() {
-        return None;
-    }
-
+    let (head, remote_url) = tokio::join!(git_head(dir), git_remote(dir));
+    let head = head?;
     Some(api::CheckoutVcsInfo {
-        ref_name,
-        revision,
-        dirty: git_is_dirty(dir).await,
-        remote_url: git_remote(dir).await,
+        ref_name: Some(head.ref_name),
+        revision: Some(head.revision),
+        dirty: head.dirty,
+        remote_url,
     })
 }
 
@@ -270,13 +266,16 @@ pub(crate) async fn find_existing(client: &Client, dir: &Path) -> Result<Option<
 pub(crate) async fn register_local(client: &Client, dir: &Path) -> Result<String> {
     let name = checkout_name(dir);
     let remote = git_remote(dir).await;
-    let vcs = match &remote {
-        Some(remote) => Some(api::CodebaseVcsInfo {
-            remote_url: Some(remote.clone()),
-            revision: git_capture(dir, &["rev-parse", "HEAD"]).await,
-            ref_name: git_capture(dir, &["rev-parse", "--abbrev-ref", "HEAD"]).await,
-            dirty: git_is_dirty(dir).await,
-        }),
+    let vcs = match remote {
+        Some(remote) => {
+            let head = git_head(dir).await;
+            Some(api::CodebaseVcsInfo {
+                remote_url: Some(remote),
+                dirty: head.as_ref().is_some_and(|head| head.dirty),
+                revision: head.as_ref().map(|head| head.revision.clone()),
+                ref_name: head.map(|head| head.ref_name),
+            })
+        }
         None => None,
     };
     let source_id = identity::source_id(dir)?;
