@@ -6,12 +6,12 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 
-use super::{Config, atomic_write_private, load_from, lock_file, open_lock};
+use super::{Config, atomic_write_private, lock_file, open_lock};
 
 #[derive(Clone)]
 pub(crate) struct StateStore {
-    pub(crate) current: PathBuf,
-    pub(crate) legacy: PathBuf,
+    /// The configuration directory.
+    pub(crate) directory: PathBuf,
 }
 
 pub(crate) struct StateGuard {
@@ -21,18 +21,17 @@ pub(crate) struct StateGuard {
 impl StateStore {
     pub(crate) fn configured() -> Result<Self> {
         Ok(Self {
-            current: super::config_dir()?,
-            legacy: super::legacy_config_dir()?,
+            directory: super::config_dir()?,
         })
     }
 
     fn control_path(&self, extension: &str) -> Result<PathBuf> {
         let parent = self
-            .current
+            .directory
             .parent()
             .context("state directory has no parent")?;
         let name = self
-            .current
+            .directory
             .file_name()
             .context("state directory has no name")?;
         let mut control = std::ffi::OsString::from(".");
@@ -98,17 +97,24 @@ impl StateStore {
         Ok(generation)
     }
 
+    /// The configuration on disk, or the default one when no file exists.
     pub(crate) fn load_config(&self) -> Result<Config> {
-        load_from(
-            &self.current.join("config.toml"),
-            &self.legacy.join("config.toml"),
-        )
+        let path = self.config_path();
+        match fs::read_to_string(&path) {
+            Ok(text) => toml::from_str(&text).with_context(|| format!("parse {}", path.display())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
+            Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
+        }
+    }
+
+    fn config_path(&self) -> PathBuf {
+        self.directory.join("config.toml")
     }
 
     /// The caller holds the state lock.
     pub(crate) fn save_config(&self, cfg: &Config) -> Result<()> {
         let text = toml::to_string_pretty(cfg).context("serialize config")?;
-        atomic_write_private(&self.current.join("config.toml"), text.as_bytes())
+        atomic_write_private(&self.config_path(), text.as_bytes())
     }
 
     pub(crate) fn update_config(
@@ -127,7 +133,7 @@ impl StateStore {
     pub(crate) fn purge(&self) -> Result<bool> {
         let _lock = self.lock_blocking()?;
         self.advance()?;
-        remove_directory(&self.current)
+        remove_directory(&self.directory)
     }
 }
 

@@ -11,7 +11,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 
 mod codebase_cache;
@@ -62,7 +62,7 @@ pub struct Config {
     pub active_tenant: Option<String>,
 
     /// Generation of the login whose server and tenant this config describes.
-    /// Missing on legacy installations. Credentials must agree before use.
+    /// `None` before the first login. Credentials must agree before use.
     pub auth_generation: Option<u64>,
 
     /// Active codebase id (Guid) the code/graph tools operate on. Normally
@@ -79,7 +79,7 @@ pub struct Config {
     /// The account whose codebases [`Config::codebase_cache`] names: a digest
     /// of the server URL and the login subject. A codebase id that one account
     /// may use is stale for another, so a login of another account clears the
-    /// cache. Missing on legacy installations and after a login whose subject
+    /// cache. `None` before the first login and after a login whose subject
     /// cannot be read. See [`Config::claim_codebase_cache`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codebase_cache_owner: Option<String>,
@@ -147,26 +147,7 @@ fn server_url_from(override_url: Option<&str>, configured: Option<&str>) -> Stri
 /// Load the config, creating a default if no file exists. Errors only
 /// when the file is present but malformed.
 pub fn load() -> Result<Config> {
-    load_from(&config_path()?, &legacy_config_dir()?.join("config.toml"))
-}
-
-fn load_from(current: &Path, legacy: &Path) -> Result<Config> {
-    // Read the semctl config; if it doesn't exist yet, fall back to the legacy
-    // `~/.config/semctx/` file so an existing install keeps its server/tenant on
-    // first run under the new name. The next update writes to the semctl path.
-    let (path, text) = match fs::read_to_string(current) {
-        Err(error) if error.kind() == ErrorKind::NotFound => {
-            let result = fs::read_to_string(legacy);
-            (legacy, result)
-        }
-        result => (current, result),
-    };
-    let text = match text {
-        Ok(text) => text,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Config::default()),
-        Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
-    };
-    toml::from_str(&text).with_context(|| format!("parse {}", path.display()))
+    StateStore::configured()?.load_config()
 }
 
 /// Update the latest config under a cross-process lock and publish it atomically.
@@ -177,30 +158,6 @@ pub async fn update(change: impl FnOnce(&mut Config) + Send + 'static) -> Result
     tokio::task::spawn_blocking(move || state.update_config(generation, change))
         .await
         .context("wait for config update")?
-}
-
-#[cfg(test)]
-fn update_at(path: &Path, legacy: &Path, change: impl FnOnce(&mut Config)) -> Result<Config> {
-    let state = StateStore {
-        current: path
-            .parent()
-            .context("config path has no parent")?
-            .to_path_buf(),
-        legacy: legacy
-            .parent()
-            .context("legacy path has no parent")?
-            .to_path_buf(),
-    };
-    let _lock = state.lock_blocking()?;
-    let mut cfg = load_from(path, legacy)?;
-    change(&mut cfg);
-    let text = toml::to_string_pretty(&cfg).context("serialize config")?;
-    atomic_write_private(path, text.as_bytes())?;
-    Ok(cfg)
-}
-
-fn config_path() -> Result<PathBuf> {
-    Ok(config_dir()?.join("config.toml"))
 }
 
 /// Stable, opaque identity for this semctl installation.
@@ -255,8 +212,7 @@ fn read_installation_id(path: &std::path::Path) -> std::io::Result<String> {
 }
 
 /// Delete the semctl config directory (config, credentials, and local caches)
-/// for `semctl uninstall --purge`. Returns whether it existed. The legacy
-/// `~/.config/semctx/` dir is left untouched.
+/// for `semctl uninstall --purge`. Returns whether it existed.
 pub fn remove_all() -> Result<bool> {
     StateStore::configured()?.purge()
 }
@@ -292,79 +248,6 @@ pub(crate) fn sync_cache_dir() -> Result<PathBuf> {
 /// configuration (see [`crate::sync::SyncOwner`]).
 pub(crate) fn sync_owner_path() -> Result<PathBuf> {
     Ok(config_dir()?.join("sync-owner.json"))
-}
-
-/// The legacy `~/.config/semctx/` directory this CLI shipped under before it was
-/// renamed to `semctl`. Read-only fallback so an existing login/config survives
-/// the rename; nothing is ever written here.
-pub(crate) fn legacy_config_dir() -> Result<PathBuf> {
-    let base = match std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-        Some(xdg) => PathBuf::from(xdg),
-        None => dirs::home_dir()
-            .ok_or_else(|| anyhow!("no home dir — set HOME or XDG_CONFIG_HOME"))?
-            .join(".config"),
-    };
-    Ok(base.join("semctx"))
-}
-
-/// Whether a legacy `~/.config/semctx/` config dir is present (the trigger for
-/// the one-time migration in `semctl install`).
-pub fn legacy_present() -> bool {
-    legacy_config_dir().is_ok_and(|d| d.exists())
-}
-
-/// Migrate legacy config and credentials without replacing existing files.
-/// Remove the legacy directory only after every required file is published.
-/// Return whether the legacy directory existed.
-pub fn migrate_from_legacy() -> Result<bool> {
-    let legacy = legacy_config_dir()?;
-    migrate_from_paths(&legacy, &config_dir()?)
-}
-
-fn migrate_from_paths(legacy: &Path, dst: &Path) -> Result<bool> {
-    if !legacy
-        .try_exists()
-        .with_context(|| format!("check {}", legacy.display()))?
-    {
-        return Ok(false);
-    }
-    let state = StateStore {
-        current: dst.to_path_buf(),
-        legacy: legacy.to_path_buf(),
-    };
-    let _lock = state.lock_blocking()?;
-    if !legacy
-        .try_exists()
-        .with_context(|| format!("check {}", legacy.display()))?
-    {
-        return Ok(false);
-    }
-    for name in ["config.toml", "credentials.json"] {
-        let (from, to) = (legacy.join(name), dst.join(name));
-        if migration_file_exists(&from)? && !migration_file_exists(&to)? {
-            let bytes = fs::read(&from).with_context(|| format!("read {}", from.display()))?;
-            atomic_write_private(&to, &bytes)?;
-        }
-    }
-    fs::remove_dir_all(legacy).with_context(|| format!("remove {}", legacy.display()))?;
-    Ok(true)
-}
-
-fn migration_file_exists(path: &Path) -> Result<bool> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) => {
-            // A destination symlink could point into the directory that this
-            // migration removes. Only regular files justify retiring a source.
-            ensure!(
-                metadata.is_file(),
-                "migration requires a regular file at {}",
-                path.display()
-            );
-            Ok(true)
-        }
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error).with_context(|| format!("inspect {}", path.display())),
-    }
 }
 
 #[cfg(test)]

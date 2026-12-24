@@ -140,10 +140,6 @@ pub fn run(args: &InstallArgs) -> Result<()> {
     let hosts = integrations();
     validate_requested_hosts(args, &hosts)?;
 
-    // Retire any previous `semctx` install first, so the snapshot below reflects
-    // the post-migration state and reconcile re-adds from semctl's source.
-    migrate_legacy(&hosts)?;
-
     let snap = snapshot_hosts(&hosts);
 
     let Some(desired) = resolve_desired(args, &snap)? else {
@@ -168,51 +164,6 @@ fn validate_requested_hosts(args: &InstallArgs, hosts: &[Box<dyn Integration>]) 
         if !known.contains(&wanted.as_str()) {
             bail!("unknown host {wanted:?} (known: {})", known.join(", "));
         }
-    }
-    Ok(())
-}
-
-/// One-time retirement of a previous `semctx` install (the CLI's old name) so
-/// semctl fully supersedes it. Gated on legacy artifacts, so it's a no-op once
-/// nothing old remains. A failed config copy stops all retirement steps.
-fn migrate_legacy(hosts: &[Box<dyn Integration>]) -> Result<()> {
-    let legacy = config::legacy_present()
-        || selfpath::legacy_binary().is_some()
-        || selfpath::legacy_path_block_present();
-    if !legacy {
-        return Ok(());
-    }
-    say("Retiring a previous semctx install…");
-
-    // Carry ~/.config/semctx over to ~/.config/semctl once, then drop it.
-    if config::migrate_from_legacy()
-        .context("migrate config before retiring the legacy installation")?
-    {
-        ok("migrated config from ~/.config/semctx");
-    }
-    // The old binary and the PATH entry it added.
-    match selfpath::remove_legacy_binary() {
-        Ok(Some(p)) => ok(&format!("removed legacy {}", p.display())),
-        Ok(None) => {}
-        Err(e) => warn(&format!("couldn't remove the legacy binary: {e:#}")),
-    }
-    match selfpath::remove_legacy_from_user_path() {
-        Ok(true) => ok("removed the old `semctx install` PATH entry"),
-        Ok(false) => {}
-        Err(e) => warn(&format!("couldn't update PATH: {e:#}")),
-    }
-
-    // The old plugin + marketplace, so reconcile re-adds from semctl's source.
-    for h in hosts {
-        h.remove_legacy();
-    }
-
-    // A cargo-installed old semctx is cargo's to remove — just point at it.
-    if let Some(p) = selfpath::legacy_cargo_binary() {
-        print_hint(&format!(
-            "A cargo-installed semctx remains at {} — remove it with `cargo uninstall semctx-cli`",
-            p.display()
-        ));
     }
     Ok(())
 }
@@ -647,7 +598,7 @@ mod tests {
     }
 
     #[test]
-    fn unknown_host_is_rejected_before_migration_or_host_probes() {
+    fn unknown_host_is_rejected_before_host_probes() {
         let args = InstallArgs {
             hosts: vec!["unknown-test-host".into()],
             all: false,

@@ -122,10 +122,6 @@ pub(crate) trait Integration {
     fn manual_install_hint(&self) -> Option<String> {
         None
     }
-
-    /// Retire the wiring of the old `semctx` CLI. Best effort, idempotent, and
-    /// called only during the one-time migration.
-    fn remove_legacy(&self) {}
 }
 
 /// Whether semctl is wired into a host.

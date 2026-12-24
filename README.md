@@ -254,16 +254,6 @@ worktree that nobody uses is never uploaded. Git must prove the relation: a
 separate clone, a worktree of a bare repository, and a worktree whose main
 worktree is not indexed still need an explicit index.
 
-## Migration
-
-### Coming from the old `semctx` CLI
-
-The first `semctl install` automatically retires a previous `semctx` install: it
-migrates your config + credentials to `~/.config/semctl`, removes the old binary
-and its PATH entry, and re-points the Claude Code / Codex plugin at semctl's
-source (the plugin itself stays the same). A `cargo install`'d `semctx` is left
-for you to remove with `cargo uninstall semctx-cli`.
-
 ## Shared local daemon
 
 `semctl mcp` can serve its session from one shared local process instead of
@@ -483,16 +473,13 @@ The server decides project membership from the complete remote identity. Native
 paths with invalid UTF-8, the Unicode replacement character, or a literal Unix
 backslash have lossless source IDs and cache keys. A cache entry that holds such
 a path in plain text does not authorize a checkout, because it can name another
-checkout. An older
-`~/.config/semctx/` install remains readable.
-Legacy credentials migrate when their JWT issuer matches the configured server's
-advertised authority. Credentials without that evidence require a new login.
+checkout.
 
 Each stored login records its resource server, authentication authority, and
 generation. Requests refuse credentials from another server. A server override
 therefore needs a login for that server, or an explicit `SEMCTX_TOKEN` for the
 invocation. Refresh tokens remain bound to the authority that issued them.
-Login, logout, refresh, migration, and purge share one state lock. The non-secret
+Login, logout, refresh, and purge share one state lock. The non-secret
 `.semctl.state.lock` and `.semctl.state.generation` files remain in the config
 base after purge. They prevent pending operations from restoring cleared login
 state. Blank server flags and environment values fall through to the next
