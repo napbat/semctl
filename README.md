@@ -296,11 +296,11 @@ the Git status of a sync rewrote the index, and Windows reported the change of
 A refused background sync does not retry. When the server answers
 `404 CodebaseNotFound` or `403 CodebaseAccessDenied` for the codebase of the
 checkout, semctl drops the cached codebase of the checkout and looks the
-checkout up once, by source id. The
-lookup finds only a codebase of the signed-in account, and the background sync
-never registers one. When the lookup finds another codebase, the sync continues
-there. When it finds no other codebase, or the server answers another `403`, the
-sync stops. `semctl daemon status`, `sync_status`, and `current_context` report
+checkout up once, by source id. The lookup finds only a codebase of the
+signed-in account, and the background sync never registers one. When the lookup
+finds another codebase, the sync continues there. When it finds no other
+codebase, or the server answers another `403`, the sync stops.
+`semctl daemon status`, `sync_status`, and `current_context` report
 the reason and the next step, for example `semctl index <path>` to index the
 checkout for the signed-in account. The sync starts again after a new
 `semctl auth login`, a new cached codebase for the checkout, or a call of

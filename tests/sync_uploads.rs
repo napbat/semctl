@@ -205,11 +205,12 @@ struct Checkout {
 }
 
 impl Checkout {
-    fn new() -> Self {
+    /// A folder of `files` small source files.
+    fn new(files: usize) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().join("repo");
         fs::create_dir_all(root.join("src")).unwrap();
-        for n in 0..FILES {
+        for n in 0..files {
             fs::write(
                 root.join(format!("src/f{n:03}.rs")),
                 format!("fn f{n:03}() {{}}\n"),
@@ -251,11 +252,30 @@ impl Checkout {
     }
 }
 
+#[test]
+fn a_sync_of_one_file_sends_one_manifest_and_one_upload() {
+    let checkout = Checkout::new(1);
+    let server = Server::start(|_, _| Reply::Success);
+
+    let output = checkout.index(&server);
+    let requests = server.stop();
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let methods: Vec<_> = requests.iter().map(|sent| sent.method.as_str()).collect();
+    assert_eq!(methods, ["POST", "PUT"]);
+    assert!(requests[1].uploads(FIRST_BATCH));
+    assert_eq!(requests[1].body["final"], true);
+}
+
 /// The reported defect: one batch that a gateway cut off stopped every other
 /// batch, and the sync was never completed.
 #[test]
 fn a_failed_batch_does_not_stop_the_other_batches() {
-    let checkout = Checkout::new();
+    let checkout = Checkout::new(FILES);
     let server = Server::start(|request, _| {
         if request.uploads(SECOND_BATCH) {
             Reply::Failure {
@@ -294,7 +314,7 @@ fn a_failed_batch_does_not_stop_the_other_batches() {
 
 #[test]
 fn a_dropped_connection_is_retried_and_the_sync_completes() {
-    let checkout = Checkout::new();
+    let checkout = Checkout::new(FILES);
     let server = Server::start(|request, earlier| {
         let attempted = earlier.iter().any(|before| before.uploads(SECOND_BATCH));
         if request.uploads(SECOND_BATCH) && !attempted {
@@ -318,7 +338,7 @@ fn a_dropped_connection_is_retried_and_the_sync_completes() {
 
 #[test]
 fn a_refused_sync_job_stops_the_upload_without_completing_it() {
-    let checkout = Checkout::new();
+    let checkout = Checkout::new(FILES);
     let server = Server::start(|request, _| {
         if request.uploads(SECOND_BATCH) {
             Reply::Failure {

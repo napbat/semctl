@@ -799,10 +799,6 @@ pub struct SyncFileContent {
     /// The text of the file, or the Base64 of its bytes when `kind` is
     /// [`SyncContentKind::Binary`].
     pub content: String,
-    /// The content's manifest hash. Lets a later sync plan see the path is
-    /// already staged server-side and skip re-requesting its content.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub hash: Option<String>,
     /// Absent for text, which is the default of the server.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<SyncContentKind>,
@@ -816,17 +812,16 @@ pub enum SyncContentKind {
 }
 
 /// `PUT /v1/codebases/{id}/sync/{jobId}` body — content for the changed paths.
-/// A multi-batch upload marks every batch but the last `final: false` (the
-/// server stages them); the last — possibly empty — PUT completes the sync
-/// and queues the job. Absent means final, so one-PUT uploads are unchanged.
+/// The server stages the files of a request with `final: false`. The request
+/// with `final: true` can have no files. It completes the sync and queues the
+/// job.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncContentRequest {
     pub files: Vec<SyncFileContent>,
     /// Must match the source that created the sync plan.
     pub source_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub r#final: Option<bool>,
+    pub r#final: bool,
 }
 
 /// `GET /v1/jobs/{id}` — an index job's progress. `completed_at` is the

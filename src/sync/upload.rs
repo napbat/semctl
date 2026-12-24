@@ -5,6 +5,9 @@
 //! completed for every batch the server received. The server offers the
 //! missing files to the next sync again. Only a refusal of the sync itself,
 //! or a local failure to read the checkout, stops the upload.
+//!
+//! The last request completes the sync. It carries the files of an upload of
+//! one batch, so a small sync costs one request.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -156,7 +159,7 @@ impl Files {
                 read.push_front((entry, prepared));
                 break;
             }
-            let file = file_content(entry.path.clone(), prepared);
+            let file = file_content(entry.path.clone(), prepared.bytes);
             bytes += file.content.len();
             batch.files.push(file);
             batch.entries.push(entry);
@@ -179,8 +182,7 @@ fn fits(files: usize, bytes: usize, size: usize) -> bool {
 /// The upload form of one file. The client declares the kind: text goes as
 /// itself, and other bytes go as Base64 with the kind `Binary`. The server
 /// stores the bytes and never converts them (semctx invariant 4b).
-fn file_content(path: String, prepared: PreparedFile) -> api::SyncFileContent {
-    let PreparedFile { bytes, hash } = prepared;
+fn file_content(path: String, bytes: Vec<u8>) -> api::SyncFileContent {
     let (content, kind) = match String::from_utf8(bytes) {
         Ok(text) if !text.contains('\0') => (text, None),
         Ok(text) => (STANDARD.encode(text), Some(api::SyncContentKind::Binary)),
@@ -192,7 +194,6 @@ fn file_content(path: String, prepared: PreparedFile) -> api::SyncFileContent {
     api::SyncFileContent {
         path,
         content,
-        hash: Some(hash),
         kind,
     }
 }
@@ -225,13 +226,14 @@ pub(super) async fn run(
         requested_delay: None,
     };
     let (files, batch) = files.next().await?;
-    // Preserve the single-request wire format used by older servers.
-    if files.pending.is_empty() {
-        return upload.single(batch, on_progress).await;
-    }
-    let files = upload.in_parallel(files, batch, on_progress).await?;
-    upload.retry_deferred(files, on_progress).await?;
-    upload.complete(on_progress).await
+    let last = if files.pending.is_empty() {
+        batch.files
+    } else {
+        let files = upload.in_parallel(files, batch, on_progress).await?;
+        upload.retry_deferred(files, on_progress).await?;
+        Vec::new()
+    };
+    upload.complete(last, on_progress).await
 }
 
 /// One upload's request target and its running account of each batch.
@@ -259,29 +261,13 @@ impl Upload<'_> {
     fn request(
         &self,
         files: Vec<api::SyncFileContent>,
-        final_batch: Option<bool>,
+        completes: bool,
     ) -> api::SyncContentRequest {
         api::SyncContentRequest {
             files,
             source_id: self.source_id.to_string(),
-            r#final: final_batch,
+            r#final: completes,
         }
-    }
-
-    /// Send the only batch as one request that also completes the sync.
-    async fn single(
-        mut self,
-        batch: Batch,
-        on_progress: &impl Fn(&SyncProgress),
-    ) -> Result<Delivery> {
-        let count = batch.files.len();
-        let request = self.request(batch.files, None);
-        self.put_with_retry(&request)
-            .await
-            .with_context(|| format!("upload {count} files"))?;
-        self.uploaded = count;
-        report_upload_progress(on_progress, count, self.total);
-        Ok(self.into_delivery())
     }
 
     /// Send every batch, at most [`UPLOAD_PARALLEL_REQUESTS`] at a time. A
@@ -317,7 +303,7 @@ impl Upload<'_> {
         let client = self.client.clone();
         let url = self.url.clone();
         let limits = self.limits.clone();
-        let request = self.request(batch.files, Some(false));
+        let request = self.request(batch.files, false);
         let entries = batch.entries;
         set.spawn(async move {
             let result = put(&client, &url, &request, &limits).await;
@@ -382,7 +368,7 @@ impl Upload<'_> {
             let (rest, batch) = files.next().await?;
             files = rest;
             let count = batch.entries.len();
-            let request = self.request(batch.files, Some(false));
+            let request = self.request(batch.files, false);
             match put(self.client, &self.url, &request, self.limits).await {
                 Ok(()) => self.uploaded += count,
                 Err(error) if disposition(&error) == Disposition::Abort => {
@@ -395,10 +381,14 @@ impl Upload<'_> {
         Ok(())
     }
 
-    /// Complete the sync for every batch the server received. The server
-    /// closes the job without the missing files and offers them to the next
-    /// sync again.
-    async fn complete(self, on_progress: &impl Fn(&SyncProgress)) -> Result<Delivery> {
+    /// Complete the sync for every batch the server received and for `last`,
+    /// the files that no earlier request sent. The server closes the job
+    /// without the missing files and offers them to the next sync again.
+    async fn complete(
+        mut self,
+        last: Vec<api::SyncFileContent>,
+        on_progress: &impl Fn(&SyncProgress),
+    ) -> Result<Delivery> {
         if self.uploaded == 0
             && let Some(summary) = failure_summary(self.uploaded, &self.failed)
         {
@@ -407,29 +397,27 @@ impl Upload<'_> {
             bail!(summary);
         }
         on_progress(&SyncProgress::Finalizing);
-        let request = self.request(Vec::new(), Some(true));
-        self.put_with_retry(&request)
-            .await
-            .context("complete upload")?;
-        Ok(self.into_delivery())
-    }
-
-    /// Send one request, and send it once more when the failure can be
-    /// temporary.
-    async fn put_with_retry(&self, request: &api::SyncContentRequest) -> Result<()> {
-        match put(self.client, &self.url, request, self.limits).await {
-            Err(error) if disposition(&error) == Disposition::Retry => {
-                let delay = retry_delay(response_delay(&error));
-                warn!(
-                    error = %format!("{error:#}"),
-                    delay_secs = delay.as_secs(),
-                    "upload request failed; retrying"
-                );
-                tokio::time::sleep(delay).await;
-                put(self.client, &self.url, request, self.limits).await
-            }
-            result => result,
+        let count = last.len();
+        let request = self.request(last, true);
+        let mut sent = put(self.client, &self.url, &request, self.limits).await;
+        if let Err(error) = &sent
+            && disposition(error) == Disposition::Retry
+        {
+            let delay = retry_delay(response_delay(error));
+            warn!(
+                error = %format!("{error:#}"),
+                delay_secs = delay.as_secs(),
+                "the last upload request failed; retrying"
+            );
+            tokio::time::sleep(delay).await;
+            sent = put(self.client, &self.url, &request, self.limits).await;
         }
+        sent.context("complete upload")?;
+        self.uploaded += count;
+        Ok(Delivery {
+            uploaded: self.uploaded,
+            failed: self.failed,
+        })
     }
 
     fn fail(&mut self, entries: Vec<api::ManifestEntry>, error: &anyhow::Error) {
@@ -444,13 +432,6 @@ impl Upload<'_> {
                 path: entry.path,
                 reason: reason.clone(),
             }));
-    }
-
-    fn into_delivery(self) -> Delivery {
-        Delivery {
-            uploaded: self.uploaded,
-            failed: self.failed,
-        }
     }
 }
 
@@ -604,14 +585,12 @@ mod tests {
     }
 
     #[test]
-    fn upload_reuses_content_and_hash_from_the_manifest_scan() {
+    fn upload_reuses_the_content_of_the_manifest_scan() {
         let temp = tempfile::tempdir().unwrap();
         let mut files = prepare(temp.path(), &[("main.rs", "fn original() {}\n")], true);
-        let expected = files.pending[0].hash.clone();
         fs::write(temp.path().join("main.rs"), "fn later_edit() {}\n").unwrap();
         let batch = files.prepare_next(&Cancellation::default()).unwrap();
         assert_eq!(batch.files[0].content, "fn original() {}\n");
-        assert_eq!(batch.files[0].hash.as_deref(), Some(expected.as_str()));
     }
 
     #[test]
@@ -658,29 +637,22 @@ mod tests {
     }
 
     #[test]
-    fn binary_content_uploads_as_base64_with_its_kind() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = fs::canonicalize(temp.path()).unwrap();
-        let bytes = b"\x89PNG\r\n\x1a\n\0\xff".to_vec();
-        fs::write(root.join("logo.png"), &bytes).unwrap();
-        let prepared = PreparedFile::new(bytes.clone());
-        let mut files = Files::new(
-            root.clone(),
-            &["logo.png".into()],
-            vec![api::ManifestEntry {
-                path: "logo.png".into(),
-                hash: prepared.hash,
-                size: i64::try_from(bytes.len()).unwrap(),
-            }],
-            HashMap::new(),
-            super::super::policy::SourcePolicy::load(&root, &Cancellation::default()).unwrap(),
-        )
-        .unwrap();
-
-        let batch = files.prepare_next(&Cancellation::default()).unwrap();
-
-        assert_eq!(batch.files[0].kind, Some(api::SyncContentKind::Binary));
-        assert_eq!(STANDARD.decode(&batch.files[0].content).unwrap(), bytes);
+    fn only_utf8_without_a_nul_byte_uploads_as_text() {
+        for (name, bytes, text) in [
+            ("source", &b"fn main() {}\n"[..], true),
+            ("empty", b"", true),
+            ("nul", b"a\0b", false),
+            ("invalid UTF-8", b"\xff\xfe", false),
+        ] {
+            let file = file_content("file".into(), bytes.to_vec());
+            if text {
+                assert_eq!(file.kind, None, "{name}");
+                assert_eq!(file.content.as_bytes(), bytes, "{name}");
+            } else {
+                assert_eq!(file.kind, Some(api::SyncContentKind::Binary), "{name}");
+                assert_eq!(STANDARD.decode(&file.content).unwrap(), bytes, "{name}");
+            }
+        }
     }
 
     /// Base64 is a third longer than the bytes, so the size of a batch is the
