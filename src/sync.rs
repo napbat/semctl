@@ -20,7 +20,7 @@ mod owner;
 mod parallel;
 pub(crate) mod policy;
 mod scan;
-mod scratch;
+pub(crate) mod scratch;
 mod source;
 mod stamp;
 #[cfg(test)]

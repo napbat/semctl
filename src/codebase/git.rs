@@ -4,13 +4,13 @@
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-
-#[cfg(windows)]
-use std::io::{Read, Seek};
 #[cfg(windows)]
 use std::process::{Output, Stdio};
 
 use tokio::process::Command;
+
+#[cfg(windows)]
+use crate::sync::scratch::Scratch;
 
 /// The `origin` remote URL of the git repo at `dir`, if any.
 pub(super) async fn git_remote(dir: &Path) -> Option<String> {
@@ -167,27 +167,25 @@ fn native_path(mut bytes: Vec<u8>) -> Option<PathBuf> {
 /// the real `mingw64/bin/git.exe` grandchild. An anonymous pipe can wedge that
 /// inspection before Git reaches `main`, leaving both the `cmd/git.exe` shim
 /// and its grandchild alive forever. MCP stdio makes that failure reproducible.
-/// A disk-backed stdout handle plus null stdin/stderr avoids the MSYS pipe path;
-/// the temporary file is deleted when both parent and child handles close.
+/// A disk-backed stdout handle plus null stdin/stderr avoids the MSYS pipe path.
+/// A probe runs beside a scan, and the temporary directory can be inside the
+/// checkout, so the file is a [`Scratch`], which no manifest takes.
 #[cfg(windows)]
 async fn git_output(command: &mut Command) -> std::io::Result<Output> {
-    let mut stdout = tempfile::tempfile()?;
+    let stdout = Scratch::new().map_err(std::io::Error::other)?;
     // The daemon has no console to inherit. Redirecting stdio alone still lets
     // Windows allocate a new console for each Git probe.
     command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
-    let child_stdout = stdout.try_clone()?;
+    let child_stdout = stdout.file.try_clone()?;
     let status = command
         .stdin(Stdio::null())
         .stdout(Stdio::from(child_stdout))
         .stderr(Stdio::null())
         .status()
         .await?;
-    stdout.rewind()?;
-    let mut bytes = Vec::new();
-    stdout.read_to_end(&mut bytes)?;
     Ok(Output {
         status,
-        stdout: bytes,
+        stdout: std::fs::read(&stdout.path)?,
         stderr: Vec::new(),
     })
 }
