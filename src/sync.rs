@@ -251,23 +251,20 @@ where
     })
     .await
     .context("validate source policy before sync")?;
-    let (codebase_id, plan) = binding.plan(client, &dir, &request).await?;
+    let (posted, plan) = binding.plan(client, &dir, &request).await?;
 
     // A checkout whose remote was re-pointed belongs to a different project
     // than the one it was filed under, and the server moves it rather than
     // letting it go on writing into a codebase it has left. Everything after
     // this — the uploads, the cache, what gets reported — is about where the
     // checkout actually is now.
-    let codebase_id = match plan.codebase_id.as_deref() {
-        Some(moved) if moved != codebase_id => {
-            if let Err(error) = crate::config::cache_codebase(&dir, moved).await {
-                // Continue because the server move is authoritative and recoverable.
-                warn!(%error, "could not cache the moved codebase");
-            }
-            moved.to_string()
-        }
-        _ => codebase_id,
-    };
+    let codebase_id = plan.codebase_id;
+    if codebase_id != posted
+        && let Err(error) = crate::config::cache_codebase(&dir, &codebase_id).await
+    {
+        // Continue because the server move is authoritative and recoverable.
+        warn!(%error, "could not cache the moved codebase");
+    }
 
     let files = upload::Files::new(dir, &plan.need_content, request.files, changed, policy)?;
     let delivery = upload::run(

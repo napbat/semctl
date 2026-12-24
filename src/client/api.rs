@@ -201,8 +201,7 @@ pub struct FileContent {
     pub line_end: Option<u32>,
     pub truncated: bool,
     /// Why the server derives nothing of a skipped file, for example
-    /// `build_output`. Absent from a server older than skipped files.
-    #[serde(default)]
+    /// `build_output`.
     pub skip_reason: Option<String>,
 }
 
@@ -233,11 +232,8 @@ pub struct FileTreeNode {
     pub size: Option<i64>,
     #[serde(default)]
     pub children: Option<Vec<FileTreeNode>>,
-    /// The index status of a file; absent for a directory and from a server
-    /// older than skipped files.
-    #[serde(default)]
+    /// The index status of a file; `None` for a directory.
     pub status: Option<CatalogFileStatus>,
-    #[serde(default)]
     pub skip_reason: Option<String>,
 }
 
@@ -251,18 +247,10 @@ pub struct GrepMatch {
 }
 
 /// One page of a paged endpoint — the rows plus where they sit.
-///
-/// `items` reads both shapes the server may send. semctx is moving its list
-/// endpoints onto the standard napbat envelope, where the rows are `data`; the
-/// older shape called them `items`. Accepting both is what lets a semctl that
-/// is already installed keep working across that change — this binary cannot be
-/// upgraded in lockstep with the server, so it has to be the tolerant side.
-///
-/// Drop the alias once no server sends the old name.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Page<T> {
-    #[serde(rename = "data", alias = "items")]
+    #[serde(rename = "data")]
     pub items: Vec<T>,
     pub total: u32,
     #[serde(rename = "page")]
@@ -272,14 +260,12 @@ pub struct Page<T> {
 }
 
 /// One `GET /v1/codebases/{id}/files` catalog row.
-/// Deployed servers report named statuses; older servers may send numeric enums.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CodebaseFile {
     pub path: String,
     pub size: i64,
-    #[serde(default)]
-    pub status: Option<CatalogFileStatus>,
+    pub status: CatalogFileStatus,
     /// Blake3 hex of the file's indexed content — the same hash the sync
     /// manifest sends (see [`ManifestEntry::hash`]). Compared against a
     /// freshly-hashed local file to flag results that lag a local edit.
@@ -290,8 +276,7 @@ pub struct CodebaseFile {
     #[serde(default)]
     pub embedded_at: Option<String>,
     /// Why the server derives nothing of a `Skipped` file, for example
-    /// `build_output`. Absent from a server older than skipped files.
-    #[serde(default)]
+    /// `build_output`.
     pub skip_reason: Option<String>,
 }
 
@@ -299,21 +284,20 @@ impl CodebaseFile {
     /// `skipped: build output` for a skipped file: listed and readable, with
     /// no symbol and no chunk. `None` for every other file.
     pub(crate) fn skip_note(&self) -> Option<String> {
-        skip_note(self.status.as_ref(), self.skip_reason.as_deref())
+        skip_note(Some(self.status), self.skip_reason.as_deref())
     }
 }
 
 impl FileTreeNode {
     /// `skipped: build output` for a skipped file, else `None`.
     pub(crate) fn skip_note(&self) -> Option<String> {
-        skip_note(self.status.as_ref(), self.skip_reason.as_deref())
+        skip_note(self.status, self.skip_reason.as_deref())
     }
 }
 
 /// The note of a file whose status is `Skipped` or that names a skip reason.
-fn skip_note(status: Option<&CatalogFileStatus>, reason: Option<&str>) -> Option<String> {
-    let skipped = matches!(status, Some(CatalogFileStatus::Name(name)) if name == "Skipped");
-    (skipped || reason.is_some()).then(|| {
+fn skip_note(status: Option<CatalogFileStatus>, reason: Option<&str>) -> Option<String> {
+    (status == Some(CatalogFileStatus::Skipped) || reason.is_some()).then(|| {
         format!(
             "skipped: {}",
             reason.unwrap_or("unknown reason").replace('_', " ")
@@ -321,27 +305,26 @@ fn skip_note(status: Option<&CatalogFileStatus>, reason: Option<&str>) -> Option
     })
 }
 
-/// Per-file catalog evidence. Unknown names and undocumented numeric values are
-/// retained as unknown, never inferred from an aggregate sync job.
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
+/// Per-file catalog evidence, never inferred from an aggregate sync job.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 pub enum CatalogFileStatus {
-    Name(String),
-    Number(i64),
+    Pending,
+    Embedded,
+    Skipped,
+    Failed,
+    /// A status that no output of this client tells apart, such as `Removing`.
+    #[serde(other)]
+    Other,
 }
 
 impl CatalogFileStatus {
-    pub(crate) fn indexing(&self) -> &'static str {
-        // Verified against the deployed catalog API, not enum ordinals.
+    pub(crate) fn indexing(self) -> &'static str {
         match self {
-            Self::Name(name) => match name.as_str() {
-                "Pending" => "pending",
-                "Embedded" => "ready",
-                "Skipped" => "skipped",
-                "Failed" => "failed",
-                _ => "unknown",
-            },
-            Self::Number(_) => "unknown",
+            Self::Pending => "pending",
+            Self::Embedded => "ready",
+            Self::Skipped => "skipped",
+            Self::Failed => "failed",
+            Self::Other => "unknown",
         }
     }
 }
@@ -525,11 +508,7 @@ pub struct ProjectGroupDto {
     pub children: Vec<String>,
 }
 
-/// A `GET /v1/codebases` row. Registration matches on `slug`, and uses
-/// `source_kind` to keep a checkout-specific slug from adopting a codebase the
-/// server pulls. The server serializes that enum as the number `0` today;
-/// [`is_local_source`](super::is_local_source) also tolerates a future string
-/// representation.
+/// A `GET /v1/codebases` row.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CodebaseSummary {
@@ -540,10 +519,12 @@ pub struct CodebaseSummary {
     pub remote_url: Option<String>,
     #[serde(default)]
     pub revision: Option<String>,
+    /// `Personal`, `Organization`, or another tier name of the server.
     #[serde(default)]
-    pub visibility: serde_json::Value,
+    pub visibility: String,
+    /// `Local` for an uploaded working copy, `Vcs` for a server pull.
     #[serde(default)]
-    pub source_kind: serde_json::Value,
+    pub source_kind: String,
 
     #[serde(default)]
     pub graph_generation: i64,
@@ -553,8 +534,6 @@ pub struct CodebaseSummary {
     pub graph_artifact_manifest_hash: Option<String>,
     #[serde(default)]
     pub graph_fresh: bool,
-    #[serde(default)]
-    pub local_checkout_bound: bool,
 }
 
 /// The declaration that a symbolic edit targets: a qualified name, or a
@@ -689,7 +668,7 @@ pub struct CodebaseVersionSummary {
     #[serde(default)]
     pub is_canonical: bool,
     #[serde(default)]
-    pub source_kind: serde_json::Value,
+    pub source_kind: String,
     #[serde(default)]
     pub revision: Option<String>,
     #[serde(default)]
@@ -782,10 +761,7 @@ pub struct SyncPlan {
     /// so the server put it where it belongs and said so. Following that is not
     /// optional — carrying on with the old id starts a second copy in a project
     /// this checkout has left.
-    ///
-    /// `None` from a server too old to move anything, where the id posted to is
-    /// by definition the right one.
-    pub codebase_id: Option<String>,
+    pub codebase_id: String,
     pub job_id: String,
     pub need_content: Vec<String>,
     pub to_delete: Vec<String>,
@@ -835,19 +811,13 @@ pub struct SyncContentRequest {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JobStatus {
-    /// The server may omit plan/deletion counters. Absence is unknown, not zero.
-    #[serde(default)]
-    pub files_to_embed: Option<i64>,
-    #[serde(default)]
-    pub files_to_delete: Option<i64>,
+    pub files_to_embed: i64,
+    pub files_to_delete: i64,
     pub files_embedded: i64,
-    #[serde(default)]
-    pub files_deleted: Option<i64>,
+    pub files_deleted: i64,
     pub files_failed: i64,
     /// Files of the plan that the server holds and derives nothing of, such as
-    /// build output. Complete, neither pending nor failed. Absent from a
-    /// server older than skipped files, read as 0.
-    #[serde(default)]
+    /// build output. Complete, neither pending nor failed.
     pub files_skipped: i64,
     /// The chunk count of the copy's published snapshot. Set when docstore
     /// completed the derivations of the job.
@@ -856,8 +826,8 @@ pub struct JobStatus {
     #[serde(default)]
     pub error: Option<String>,
     /// The worker stage: `Deriving` while docstore derives the staged files,
-    /// `Graph` while the published snapshot waits for its code graph. Absent
-    /// from a server older than these stages.
+    /// `Graph` while the published snapshot waits for its code graph. `None`
+    /// before a worker reports one.
     #[serde(default)]
     pub current_stage: Option<String>,
     /// Files per second: the latest sample while docstore derives, then the
@@ -879,11 +849,12 @@ impl JobStatus {
             .saturating_add(self.files_failed)
     }
 
-    /// The planned files not yet settled; `None` when the plan is unknown. A
-    /// skipped file is complete, so it is never pending.
-    pub(crate) fn files_pending(&self) -> Option<i64> {
+    /// The planned files not yet settled. A skipped file is complete, so it is
+    /// never pending.
+    pub(crate) fn files_pending(&self) -> i64 {
         self.files_to_embed
-            .map(|planned| planned.saturating_sub(self.files_settled()).max(0))
+            .saturating_sub(self.files_settled())
+            .max(0)
     }
 }
 
@@ -893,35 +864,7 @@ impl JobStatus {
 #[derive(Debug, Deserialize)]
 pub struct TenantsEnvelope {
     pub success: bool,
-    pub data: Option<TenantsPage>,
-}
-
-/// The tenants Identity returned, in whichever shape it sent them.
-///
-/// Identity is moving its list endpoints onto the standard napbat envelope,
-/// where `data` is the rows; before that `data` was an object holding `items`.
-///
-/// semctl is installed on machines and cannot be upgraded in step with the
-/// server, so it reads both. Without this, an older binary fails at login —
-/// tenant selection is part of `semctl auth login` — and the only fix available
-/// to the person holding it is to upgrade before they can authenticate.
-///
-/// Drop `Legacy` once no deployed Identity sends it.
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-pub enum TenantsPage {
-    Rows(Vec<TenantDto>),
-    Legacy { items: Vec<TenantDto> },
-}
-
-impl TenantsPage {
-    /// The rows, however they arrived.
-    pub fn into_rows(self) -> Vec<TenantDto> {
-        match self {
-            Self::Rows(rows) => rows,
-            Self::Legacy { items } => items,
-        }
-    }
+    pub data: Option<Vec<TenantDto>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -935,7 +878,7 @@ pub struct TenantDto {
 }
 
 mod catalog;
-pub use catalog::{CatalogCounts, CodebaseStats};
+pub use catalog::CatalogCounts;
 
 #[cfg(test)]
 mod tests;

@@ -131,7 +131,7 @@ pub async fn fetch_tenants(
     }
 
     let envelope: api::TenantsEnvelope = resp.json().await.context("parse tenants response")?;
-    Ok(envelope.data.map_or_default(api::TenantsPage::into_rows))
+    Ok(envelope.data.unwrap_or_default())
 }
 
 /// Step 1: request a device + user code from identity. Returns the

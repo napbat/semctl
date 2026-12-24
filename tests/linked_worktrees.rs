@@ -137,7 +137,7 @@ fn answer(target: &str) -> (&'static str, Value) {
         }
         target if target == format!("POST /v1/codebases/{PROJECT}/sync") => (
             "200 OK",
-            json!({"success": true, "data": {"jobId": "job", "needContent": [], "toDelete": []}}),
+            json!({"success": true, "data": {"codebaseId": PROJECT, "jobId": "job", "needContent": [], "toDelete": []}}),
         ),
         _ => (
             "404 Not Found",

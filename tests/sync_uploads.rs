@@ -168,7 +168,7 @@ fn respond(stream: &mut TcpStream, request: &Request, reply: &Reply) {
                     .iter()
                     .map(|entry| entry["path"].clone())
                     .collect();
-                json!({"jobId": "job", "needContent": paths, "toDelete": []})
+                json!({"codebaseId": "A", "jobId": "job", "needContent": paths, "toDelete": []})
             } else {
                 json!({})
             };

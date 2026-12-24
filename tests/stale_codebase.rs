@@ -152,7 +152,9 @@ fn answer(line: &str, lookup: Lookup) -> (&'static str, Value) {
         ("POST", "/v1/codebases") => ("200 OK", envelope(codebase(FRESH))),
         ("POST", path) if path == format!("/v1/codebases/{FRESH}/sync") => (
             "200 OK",
-            envelope(json!({"jobId": "job", "needContent": [], "toDelete": []})),
+            envelope(
+                json!({"codebaseId": FRESH, "jobId": "job", "needContent": [], "toDelete": []}),
+            ),
         ),
         ("PUT", path) if path.starts_with(&format!("/v1/codebases/{FRESH}/")) => {
             ("200 OK", envelope(json!({})))

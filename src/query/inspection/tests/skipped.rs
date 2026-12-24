@@ -114,9 +114,9 @@ async fn a_fresh_session_on_a_complete_copy_reports_it_indexed() {
 }
 
 #[test]
-fn job_counts_settle_skipped_files_and_read_absent_counters_as_zero() {
+fn job_counts_settle_skipped_files() {
     let job: crate::client::api::JobStatus = serde_json::from_str(
-        r#"{"filesToEmbed":10,"filesToDelete":0,"filesEmbedded":6,"filesSkipped":3,"filesFailed":0,"startedAt":"s"}"#,
+        r#"{"filesToEmbed":10,"filesToDelete":0,"filesEmbedded":6,"filesDeleted":0,"filesSkipped":3,"filesFailed":0,"startedAt":"s"}"#,
     )
     .unwrap();
     let text = render_job("j", &job);
@@ -124,9 +124,4 @@ fn job_counts_settle_skipped_files_and_read_absent_counters_as_zero() {
         text.contains("embedded 6; skipped 3; failed 0; pending 1"),
         "{text}"
     );
-    let today: crate::client::api::JobStatus = serde_json::from_str(
-        r#"{"filesToEmbed":10,"filesToDelete":0,"filesEmbedded":6,"filesFailed":0,"startedAt":"s"}"#,
-    )
-    .unwrap();
-    assert!(render_job("j", &today).contains("skipped 0; failed 0; pending 4"));
 }

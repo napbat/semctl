@@ -207,15 +207,16 @@ fn project_file_status<'a>(
                 index
             }
         };
-        graph.nodes[index].indexing = file.status.as_ref().map(api::CatalogFileStatus::indexing);
+        graph.nodes[index].indexing = Some(file.status.indexing());
     }
     if files.iter().any(|file| {
-        file.status
-            .as_ref()
-            .is_some_and(|status| matches!(status.indexing(), "pending" | "processing" | "failed"))
+        matches!(
+            file.status,
+            api::CatalogFileStatus::Pending | api::CatalogFileStatus::Failed
+        )
     }) {
         graph.truncated = true;
-        graph.caveats.push("Per-file catalog evidence reports pending, processing, or failed indexing. Available structural relationships remain visible; embedding completion is not required.".into());
+        graph.caveats.push("Per-file catalog evidence reports pending or failed indexing. Available structural relationships remain visible; embedding completion is not required.".into());
     }
     Ok(())
 }

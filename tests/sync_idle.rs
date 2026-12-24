@@ -150,7 +150,9 @@ fn answer(line: &str) -> (&'static str, Value) {
         }
         ("POST", path) if path == format!("/v1/codebases/{CODEBASE}/sync") => (
             "200 OK",
-            envelope(json!({"jobId": "job", "needContent": [], "toDelete": []})),
+            envelope(
+                json!({"codebaseId": CODEBASE, "jobId": "job", "needContent": [], "toDelete": []}),
+            ),
         ),
         ("PUT", path) if path.starts_with(&format!("/v1/codebases/{CODEBASE}/sync/")) => {
             ("200 OK", envelope(json!({})))
@@ -158,7 +160,11 @@ fn answer(line: &str) -> (&'static str, Value) {
         ("GET", "/v1/jobs/job") => (
             "200 OK",
             envelope(json!({
+                "filesToEmbed": 0,
+                "filesToDelete": 0,
                 "filesEmbedded": 0,
+                "filesDeleted": 0,
+                "filesSkipped": 0,
                 "filesFailed": 0,
                 "startedAt": "2026-12-13T00:00:00Z",
                 "completedAt": "2026-12-13T00:00:01Z"

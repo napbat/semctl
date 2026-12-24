@@ -67,7 +67,7 @@ impl Server {
                         .iter()
                         .map(|entry| entry["path"].clone())
                         .collect();
-                    json!({"jobId": "fixture-job", "needContent": paths, "toDelete": []})
+                    json!({"codebaseId": "A", "jobId": "fixture-job", "needContent": paths, "toDelete": []})
                 } else {
                     json!({})
                 };

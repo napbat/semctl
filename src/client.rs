@@ -494,8 +494,8 @@ impl Client {
 
     /// GET a flat paginated endpoint, returning the page. Distinct from
     /// [`Self::get`], which unwraps `data` as the entire response payload:
-    /// paginated list endpoints put their rows (`data`, or legacy `items`) and
-    /// page metadata beside `success` (see [`unwrap_page`]).
+    /// paginated list endpoints put their page metadata beside `success` and
+    /// `data` (see [`unwrap_page`]).
     pub async fn get_page<T: DeserializeOwned>(&self, path: &str) -> Result<api::Page<T>> {
         let (resp, url) = self
             .send(reqwest::Method::GET, path, None, Idempotency::Idempotent)
@@ -730,8 +730,7 @@ async fn unwrap_page<T: DeserializeOwned>(
 }
 
 /// The flat `PaginatedApiResponse<T>` envelope — the rows and page fields sit
-/// beside `success`/`errors`. Current servers call the rows `data`; older ones
-/// called them `items`; [`api::Page`] owns that compatibility in one place.
+/// beside `success`/`errors`.
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PageEnvelope<T> {
@@ -838,17 +837,6 @@ mod tests {
         assert_eq!(page.page.total, 1);
         assert_eq!(page.page.number, 0);
         assert_eq!(page.page.size, 25);
-    }
-
-    #[test]
-    fn http_page_decoder_still_reads_legacy_item_rows() {
-        let page: PageEnvelope<Row> = serde_json::from_str(
-            r#"{"success":true,"errors":null,"items":[{"id":1}],
-                "page":0,"pageSize":25,"total":1}"#,
-        )
-        .expect("the legacy page shape must keep parsing");
-
-        assert_eq!(page.page.items, vec![Row { id: 1 }]);
     }
 
     /// A gateway's HTML error page must be reported as the gateway failure it is,

@@ -122,8 +122,8 @@ async fn loading_layers_return_catalog_immediately_without_waiting_or_inventing_
         Reply::loading("5"),
         Reply::loading("5"),
         page(
-            &json!([{ "path":"a.rs", "size":1, "status":987 }, { "path":"b.rs", "size":1 }]),
-            2,
+            &json!([{ "path":"a.rs", "size":1, "status":"Removing" }]),
+            1,
             0,
         ),
     ])

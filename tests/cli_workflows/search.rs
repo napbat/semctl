@@ -153,11 +153,19 @@ async fn corrupt_installation_identity_prevents_local_search_attribution() {
     assert!(!requests[0].headers.contains_key("x-semctx-source-id"));
 }
 
+/// The answer to a source-id lookup that finds no codebase.
+fn no_codebases() -> Value {
+    json!({"success": true, "data": [], "page": 0, "pageSize": 1, "total": 0})
+}
+
 #[tokio::test]
 async fn mcp_scoped_search_works_from_an_unindexed_directory() {
     let checkout = Checkout::new();
     fs::write(checkout.config.join("semctl/config.toml"), "").unwrap();
-    let server = Server::start(|request| search_response(request, &json!([search_hit(Some("B"))])));
+    let server = Server::start(|request| match request.path.as_str() {
+        path if path.starts_with("/v1/codebases?sourceId=") => no_codebases(),
+        _ => search_response(request, &json!([search_hit(Some("B"))])),
+    });
     let mut child = checkout
         .command(&server, &checkout.root, &["mcp"])
         .env("SEMCTX_MCP_UPDATE_CHECK", "0")

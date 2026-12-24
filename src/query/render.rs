@@ -755,9 +755,9 @@ mod tests {
     }
 
     #[test]
-    fn legacy_search_hits_use_local_paths_only_for_a_scoped_request() {
+    fn a_hit_without_a_codebase_uses_local_paths_only_for_a_scoped_request() {
         let root = std::path::Path::new("checkout");
-        let hit = node("legacy", "source.rs");
+        let hit = node("unnamed", "source.rs");
         let scoped = HitContext::search(Some(root), Some("a"), true);
         let broad = HitContext::search(Some(root), Some("a"), false);
         assert_eq!(scoped.root_for(&hit), Some(root));

@@ -528,14 +528,14 @@ fn readiness_server(
                 "id": "A", "slug": "a", "sourceKind": "Local"
             }),
             "/v1/codebases/A/sync" => json!({
-                "jobId": "first-index", "needContent": [], "toDelete": []
+                "codebaseId": "A", "jobId": "first-index", "needContent": [], "toDelete": []
             }),
             "/v1/jobs/first-index" => {
                 job_polled.notify_one();
                 json!({
                     "filesToEmbed": 1, "filesToDelete": 0,
                     "filesEmbedded": u32::from(completed && !failed),
-                    "filesDeleted": 0, "filesFailed": u32::from(completed && failed),
+                    "filesDeleted": 0, "filesSkipped": 0, "filesFailed": u32::from(completed && failed),
                     "completedAt": completed.then_some("2026-09-10T00:00:00Z"),
                     "error": (completed && failed).then_some("embedding failed")
                 })
@@ -693,7 +693,7 @@ async fn a_new_checkout_registers_its_remote_and_never_adopts_a_codebase_by_name
                 json!({"id": "NEW", "slug": request.body["slug"], "sourceKind": "Local"})
             }
             ("POST", "/v1/codebases/NEW/sync") => {
-                json!({"jobId": "job", "needContent": [], "toDelete": []})
+                json!({"codebaseId": "NEW", "jobId": "job", "needContent": [], "toDelete": []})
             }
             _ => panic!("unexpected registration request: {request:?}"),
         };
@@ -729,7 +729,9 @@ async fn native_checkout_paths_submit_distinct_stable_source_identities() {
     let checkout = Checkout::new();
     let server = Server::start(|request| {
         let data = match request.path.as_str() {
-            "/v1/codebases/A/sync" => json!({"jobId": "job", "needContent": [], "toDelete": []}),
+            "/v1/codebases/A/sync" => {
+                json!({"codebaseId": "A", "jobId": "job", "needContent": [], "toDelete": []})
+            }
             path => panic!("unexpected source identity request: {path}"),
         };
         json!({"success": true, "data": data})
@@ -797,8 +799,8 @@ async fn an_ambiguous_cache_key_cannot_bind_a_checkout_to_a_codebase() {
             ("POST", "/v1/codebases") => {
                 json!({"id": "NEW", "slug": request.body["slug"], "sourceKind": "Local"})
             }
-            ("POST", "/v1/codebases/CACHED/sync" | "/v1/codebases/NEW/sync") => {
-                json!({"jobId": "job", "needContent": [], "toDelete": []})
+            ("POST", path @ ("/v1/codebases/CACHED/sync" | "/v1/codebases/NEW/sync")) => {
+                json!({"codebaseId": path.split('/').nth(3), "jobId": "job", "needContent": [], "toDelete": []})
             }
             _ => panic!("unexpected cache request: {request:?}"),
         };

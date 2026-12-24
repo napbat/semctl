@@ -350,7 +350,8 @@ async fn a_refused_sync_reports_the_next_step_and_no_retry() {
 fn completed_job() -> crate::client::api::JobStatus {
     serde_json::from_value(serde_json::json!({
         "completedAt": "2026-10-01T00:00:00Z",
-        "filesEmbedded": 0, "filesDeleted": 0, "filesFailed": 0
+        "filesToEmbed": 0, "filesToDelete": 0, "filesEmbedded": 0,
+        "filesDeleted": 0, "filesSkipped": 0, "filesFailed": 0
     }))
     .unwrap()
 }
@@ -359,7 +360,7 @@ fn completed_job() -> crate::client::api::JobStatus {
 fn job_failures_keep_raw_diagnostics() {
     let mut job: crate::client::api::JobStatus = serde_json::from_value(serde_json::json!({
         "filesToEmbed": 10, "filesToDelete": 2, "filesEmbedded": 4,
-        "filesDeleted": 2, "filesFailed": 3, "startedAt": "started"
+        "filesDeleted": 2, "filesSkipped": 0, "filesFailed": 3, "startedAt": "started"
     }))
     .unwrap();
     assert_eq!(job_phase(&job), JobPhase::Failed);
@@ -372,10 +373,8 @@ fn job_failures_keep_raw_diagnostics() {
 
 #[test]
 fn job_phases_keep_queued_running_and_completed_distinct() {
-    let mut job: crate::client::api::JobStatus = serde_json::from_value(serde_json::json!({
-        "filesEmbedded": 0, "filesFailed": 0
-    }))
-    .unwrap();
+    let mut job = completed_job();
+    job.completed_at = None;
     assert_eq!(job_phase(&job), JobPhase::Pending);
     job.started_at = Some("started".into());
     assert_eq!(job_phase(&job), JobPhase::Running);
@@ -410,39 +409,21 @@ fn server_stages_and_rates_preserve_reported_units_and_first_index_readiness() {
 }
 
 #[test]
-fn missing_job_counts_are_unknown_and_only_explicit_zero_plan_is_no_work() {
-    let missing = completed_job();
-    assert_eq!(missing.files_to_embed, None);
-    assert_eq!(missing.files_to_delete, None);
-    assert_eq!(missing.files_deleted, Some(0));
-    let text = render_job("missing-plan", &missing);
-    assert!(text.contains("planned embed unknown"), "{text}");
-    assert!(text.contains("planned delete unknown"), "{text}");
-    assert!(!text.contains("no planned work"), "{text}");
-
-    let mut zero: crate::client::api::JobStatus = serde_json::from_value(serde_json::json!({
-        "completedAt": "completed",
-        "filesEmbedded": 0,
-        "filesFailed": 0,
-        "filesToEmbed": 0,
-        "filesToDelete": 0
-    }))
-    .unwrap();
-    assert_eq!(zero.files_to_embed, Some(0));
-    assert_eq!(zero.files_to_delete, Some(0));
-    assert_eq!(zero.files_deleted, None);
-    let text = render_job("zero-plan", &zero);
-    assert!(text.contains("deleted unknown"), "{text}");
-    assert!(text.contains("no planned work"), "{text}");
-    zero.files_to_delete = None;
-    assert!(!render_job("partial-plan", &zero).contains("no planned work"));
+fn only_a_plan_without_uploads_and_deletions_is_no_work() {
+    let mut job = completed_job();
+    assert!(render_job("zero-plan", &job).contains("no planned work"));
+    job.files_to_delete = 1;
+    assert!(!render_job("deletion", &job).contains("no planned work"));
 }
 
 #[test]
 fn terminal_job_counts_are_named_evidence_not_a_completion_ratio() {
     let mut job: crate::client::api::JobStatus = serde_json::from_value(serde_json::json!({
         "filesToEmbed": 7,
+        "filesToDelete": 0,
         "filesEmbedded": 1,
+        "filesDeleted": 0,
+        "filesSkipped": 0,
         "filesFailed": 0,
         "startedAt": "started",
         "completedAt": "completed"
@@ -512,7 +493,7 @@ async fn a_previous_completed_job_does_not_hide_a_local_sync_failure() {
         Reply::Answer {
             status: "200 OK", headers: Vec::new(), body: EMPTY_CATALOG_PAGE.into(),
         },
-        Reply::ok(r#"{"id":"old-job","completedAt":"2026-10-01T00:00:00Z","filesEmbedded":0,"filesDeleted":0,"filesFailed":0,"error":null}"#),
+        Reply::ok(r#"{"id":"old-job","completedAt":"2026-10-01T00:00:00Z","filesToEmbed":0,"filesToDelete":0,"filesEmbedded":0,"filesDeleted":0,"filesSkipped":0,"filesFailed":0,"error":null}"#),
     ])
     .await;
     let client = Client::for_test_server(&stub.url).with_codebase("A".into());
@@ -619,9 +600,9 @@ async fn no_op_job_does_not_replace_persisted_catalog_totals() {
     let stub = Stub::serve(vec![
         Reply::Answer {
             status: "200 OK", headers: Vec::new(),
-            body: r#"{"success":true,"data":[{"path":"source.rs","size":2048}],"page":0,"pageSize":1000,"total":1}"#.into(),
+            body: r#"{"success":true,"data":[{"path":"source.rs","size":2048,"status":"Embedded"}],"page":0,"pageSize":1000,"total":1}"#.into(),
         },
-        Reply::ok(r#"{"completedAt":"2026-10-01T00:00:00Z","filesToEmbed":0,"filesToDelete":0,"filesEmbedded":0,"filesDeleted":0,"filesFailed":0,"chunkCount":91234567}"#),
+        Reply::ok(r#"{"completedAt":"2026-10-01T00:00:00Z","filesToEmbed":0,"filesToDelete":0,"filesEmbedded":0,"filesDeleted":0,"filesSkipped":0,"filesFailed":0,"chunkCount":91234567}"#),
     ])
     .await;
     let client = Client::for_test_server(&stub.url).with_codebase("A".into());
@@ -649,7 +630,7 @@ async fn active_local_work_never_borrows_a_previous_jobs_progress() {
             headers: Vec::new(),
             body: EMPTY_CATALOG_PAGE.into(),
         },
-        Reply::ok(r#"{"filesToEmbed":73,"filesEmbedded":41,"filesFailed":0,"completedAt":"old-completion","error":"old worker failure"}"#),
+        Reply::ok(r#"{"filesToEmbed":73,"filesToDelete":0,"filesEmbedded":41,"filesDeleted":0,"filesSkipped":0,"filesFailed":0,"completedAt":"old-completion","error":"old worker failure"}"#),
     ])
     .await;
     let client = Client::for_test_server(&stub.url).with_codebase("A".into());
@@ -688,7 +669,10 @@ async fn a_failed_server_job_exposes_its_diagnostic_before_completion_evidence()
     let reason = format!("{}\r\n```\r\nraw server detail\r\n", "failure".repeat(40));
     let job = serde_json::json!({
         "filesToEmbed": 12,
+        "filesToDelete": 0,
         "filesEmbedded": 8,
+        "filesDeleted": 0,
+        "filesSkipped": 0,
         "filesFailed": 4,
         "startedAt": "started-evidence",
         "completedAt": "completed-evidence",

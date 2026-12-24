@@ -102,11 +102,8 @@ pub async fn list_codebases(client: &Client) -> Result<String, ToolError> {
                     } else {
                         &codebase.display_name
                     },
-                    enum_label(&codebase.source_kind, &["Local", "Vcs"]),
-                    enum_label(
-                        &codebase.visibility,
-                        &["Personal", "Organization", "Global"]
-                    ),
+                    codebase.source_kind,
+                    codebase.visibility,
                     codebase.revision.as_deref().unwrap_or("-"),
                     codebase.graph_generation,
                     codebase.graph_materialized_generation,
@@ -208,13 +205,13 @@ pub async fn current_context(
 }
 
 /// The file counts of the copy. A skipped file (build output) is complete:
-/// never pending or failed. A server older than skipped files reports none.
+/// never pending or failed.
 async fn file_counts(client: &Client, codebase: &str) -> String {
     match client
-        .get::<api::CodebaseStats>(&format!("/v1/codebases/{codebase}/stats"))
+        .get::<api::CatalogCounts>(&format!("/v1/codebases/{codebase}/stats"))
         .await
     {
-        Ok(stats) => stats.counts().to_string(),
+        Ok(counts) => counts.to_string(),
         Err(error) => format!("unavailable: {error}"),
     }
 }
@@ -541,20 +538,6 @@ async fn fetch_codebases(client: &Client) -> Result<Vec<api::CodebaseSummary>> {
         }
     }
     Ok(all)
-}
-
-fn enum_label(value: &serde_json::Value, numeric: &[&str]) -> String {
-    value
-        .as_str()
-        .map(str::to_string)
-        .or_else(|| {
-            value
-                .as_u64()
-                .and_then(|index| usize::try_from(index).ok())
-                .and_then(|index| numeric.get(index).copied())
-                .map(str::to_string)
-        })
-        .unwrap_or_else(|| value.to_string())
 }
 
 async fn graph_clusters(

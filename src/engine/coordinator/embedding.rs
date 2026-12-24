@@ -88,7 +88,7 @@ impl JobObserver {
         let terminal = initial_job_result(job_id, job);
         self.update(|status| {
             status.files_embedded = u64::try_from(job.files_embedded).ok();
-            status.files_to_embed = job.files_to_embed.and_then(|n| u64::try_from(n).ok());
+            status.files_to_embed = u64::try_from(job.files_to_embed).ok();
             status.files_failed = u64::try_from(job.files_failed).ok();
             status.error = match &terminal {
                 Some(Err(reason)) => Some(reason.clone()),
@@ -161,9 +161,8 @@ pub(crate) fn initial_job_result(job_id: &str, job: &api::JobStatus) -> Option<R
     if job.files_embedded < 0
         || job.files_skipped < 0
         || job.files_failed < 0
-        || job
-            .files_to_embed
-            .is_some_and(|n| n < 0 || job.files_settled() > n)
+        || job.files_to_embed < 0
+        || job.files_settled() > job.files_to_embed
     {
         return Some(Err(format!(
             "embedding job {job_id} reported invalid progress counters"
