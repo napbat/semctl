@@ -402,9 +402,7 @@ async fn a_codebase_selector_resolves_a_directory_path_to_its_codebase() {
         );
     }
 
-    let server = Server::start(
-        |_| json!({"success": true, "data": [], "page": 0, "pageSize": 1, "total": 0}),
-    );
+    let server = Server::start(|_| no_codebases());
     let output = checkout
         .run(
             &server,
