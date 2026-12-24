@@ -3,26 +3,12 @@ use serde_json::json;
 use super::*;
 use crate::client::stub::{Reply, Stub};
 
-const TREE: &str = r#"[{"name":"a.rs","path":"a.rs","isDirectory":false},{"name":"b.rs","path":"b.rs","isDirectory":false},{"name":"isolated.rs","path":"isolated.rs","isDirectory":false}]"#;
+const TREE: &str = r#"[{"name":"a.rs","path":"a.rs","isDirectory":false,"status":"Pending"},{"name":"b.rs","path":"b.rs","isDirectory":false,"status":"Failed"},{"name":"isolated.rs","path":"isolated.rs","isDirectory":false,"status":"Embedded"}]"#;
+const SETTLED_TREE: &str =
+    r#"[{"name":"a.rs","path":"a.rs","isDirectory":false,"status":"Embedded"}]"#;
 const PROJECTS: &str = r#"{"projects":[],"groups":[]}"#;
-fn page(data: &serde_json::Value, total: u32, number: u32) -> Reply {
-    Reply::Answer {
-        status: "200 OK",
-        headers: Vec::new(),
-        body: json!({"success":true,"data":data,"total":total,"page":number,"pageSize":1000})
-            .to_string(),
-    }
-}
-fn files() -> Reply {
-    page(
-        &json!([
-            {"path":"a.rs","size":1,"status":"Pending"},
-            {"path":"b.rs","size":1,"status":"Failed"},
-            {"path":"isolated.rs","size":1,"status":"Embedded"}
-        ]),
-        3,
-        0,
-    )
+fn page(data: &serde_json::Value, next: Option<&str>) -> Reply {
+    Reply::cursor_page(&data.to_string(), None, next)
 }
 fn failure(status: &'static str, code: &str) -> Reply {
     Reply::Answer {
@@ -56,27 +42,22 @@ async fn pending_and_failed_embeddings_preserve_all_available_structure_and_exac
         ),
         page(
             &json!([{"from":"a.rs","to":"b.rs","importPath":"first"}]),
-            2,
-            0,
+            Some("i1"),
         ),
         page(
             &json!([{"from":"b.rs","to":"a.rs","importPath":"back"}]),
-            2,
-            1,
+            None,
         ),
         page(
             &json!([{"fromFile":"a.rs","toFile":"b.rs","name":"First","moniker":"b.rs#10",
                      "nameRange":definition(10),"range":definition(10)}]),
-            2,
-            0,
+            Some("s1"),
         ),
         page(
             &json!([{"fromFile":"b.rs","toFile":"a.rs","name":"Back","moniker":"a.rs#20",
                      "nameRange":definition(20),"range":definition(20)}]),
-            2,
-            1,
+            None,
         ),
-        files(),
     ])
     .await;
     let client = Client::for_test_server(&stub.url).with_codebase("A".into());
@@ -104,14 +85,13 @@ async fn pending_and_failed_embeddings_preserve_all_available_structure_and_exac
     assert_eq!(display["truncated"], true);
     assert!(display.get("loading").is_none());
     let heads = stub.request_lines();
-    assert_eq!(heads.len(), 7);
+    assert_eq!(heads.len(), 6, "the tree is the only file read: {heads:?}");
     assert!(heads[0].starts_with("GET /v1/codebases/A/files/tree "));
     assert!(heads[1].starts_with("GET /v1/codebases/A/projects "));
-    assert!(heads[2].contains("/graph/imports?page=0&pageSize=1000"));
-    assert!(heads[3].contains("/graph/imports?page=1&pageSize=1000"));
-    assert!(heads[4].contains("/graph/symbol-edges?page=0&pageSize=1000"));
-    assert!(heads[5].contains("/graph/symbol-edges?page=1&pageSize=1000"));
-    assert!(heads[6].contains("/files?page=0&pageSize=1000"));
+    assert!(heads[2].contains("/graph/imports?pageSize=1000 "));
+    assert!(heads[3].contains("/graph/imports?pageSize=1000&cursor=i1 "));
+    assert!(heads[4].contains("/graph/symbol-edges?pageSize=1000 "));
+    assert!(heads[5].contains("/graph/symbol-edges?pageSize=1000&cursor=s1 "));
 }
 
 #[tokio::test]
@@ -121,11 +101,6 @@ async fn loading_layers_return_catalog_immediately_without_waiting_or_inventing_
         Reply::loading("5"),
         Reply::loading("5"),
         Reply::loading("5"),
-        page(
-            &json!([{ "path":"a.rs", "size":1, "status":"Removing" }]),
-            1,
-            0,
-        ),
     ])
     .await;
     let client = Client::for_test_server(&stub.url).with_codebase("A".into());
@@ -140,9 +115,7 @@ async fn loading_layers_return_catalog_immediately_without_waiting_or_inventing_
     assert_eq!(display["nodes"].as_array().unwrap().len(), 4);
     assert_eq!(display["truncated"], true);
     assert_eq!(display["loading"], true);
-    assert_eq!(node(&display, "a.rs")["indexing"], "unknown");
-    assert!(node(&display, "b.rs").get("indexing").is_none());
-    assert!(node(&display, "isolated.rs").get("indexing").is_none());
+    assert_eq!(node(&display, "a.rs")["indexing"], "pending");
     assert!(output.text.contains("Projects unavailable"));
     assert!(output.text.contains("Resolved imports unavailable"));
     assert!(output.text.contains("Resolved symbol bindings unavailable"));
@@ -157,7 +130,7 @@ async fn loading_layers_return_catalog_immediately_without_waiting_or_inventing_
             .contains("resolved symbol bindings (total unknown)")
     );
     assert!(!output.text.contains("0 of 0"));
-    assert_eq!(stub.requests(), 5);
+    assert_eq!(stub.requests(), 4);
 }
 
 #[tokio::test]
@@ -167,12 +140,10 @@ async fn incomplete_pages_preserve_available_relationships_with_explicit_caveats
         Reply::ok(PROJECTS),
         page(
             &json!([{"from":"a.rs","to":"b.rs","importPath":"kept"}]),
-            2,
-            0,
+            Some("i1"),
         ),
         Reply::loading("1"),
-        page(&json!([]), 2, 0),
-        files(),
+        page(&json!([]), None),
     ])
     .await;
     let client = Client::for_test_server(&stub.url).with_codebase("A".into());
@@ -190,29 +161,6 @@ async fn incomplete_pages_preserve_available_relationships_with_explicit_caveats
             .any(|edge| edge["label"] == "imports · kept")
     );
     assert!(output.text.contains("Resolved imports incomplete"));
-    assert!(output.text.contains("Resolved symbol bindings incomplete"));
-}
-
-#[tokio::test]
-async fn catalog_files_survive_when_the_tree_is_temporarily_unavailable() {
-    let stub = Stub::serve(vec![
-        Reply::loading("1"),
-        Reply::ok(PROJECTS),
-        page(&json!([]), 0, 0),
-        page(&json!([]), 0, 0),
-        files(),
-    ])
-    .await;
-    let client = Client::for_test_server(&stub.url).with_codebase("A".into());
-    let output = overview(&client, QueryPresentation::Inspector)
-        .await
-        .unwrap();
-    let display = output.display.unwrap();
-    assert_eq!(display["nodes"].as_array().unwrap().len(), 4);
-    assert_eq!(display["loading"], true);
-    assert_eq!(node(&display, "a.rs")["indexing"], "pending");
-    assert_eq!(display["edges"].as_array().unwrap().len(), 0);
-    assert!(output.text.contains("File tree unavailable"));
 }
 
 #[tokio::test]
@@ -238,11 +186,9 @@ async fn auth_transport_unknown_conflicts_unsupported_routes_and_invalid_payload
         Reply::ok(PROJECTS),
         page(
             &json!([{"from":"../bad","to":"a.rs","importPath":"bad"}]),
-            1,
-            0,
+            None,
         ),
-        page(&json!([]), 0, 0),
-        files(),
+        page(&json!([]), None),
     ])
     .await;
     let client = Client::for_test_server(&stub.url).with_codebase("A".into());
@@ -258,11 +204,10 @@ async fn auth_transport_unknown_conflicts_unsupported_routes_and_invalid_payload
 #[tokio::test]
 async fn truly_empty_relationship_layers_are_reported_as_zero_not_as_unavailable() {
     let stub = Stub::serve(vec![
-        Reply::ok(TREE),
+        Reply::ok(SETTLED_TREE),
         Reply::ok(PROJECTS),
-        page(&json!([]), 0, 0),
-        page(&json!([]), 0, 0),
-        page(&json!([]), 0, 0),
+        page(&json!([]), None),
+        page(&json!([]), None),
     ])
     .await;
     let client = Client::for_test_server(&stub.url).with_codebase("A".into());
@@ -272,23 +217,4 @@ async fn truly_empty_relationship_layers_are_reported_as_zero_not_as_unavailable
     assert!(output.text.contains("0 of 0 resolved symbol bindings"));
     assert!(!output.text.contains("unavailable"));
     assert_eq!(output.display.unwrap()["truncated"], false);
-}
-
-#[tokio::test]
-async fn incomplete_pages_without_typed_loading_do_not_request_loading_refresh() {
-    let stub = Stub::serve(vec![
-        Reply::ok(TREE),
-        Reply::ok(PROJECTS),
-        page(&json!([]), 2, 0),
-        page(&json!([]), 0, 0),
-        files(),
-    ])
-    .await;
-    let client = Client::for_test_server(&stub.url).with_codebase("A".into());
-    let output = overview(&client, QueryPresentation::Inspector)
-        .await
-        .unwrap();
-    let display = output.display.unwrap();
-    assert_eq!(display["truncated"], true);
-    assert!(display.get("loading").is_none());
 }

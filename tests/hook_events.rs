@@ -156,8 +156,7 @@ fn catalog(paths: &[&str]) -> String {
         .iter()
         .map(|path| json!({"path": path, "size": 12, "status": "Embedded", "contentHash": "h"}))
         .collect();
-    json!({"success": true, "data": rows, "total": rows.len(), "page": 0, "pageSize": 1000})
-        .to_string()
+    json!({"success": true, "data": rows, "nextCursor": null, "pageSize": 1000}).to_string()
 }
 
 fn context(stdout: &str) -> String {
@@ -171,12 +170,8 @@ fn context(stdout: &str) -> String {
 #[tokio::test]
 async fn a_missing_read_path_names_the_one_indexed_file_with_that_name() {
     let fixture = Fixture::new("");
-    let (server, requests) = catalog_server(catalog(&[
-        "src/config/cfg.rs",
-        "src/gone/cfg.rs",
-        "src/lib.rs",
-    ]))
-    .await;
+    let (server, requests) =
+        catalog_server(catalog(&["src/config/cfg.rs", "src/gone/cfg.rs"])).await;
     let input = fixture.event(
         "PostToolUseFailure",
         &json!({
@@ -194,11 +189,10 @@ async fn a_missing_read_path_names_the_one_indexed_file_with_that_name() {
         "a deleted indexed file is not suggested: {text}"
     );
     let lines = requests.lock().expect("request log").clone();
-    assert!(
-        lines
-            .iter()
-            .all(|line| line.starts_with("GET /v1/codebases/A/files?")),
-        "{lines:?}"
+    assert_eq!(
+        lines,
+        ["GET /v1/codebases/A/files?pageSize=1000&name=cfg.rs HTTP/1.1"],
+        "the server looks the name up"
     );
     let records = fixture.records();
     assert_eq!(records[0]["outcome"], "path_rescued", "{records:?}");

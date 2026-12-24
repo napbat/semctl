@@ -1,4 +1,5 @@
-//! Skipped files (build output) against today's server and #214.
+//! Skipped files (build output), the pages of `list_files`, and the catalog
+//! totals of `sync_status`.
 
 use super::*;
 
@@ -38,10 +39,11 @@ async fn file_tree_marks_skipped_build_output() {
 }
 
 #[tokio::test]
-async fn list_files_marks_skipped_build_output_and_leaves_todays_rows_plain() {
-    let stub = Stub::serve(vec![Reply::page(
+async fn list_files_marks_skipped_build_output() {
+    let stub = Stub::serve(vec![Reply::cursor_page(
         r#"[{"path":"dist/app.js","size":9,"status":"Skipped","skipReason":"build_output"},{"path":"src/lib.rs","size":5,"status":"Embedded"}]"#,
-        2,
+        Some(2),
+        None,
     )])
     .await;
     let client = Client::for_test_server(&stub.url).with_codebase("A".to_string());
@@ -53,44 +55,86 @@ async fn list_files_marks_skipped_build_output_and_leaves_todays_rows_plain() {
         "{text}"
     );
     assert!(text.contains("| `src/lib.rs` | 5 |"), "{text}");
+    assert!(text.contains("(2 of 2 files)"), "{text}");
 }
 
-async fn fresh_session_status(rows: &str, total: u32) -> String {
-    let stub = Stub::serve(vec![Reply::page(rows, total)]).await;
+#[tokio::test]
+async fn a_filtered_listing_is_one_request_and_names_the_next_page() {
+    let stub = Stub::serve(vec![
+        Reply::cursor_page(
+            r#"[{"path":"src/a b.rs","size":5,"status":"Embedded"}]"#,
+            Some(20_000),
+            Some("src/a b.rs"),
+        ),
+        Reply::cursor_page("[]", None, None),
+    ])
+    .await;
+    let client = Client::for_test_server(&stub.url).with_codebase("A".to_string());
+    let list = async |after| {
+        crate::query::inspection::list_files(&client, Some("SRC/"), after, Some(1))
+            .await
+            .unwrap()
+    };
+
+    let text = list(None).await;
+    assert!(
+        text.ends_with(
+            "(1 of 20000 files match `SRC/`; more follow: pass after=`src/a b.rs` for the next 1)\n"
+        ),
+        "{text}"
+    );
+    assert_eq!(
+        list(Some("src/a b.rs")).await,
+        "(no indexed files after `src/a b.rs` match `SRC/`)"
+    );
+    let lines = stub.request_lines();
+    assert_eq!(lines.len(), 2, "one request for each page: {lines:?}");
+    assert!(
+        lines[0].starts_with("GET /v1/codebases/A/files?pageSize=1&path=SRC%2F "),
+        "{lines:?}"
+    );
+    assert!(
+        lines[1].contains("&path=SRC%2F&cursor=src%2Fa%20b.rs "),
+        "{lines:?}"
+    );
+}
+
+async fn fresh_session_status(stats: &str) -> String {
+    let stub = Stub::serve(vec![Reply::ok(stats)]).await;
     let client = Client::for_test_server(&stub.url).with_codebase("A".into());
     // A fresh `semctl mcp`: the coordinator has recorded no job yet.
     let status = checkout(None, None);
-    sync_status(
+    let text = sync_status(
         &client,
         Some(&status),
         crate::query::QueryPresentation::Plain,
     )
     .await
     .unwrap()
-    .text
+    .text;
+    assert_eq!(stub.requests(), 1, "the totals are one aggregate");
+    text
 }
 
 #[tokio::test]
 async fn a_fresh_session_on_a_complete_copy_reports_it_indexed() {
-    // Today's server: every row embedded, no skip fields.
     let text = fresh_session_status(
-        r#"[{"path":"a.rs","size":1,"status":"Embedded"},{"path":"b.rs","size":1,"status":"Embedded"}]"#,
-        2,
+        r#"{"embeddedFiles":20000,"skippedFiles":0,"failedFiles":0,"pendingFiles":0,"indexedBytes":2048}"#,
     )
     .await;
+    assert!(text.contains("20000 files; 2.0 KiB (2048 bytes)"), "{text}");
     assert!(
         text.lines().next().unwrap().contains("**Indexed**"),
         "{text}"
     );
     assert!(
-        text.contains("embedded 2; skipped 0; failed 0; pending 0"),
+        text.contains("embedded 20000; skipped 0; failed 0; pending 0"),
         "{text}"
     );
 
-    // #214: a skipped file is complete, never pending.
+    // A skipped file is complete, never pending.
     let text = fresh_session_status(
-        r#"[{"path":"a.rs","size":1,"status":"Embedded"},{"path":"dist/b.js","size":1,"status":"Skipped","skipReason":"build_output"}]"#,
-        2,
+        r#"{"embeddedFiles":1,"skippedFiles":1,"failedFiles":0,"pendingFiles":0,"indexedBytes":2}"#,
     )
     .await;
     assert!(
@@ -105,8 +149,7 @@ async fn a_fresh_session_on_a_complete_copy_reports_it_indexed() {
 
     // A pending file keeps the state unknown.
     let text = fresh_session_status(
-        r#"[{"path":"a.rs","size":1,"status":"Embedded"},{"path":"b.rs","size":1,"status":"Pending"}]"#,
-        2,
+        r#"{"embeddedFiles":1,"skippedFiles":0,"failedFiles":0,"pendingFiles":1,"indexedBytes":2}"#,
     )
     .await;
     assert!(text.lines().next().unwrap().contains("unknown"), "{text}");

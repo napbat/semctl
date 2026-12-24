@@ -20,6 +20,7 @@ mod display;
 mod error;
 mod file_context;
 mod inspection;
+mod listing;
 mod overview;
 mod render;
 mod search;

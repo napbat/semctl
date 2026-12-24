@@ -336,8 +336,8 @@ struct Symbol<'a> {
 
 #[derive(Serialize)]
 struct Catalog {
-    files: u32,
-    bytes: i64,
+    files: u64,
+    bytes: u64,
     embedded: u64,
     skipped: u64,
     failed: u64,
@@ -601,7 +601,7 @@ pub(super) fn batch(client: &Client, symbols: &[api::SymbolHits]) -> Option<Valu
 pub(super) fn status(
     client: &Client,
     checkout: Option<&CoordinatorStatus>,
-    totals: &anyhow::Result<super::inspection::CatalogTotals>,
+    totals: &anyhow::Result<api::CatalogStats>,
     job: Option<(&str, &anyhow::Result<api::JobStatus>)>,
 ) -> Option<Value> {
     // Never attach a coordinator root to a canonical or differently-bound copy.
@@ -617,12 +617,12 @@ pub(super) fn status(
         data: Data::Status {
             coordinator,
             catalog: totals.as_ref().ok().map(|totals| Catalog {
-                files: totals.files,
+                files: totals.files(),
                 bytes: totals.bytes,
-                embedded: totals.counts.embedded,
-                skipped: totals.counts.skipped,
-                failed: totals.counts.failed,
-                pending: totals.counts.pending,
+                embedded: totals.embedded,
+                skipped: totals.skipped,
+                failed: totals.failed,
+                pending: totals.pending,
             }),
             catalog_error: totals.as_ref().err().map(ToString::to_string),
             job_id: job.map(|(id, _)| id),

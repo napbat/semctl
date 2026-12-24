@@ -86,6 +86,19 @@ impl Reply {
         }
     }
 
+    /// `200 OK` with a flat page envelope around `rows`, as a listing that
+    /// pages by cursor answers.
+    pub(crate) fn cursor_page(rows: &str, total: Option<u32>, next: Option<&str>) -> Self {
+        let (total, next) = (serde_json::json!(total), serde_json::json!(next));
+        Self::Answer {
+            status: "200 OK",
+            headers: Vec::new(),
+            body: format!(
+                r#"{{"success":true,"data":{rows},"total":{total},"nextCursor":{next},"pageSize":1000}}"#
+            ),
+        }
+    }
+
     /// `200 OK` with `data` and the headers of a partial graph answer.
     pub(crate) fn partial(reason: &'static str, repair: &'static str, data: &str) -> Self {
         Self::Answer {

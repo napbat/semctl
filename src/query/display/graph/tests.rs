@@ -293,7 +293,7 @@ fn file_and_external_relationships_preserve_source_direction_and_target_identity
     }];
     let value = view(GraphInput::Imports {
         edges: &imports,
-        total: 10,
+        complete: false,
     });
     assert!(has_edge(&value, "a.rs", "b.rs"));
     assert_eq!(value["edges"][0]["label"], "imports crate::b");
@@ -308,7 +308,7 @@ fn file_and_external_relationships_preserve_source_direction_and_target_identity
     }];
     let value = view(GraphInput::SymbolEdges {
         edges: &symbols,
-        total: 1,
+        complete: true,
     });
     assert!(has_edge(&value, "a.rs", "b.rs#crate::run"));
     assert_eq!(
@@ -333,7 +333,7 @@ fn file_and_external_relationships_preserve_source_direction_and_target_identity
     }];
     let value = view(GraphInput::ExternalLinks {
         links: &links,
-        total: 1,
+        complete: true,
     });
     let target = node(&value, "B:lib.rs#dep::run");
     assert!(has_edge(&value, "a.rs", "B:lib.rs#dep::run"));

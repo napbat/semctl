@@ -434,7 +434,13 @@ impl McpServer {
                 &budget,
             )
             .await?;
-        query::list_files(&client, args.path.as_deref(), args.page, args.page_size).await
+        query::list_files(
+            &client,
+            args.path.as_deref(),
+            args.after.as_deref(),
+            args.page_size,
+        )
+        .await
     }
 
     #[tool]

@@ -535,15 +535,12 @@ fn status_preserves_unknown_counters_failures_and_snapshot_copy_identity() {
         "currentStage": "Deriving", "operationsPerSecond": 1.5
     }))
     .unwrap());
-    let totals = Ok(crate::query::inspection::CatalogTotals {
-        files: 100,
+    let totals = Ok(api::CatalogStats {
+        embedded: 97,
+        skipped: 3,
+        failed: 0,
+        pending: 0,
         bytes: 4096,
-        counts: api::CatalogCounts {
-            embedded: 97,
-            skipped: 3,
-            failed: 0,
-            pending: 0,
-        },
     });
     let display = status(&client, Some(&coordinator), &totals, Some(("job", &job))).unwrap();
     assert_eq!(display["catalog"]["skipped"], 3);

@@ -709,6 +709,7 @@ fn phantom_tools(text: &str, tools: &[String]) -> Vec<String> {
         "max",
         "page",
         "page_size",
+        "after",
         "symbols",
         "references",
         "from",

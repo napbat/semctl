@@ -18,8 +18,6 @@ use crate::cli::Cli;
 use crate::client;
 /// The most indexed files that one rescue lists.
 const MAX_LISTED: usize = 3;
-/// The most catalog pages that the server fallback reads.
-const MAX_CATALOG_PAGES: u32 = 5;
 /// The bound of the server fallback, inside the event budget.
 const CATALOG_TIMEOUT: Duration = Duration::from_millis(2_500);
 
@@ -117,7 +115,7 @@ async fn indexed_named(
     let client = client::from_cli(cli)
         .ok()?
         .with_codebase(checkout.codebase.clone());
-    let lookup = crate::query::catalog_paths_named(&client, file_name, MAX_CATALOG_PAGES);
+    let lookup = crate::query::catalog_paths_named(&client, file_name);
     tokio::time::timeout(CATALOG_TIMEOUT, lookup)
         .await
         .ok()?

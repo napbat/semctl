@@ -57,15 +57,15 @@ pub(in crate::query) enum GraphInput<'a> {
     },
     Imports {
         edges: &'a [api::ImportEdge],
-        total: u32,
+        complete: bool,
     },
     SymbolEdges {
         edges: &'a [api::SymbolEdge],
-        total: u32,
+        complete: bool,
     },
     ExternalLinks {
         links: &'a [api::ExternalLink],
-        total: u32,
+        complete: bool,
     },
     Projects(&'a api::ProjectGraph),
     Outline(&'a api::FileOutline),
@@ -349,9 +349,9 @@ pub(in crate::query) fn project_graph(client: &Client, input: GraphInput<'_>) ->
         GraphInput::Types { symbol, hierarchy } => relations::types(symbol, hierarchy),
         GraphInput::Clusters { label, clusters } => clusters_view(label, clusters),
         GraphInput::Unused { page } => unused(page),
-        GraphInput::Imports { edges, total } => relations::imports(edges, total),
-        GraphInput::SymbolEdges { edges, total } => relations::symbol_edges(edges, total),
-        GraphInput::ExternalLinks { links, total } => relations::external_links(links, total),
+        GraphInput::Imports { edges, complete } => relations::imports(edges, complete),
+        GraphInput::SymbolEdges { edges, complete } => relations::symbol_edges(edges, complete),
+        GraphInput::ExternalLinks { links, complete } => relations::external_links(links, complete),
         GraphInput::Projects(projects) => relations::projects(projects),
         GraphInput::Outline(outline) => relations::outline(outline),
     };

@@ -94,8 +94,8 @@ watcher and periodic reconciliation; inspect `sync_status` before recovery.
   reasons, use `file_outline`.
 - `grep` patterns use Rust regex syntax, one line at a time: no look-around
   and no backreferences. Set `literal` for exact code such as `.unwrap()`.
-- `list_files` without a filter returns one page of up to 1000 rows; its footer
-  names the next page. A filter searches the whole catalog.
+- `list_files` returns one page of up to 1000 rows; when more follow, its footer
+  names the `after` of the next page. A filter searches the whole catalog.
 
 ## Workflow
 

@@ -449,9 +449,9 @@ pub struct ListFilesArgs {
     /// path contains it are listed (e.g. `src/auth` or `.rs`),
     /// searched across the whole catalog. Omit to list every indexed file.
     pub path: Option<String>,
-    /// Zero-based page to return when not filtering. Defaults to 0; the result
-    /// footer tells you when to request the next page. Ignored when `path` is set.
-    pub page: Option<u32>,
+    /// Continue after this path: the `after` value that the footer of the
+    /// previous page names. Omit for the first page.
+    pub after: Option<String>,
     /// Rows per page, 1–1000. Defaults to 1000 — the whole list in one call for
     /// a normal repo. Lower it to scroll a very large catalog page by page.
     pub page_size: Option<u32>,

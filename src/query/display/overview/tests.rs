@@ -7,9 +7,7 @@ fn project_overview(
     tree: &[api::FileTreeNode],
     projects: &api::ProjectGraph,
     imports: &[api::ImportEdge],
-    imports_total: u32,
     references: &[api::SymbolEdge],
-    references_total: u32,
 ) -> Result<Value, ToolError> {
     super::project_overview(
         client,
@@ -17,10 +15,9 @@ fn project_overview(
             tree,
             projects,
             imports,
-            imports_total: Some(imports_total as usize),
+            imports_complete: true,
             references,
-            references_total: Some(references_total as usize),
-            files: &[],
+            references_complete: true,
             caveats: Vec::new(),
             loading: false,
         },
@@ -66,7 +63,7 @@ fn retains_isolated_root_files_directory_containment_and_actual_parallel_self_im
         {"from":"src/main.rs","to":"src/main.rs","importPath":"self"}
     ]))
     .unwrap();
-    let value = project_overview(&client, &tree(), &projects(), &imports, 3, &[], 0).unwrap();
+    let value = project_overview(&client, &tree(), &projects(), &imports, &[]).unwrap();
     let root = node(&value, "directory", "");
     let source = node(&value, "directory", "src");
     let main = node(&value, "file", "src/main.rs");
@@ -99,7 +96,7 @@ fn retains_isolated_root_files_directory_containment_and_actual_parallel_self_im
     );
     assert_eq!(
         value,
-        project_overview(&client, &tree(), &projects(), &imports, 3, &[], 0).unwrap()
+        project_overview(&client, &tree(), &projects(), &imports, &[]).unwrap()
     );
 }
 
@@ -109,7 +106,7 @@ fn resolves_reported_manifest_children_to_their_project_without_guessing_a_root(
     let mut source = projects();
     source.projects[0].config_file = Some("src/Cargo.toml".into());
     source.groups[0].children = vec!["src/Cargo.toml".into()];
-    let value = project_overview(&client, &tree(), &source, &[], 0, &[], 0).unwrap();
+    let value = project_overview(&client, &tree(), &source, &[], &[]).unwrap();
     assert!(linked(
         &value,
         node(&value, "group", ""),
@@ -143,7 +140,7 @@ fn thousands_of_isolated_files_survive_beyond_the_mcp_carrier_budget() {
         projects: vec![],
         groups: vec![],
     };
-    let value = project_overview(&client, &files, &empty, &[], 0, &[], 0).unwrap();
+    let value = project_overview(&client, &files, &empty, &[], &[]).unwrap();
     assert_eq!(value["nodes"].as_array().unwrap().len(), 5001);
     assert_eq!(value["edges"].as_array().unwrap().len(), 5000);
     assert!(node(&value, "file", "file-4999.rs")["hit"].is_null());
@@ -170,7 +167,7 @@ fn oversized_nodes_edges_or_bytes_fail_instead_of_returning_partial_success() {
         })
         .collect();
     assert!(
-        project_overview(&client, &files, &empty, &[], 0, &[], 0)
+        project_overview(&client, &files, &empty, &[], &[])
             .unwrap_err()
             .summary()
             .contains("12000-node")
@@ -190,7 +187,7 @@ fn oversized_nodes_edges_or_bytes_fail_instead_of_returning_partial_success() {
         })
         .collect();
     assert!(
-        project_overview(&client, &huge, &empty, &[], 0, &[], 0)
+        project_overview(&client, &huge, &empty, &[], &[])
             .unwrap_err()
             .summary()
             .contains("3 MiB")
@@ -203,23 +200,15 @@ fn oversized_nodes_edges_or_bytes_fail_instead_of_returning_partial_success() {
         })
         .collect();
     assert!(
-        project_overview(
-            &client,
-            &files[..1],
-            &empty,
-            &imports,
-            u32::try_from(imports.len()).unwrap(),
-            &[],
-            0,
-        )
-        .unwrap_err()
-        .summary()
-        .contains("48000-edge")
+        project_overview(&client, &files[..1], &empty, &imports, &[],)
+            .unwrap_err()
+            .summary()
+            .contains("48000-edge")
     );
 }
 
 #[test]
-fn corrupt_tree_metadata_is_fatal_but_missing_endpoints_and_incomplete_pages_are_partial() {
+fn corrupt_tree_metadata_is_fatal_but_missing_endpoints_are_partial() {
     let client = Client::for_test("A", None);
     for bad in [
         json!([{"name":"bad.rs","path":"../bad.rs","isDirectory":false}]),
@@ -229,14 +218,14 @@ fn corrupt_tree_metadata_is_fatal_but_missing_endpoints_and_incomplete_pages_are
         json!([{"name":"a","path":"a","isDirectory":false,"children":[{"name":"x","path":"a/x","isDirectory":false}]}]),
     ] {
         let bad: Vec<api::FileTreeNode> = serde_json::from_value(bad).unwrap();
-        assert!(project_overview(&client, &bad, &projects(), &[], 0, &[], 0).is_err());
+        assert!(project_overview(&client, &bad, &projects(), &[], &[]).is_err());
     }
     let import = api::ImportEdge {
         from: "src/main.rs".into(),
         to: "missing.rs".into(),
         import_path: "missing".into(),
     };
-    let value = project_overview(&client, &tree(), &projects(), &[import], 1, &[], 0).unwrap();
+    let value = project_overview(&client, &tree(), &projects(), &[import], &[]).unwrap();
     assert_eq!(value["truncated"], true);
     assert!(
         value["edges"]
@@ -245,8 +234,6 @@ fn corrupt_tree_metadata_is_fatal_but_missing_endpoints_and_incomplete_pages_are
             .iter()
             .all(|edge| edge["kind"] != "import")
     );
-    let value = project_overview(&client, &tree(), &projects(), &[], 1, &[], 0).unwrap();
-    assert_eq!(value["truncated"], true);
 }
 
 #[test]
@@ -254,7 +241,7 @@ fn unresolved_project_child_tokens_are_preserved_without_inventing_project_ident
     let client = Client::for_test("A", None);
     let mut source = projects();
     source.groups[0].children.push("unknown".into());
-    let value = project_overview(&client, &tree(), &source, &[], 0, &[], 0).unwrap();
+    let value = project_overview(&client, &tree(), &source, &[], &[]).unwrap();
     let token = value["nodes"]
         .as_array()
         .unwrap()
@@ -286,7 +273,7 @@ fn reference_bindings_preserve_exact_names_monikers_parallel_duplicates_and_self
         reference("src/main.rs", "src/lib.rs", "WireFormat", "src/lib.rs#10"),
         reference("src/main.rs", "src/main.rs", "response", "src/main.rs#4"),
     ];
-    let value = project_overview(&client, &tree(), &projects(), &[], 0, &references, 4).unwrap();
+    let value = project_overview(&client, &tree(), &projects(), &[], &references).unwrap();
     let edges: Vec<_> = value["edges"]
         .as_array()
         .unwrap()
@@ -344,10 +331,8 @@ fn reference(from: &str, to: &str, name: &str, moniker: &str) -> api::SymbolEdge
 }
 
 #[test]
-fn references_require_valid_paths_and_bounded_evidence_but_allow_incomplete_layers() {
+fn references_require_valid_paths_and_bounded_evidence() {
     let client = Client::for_test("A", None);
-    let value = project_overview(&client, &tree(), &projects(), &[], 0, &[], 1).unwrap();
-    assert_eq!(value["truncated"], true);
     for (from, to, name, moniker) in [
         ("src/main.rs", "src", "run", "src#1"),
         ("../outside.rs", "src/lib.rs", "run", "src/lib.rs#1"),
@@ -356,11 +341,11 @@ fn references_require_valid_paths_and_bounded_evidence_but_allow_incomplete_laye
         ("src/main.rs", "src/lib.rs", "run\u{0000}", "src/lib.rs#1"),
     ] {
         let reference = reference(from, to, name, moniker);
-        assert!(project_overview(&client, &tree(), &projects(), &[], 0, &[reference], 1).is_err());
+        assert!(project_overview(&client, &tree(), &projects(), &[], &[reference]).is_err());
     }
     let reference = reference("src/main.rs", "src/lib.rs", "run", &"x".repeat(4097));
     assert!(
-        project_overview(&client, &tree(), &projects(), &[], 0, &[reference], 1)
+        project_overview(&client, &tree(), &projects(), &[], &[reference])
             .unwrap_err()
             .summary()
             .contains("evidence")
@@ -368,13 +353,15 @@ fn references_require_valid_paths_and_bounded_evidence_but_allow_incomplete_laye
 }
 
 #[test]
-fn catalog_races_preserve_known_files_and_connect_only_exact_existing_endpoints() {
+fn the_tree_states_the_index_state_and_only_exact_existing_endpoints_connect() {
     let client = Client::for_test("A", None);
-    let files: Vec<api::CodebaseFile> = serde_json::from_value(json!([
-        {"path":"src/main.rs","size":12,"status":"Pending"},
-        {"path":"src/lib.rs","size":10,"status":"Failed"},
-        {"path":"new.rs","size":4,"status":"Embedded"},
-        {"path":"future.rs","size":4,"status":"Removing"}
+    let tree: Vec<api::FileTreeNode> = serde_json::from_value(json!([
+        {"name":"future.rs","path":"future.rs","isDirectory":false,"size":4,"status":"Removing"},
+        {"name":"new.rs","path":"new.rs","isDirectory":false,"size":4,"status":"Embedded"},
+        {"name":"src","path":"src","isDirectory":true,"children":[
+            {"name":"lib.rs","path":"src/lib.rs","isDirectory":false,"size":10,"status":"Failed"},
+            {"name":"main.rs","path":"src/main.rs","isDirectory":false,"size":12,"status":"Pending"}
+        ]}
     ]))
     .unwrap();
     let imports: Vec<api::ImportEdge> = serde_json::from_value(json!([
@@ -382,26 +369,12 @@ fn catalog_races_preserve_known_files_and_connect_only_exact_existing_endpoints(
         {"from":"missing.rs","to":"src/main.rs","importPath":"unavailable"}
     ]))
     .unwrap();
-    let value = super::project_overview(
-        &client,
-        OverviewInput {
-            tree: &tree(),
-            projects: &projects(),
-            imports: &imports,
-            imports_total: Some(2),
-            references: &[],
-            references_total: Some(0),
-            files: &files,
-            caveats: Vec::new(),
-            loading: false,
-        },
-    )
-    .unwrap();
+    let value = project_overview(&client, &tree, &projects(), &imports, &[]).unwrap();
     assert_eq!(node(&value, "file", "src/main.rs")["indexing"], "pending");
     assert_eq!(node(&value, "file", "src/lib.rs")["indexing"], "failed");
     assert_eq!(node(&value, "file", "new.rs")["indexing"], "ready");
     assert_eq!(node(&value, "file", "future.rs")["indexing"], "unknown");
-    assert!(node(&value, "file", "README.md").get("indexing").is_none());
+    assert!(node(&value, "directory", "src").get("indexing").is_none());
     assert_eq!(value["truncated"], true);
     assert!(linked(
         &value,
@@ -434,7 +407,7 @@ fn stale_reference_endpoints_do_not_hide_other_exact_bindings() {
         reference("src/main.rs", "missing.rs", "stale", "missing.rs#1"),
         reference("src/main.rs", "src/lib.rs", "kept", "src/lib.rs#2"),
     ];
-    let value = project_overview(&client, &tree(), &projects(), &[], 0, &references, 2).unwrap();
+    let value = project_overview(&client, &tree(), &projects(), &[], &references).unwrap();
     assert_eq!(value["truncated"], true);
     let references: Vec<_> = value["edges"]
         .as_array()

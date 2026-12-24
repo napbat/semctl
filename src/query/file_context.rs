@@ -17,7 +17,7 @@ use std::path::Path;
 
 use tokio::task::JoinSet;
 
-use super::inspection::{GRAPH_LIST_CAP, fetch_all_pages};
+use super::listing::{GRAPH_LIST_CAP, Listing, read_edges, read_pages};
 use super::render::{hit_location, markdown_code};
 use super::{Evidence, QueryOutput, ToolError, bound_codebase, urlencode};
 use crate::client::{Client, api};
@@ -161,7 +161,7 @@ pub(crate) async fn file_context(
     client: &Client,
     request: &FileContextRequest<'_>,
 ) -> Result<QueryOutput, ToolError> {
-    bound_codebase(client, "file_context")?;
+    let codebase = bound_codebase(client, "file_context")?;
     let (accepted, mut dropped) = accept_targets(request.targets);
     if accepted.is_empty() && dropped.is_empty() {
         return Err(ToolError::new(
@@ -185,17 +185,20 @@ pub(crate) async fn file_context(
         })
         .collect();
     let mut truncated = false;
+    let unread = |error: anyhow::Error| ToolError::from_client("file_context", &error).summary();
     let imports = if request.parts.has(Part::Imports) && !file_paths.is_empty() {
-        let list = edge_list::<api::ImportEdge>(client, "imports", &file_paths).await;
-        truncated |= list.as_ref().is_ok_and(|list| list.capped);
-        Some(list)
+        let url = edges_of(codebase, "imports", &file_paths);
+        let list = read_edges::<api::ImportEdge>(client, &url).await;
+        truncated |= list.as_ref().is_ok_and(|list| !list.complete);
+        Some(list.map_err(unread))
     } else {
         None
     };
     let links = if request.parts.has(Part::ExternalLinks) && !file_paths.is_empty() {
-        let list = edge_list::<api::ExternalLink>(client, "external-links", &file_paths).await;
-        truncated |= list.as_ref().is_ok_and(|list| list.capped);
-        Some(list)
+        let url = edges_of(codebase, "external-links", &file_paths);
+        let list = read_pages::<api::ExternalLink>(client, &url).await;
+        truncated |= list.as_ref().is_ok_and(|list| !list.complete);
+        Some(list.map_err(unread))
     } else {
         None
     };
@@ -339,8 +342,8 @@ async fn answer_targets(
 /// The lists that every card reads its rows from.
 struct Lists<'a> {
     callers: &'a BTreeMap<(usize, String), Callers>,
-    imports: Option<&'a Result<EdgeList<api::ImportEdge>, String>>,
-    links: Option<&'a Result<EdgeList<api::ExternalLink>, String>>,
+    imports: Option<&'a Result<Listing<api::ImportEdge>, String>>,
+    links: Option<&'a Result<Listing<api::ExternalLink>, String>>,
 }
 
 fn render_card(out: &mut String, parts: &Parts, lists: &Lists<'_>, index: usize, card: &Card) {
@@ -494,37 +497,18 @@ async fn lookup_callers(
     callers
 }
 
-/// The rows of a paginated graph endpoint that touch the file targets, read
-/// once for every target. The server keeps the import edges from or to one of
-/// `paths`, and the external links from one of them.
-struct EdgeList<T> {
-    rows: Vec<T>,
-    /// The list reached [`GRAPH_LIST_CAP`] before its total.
-    capped: bool,
-}
-
-async fn edge_list<T: serde::de::DeserializeOwned>(
-    client: &Client,
-    endpoint: &str,
-    paths: &[&str],
-) -> Result<EdgeList<T>, String> {
-    let codebase = client.codebase().map_err(|error| format!("{error:#}"))?;
+/// The listing of a graph endpoint that touches the file targets, one for
+/// every target. The server keeps the import edges from or to one of `paths`,
+/// and the external links from one of them.
+fn edges_of(codebase: &str, endpoint: &str, paths: &[&str]) -> String {
     let filter: Vec<String> = paths
         .iter()
         .map(|path| format!("path={}", urlencode(path)))
         .collect();
-    let (rows, total) = fetch_all_pages::<T>(
-        client,
-        &format!(
-            "/v1/codebases/{codebase}/graph/{endpoint}?{}",
-            filter.join("&")
-        ),
-        GRAPH_LIST_CAP,
+    format!(
+        "/v1/codebases/{codebase}/graph/{endpoint}?{}",
+        filter.join("&")
     )
-    .await
-    .map_err(|error| ToolError::from_client("file_context", &error).summary())?;
-    let capped = rows.len() < total as usize;
-    Ok(EdgeList { rows, capped })
 }
 
 /// Write `label (shown of total): a, b, c`, or nothing for an empty list.
@@ -633,7 +617,7 @@ fn render_callers(
 fn render_imports(
     out: &mut String,
     path: &str,
-    imports: Result<&EdgeList<api::ImportEdge>, &String>,
+    imports: Result<&Listing<api::ImportEdge>, &String>,
 ) {
     let imports = match imports {
         Ok(imports) => imports,
@@ -662,7 +646,7 @@ fn render_imports(
     if outgoing.is_empty() && incoming.is_empty() {
         out.push_str("imports: none recorded\n");
     }
-    if imports.capped {
+    if !imports.complete {
         writeln!(
             out,
             "note: the import list stopped at {GRAPH_LIST_CAP} rows; more edges can exist"
@@ -671,11 +655,7 @@ fn render_imports(
     }
 }
 
-fn render_links(
-    out: &mut String,
-    path: &str,
-    links: Result<&EdgeList<api::ExternalLink>, &String>,
-) {
+fn render_links(out: &mut String, path: &str, links: Result<&Listing<api::ExternalLink>, &String>) {
     let links = match links {
         Ok(links) => links,
         Err(reason) => {
@@ -700,7 +680,7 @@ fn render_links(
         own.len(),
         MAX_EDGE_ROWS,
     );
-    if links.capped {
+    if !links.complete {
         writeln!(
             out,
             "note: the link list stopped at {GRAPH_LIST_CAP} rows; more links can exist"

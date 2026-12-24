@@ -207,11 +207,8 @@ pub async fn current_context(
 /// The file counts of the copy. A skipped file (build output) is complete:
 /// never pending or failed.
 async fn file_counts(client: &Client, codebase: &str) -> String {
-    match client
-        .get::<api::CatalogCounts>(&format!("/v1/codebases/{codebase}/stats"))
-        .await
-    {
-        Ok(counts) => counts.to_string(),
+    match super::inspection::catalog_stats(client, codebase).await {
+        Ok(stats) => stats.to_string(),
         Err(error) => format!("unavailable: {error}"),
     }
 }

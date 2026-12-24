@@ -80,13 +80,14 @@ async fn a_file_card_holds_its_outline_its_callers_and_both_import_directions() 
         ),
         (
             IMPORTS,
-            Reply::page(
+            Reply::cursor_page(
                 &rows(&[
                     json!({"from": "src/lib.rs", "to": "src/util.rs", "importPath": "util"}),
                     json!({"from": "src/main.rs", "to": "src/lib.rs", "importPath": "lib"}),
                     json!({"from": "src/a.rs", "to": "src/b.rs", "importPath": "b"}),
                 ]),
-                3,
+                None,
+                None,
             ),
         ),
     ])
@@ -128,10 +129,8 @@ async fn a_file_card_holds_its_outline_its_callers_and_both_import_directions() 
         stub.request_lines()
     );
     assert!(
-        stub.request_lines()
-            .iter()
-            .any(|line| line
-                .starts_with("GET /v1/codebases/c/graph/imports?path=src%2Flib.rs&page=0")),
+        stub.request_lines().iter().any(|line| line
+            .starts_with("GET /v1/codebases/c/graph/imports?path=src%2Flib.rs&pageSize=")),
         "the import list is read for the file targets only: {:?}",
         stub.request_lines()
     );
@@ -153,7 +152,7 @@ async fn concurrent_targets_keep_their_order_and_drop_only_the_unanswered_ones()
             ),
         ),
         ("GET /v1/codebases/c/graph/who-calls?", Reply::ok("[]")),
-        (IMPORTS, Reply::page("[]", 0)),
+        (IMPORTS, Reply::cursor_page("[]", None, None)),
     ])
     .await;
     let names = targets(&[

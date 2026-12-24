@@ -1,8 +1,8 @@
 //! Explicit local indexed-structure query; no source probes, model or embedding calls.
 
 use super::display::OverviewInput;
-use super::inspection::{FILES_PAGE_MAX, GRAPH_LIST_CAP};
-use super::{Client, FailureKind, QueryOutput, QueryPresentation, ToolError, api, bound_codebase};
+use super::listing::{GRAPH_LIST_CAP, Listing, read_edges_into};
+use super::{Client, QueryOutput, QueryPresentation, ToolError, api, bound_codebase};
 use crate::client::ApiFailure;
 
 pub async fn overview(
@@ -37,7 +37,7 @@ pub async fn overview(
             }
         }
     };
-    let (imports, total) = available_pages::<api::ImportEdge>(
+    let imports = available_edges::<api::ImportEdge>(
         client,
         &format!("/v1/codebases/{cb}/graph/imports"),
         "Resolved imports",
@@ -45,18 +45,10 @@ pub async fn overview(
         &mut loading,
     )
     .await?;
-    let (references, references_total) = available_pages::<api::SymbolEdge>(
+    let references = available_edges::<api::SymbolEdge>(
         client,
         &format!("/v1/codebases/{cb}/graph/symbol-edges"),
         "Resolved symbol bindings",
-        &mut caveats,
-        &mut loading,
-    )
-    .await?;
-    let (files, _) = available_pages::<api::CodebaseFile>(
-        client,
-        &format!("/v1/codebases/{cb}/files"),
-        "Per-file indexing metadata",
         &mut caveats,
         &mut loading,
     )
@@ -66,11 +58,10 @@ pub async fn overview(
         OverviewInput {
             tree: &tree,
             projects: &projects,
-            imports: &imports,
-            imports_total: total,
-            references: &references,
-            references_total,
-            files: &files,
+            imports: &imports.rows,
+            imports_complete: imports.complete,
+            references: &references.rows,
+            references_complete: references.complete,
             caveats,
             loading,
         },
@@ -111,52 +102,21 @@ fn unavailable_layer(
     }
 }
 
-async fn available_pages<T: serde::de::DeserializeOwned>(
+async fn available_edges<T: serde::de::DeserializeOwned>(
     client: &Client,
     endpoint: &str,
     label: &str,
     caveats: &mut Vec<String>,
     loading: &mut bool,
-) -> Result<(Vec<T>, Option<usize>), ToolError> {
-    let mut rows = Vec::new();
-    let mut total = None;
-    for page in 0.. {
-        let path = format!("{endpoint}?page={page}&pageSize={FILES_PAGE_MAX}");
-        let result = match client.get_page::<T>(&path).await {
-            Ok(result) => result,
-            Err(error) => {
-                unavailable_layer(&error, label, caveats, loading)?;
-                break;
-            }
-        };
-        if result.number != page || result.items.len() > FILES_PAGE_MAX as usize {
-            return Err(ToolError::new(
-                "overview",
-                FailureKind::Unavailable,
-                format!("{label} returned invalid pagination metadata."),
-            ));
-        }
-        let reported = result.total as usize;
-        total = Some(reported);
-        let got = result.items.len();
-        rows.extend(result.items);
-        if rows.len() > reported {
-            return Err(ToolError::new(
-                "overview",
-                FailureKind::Unavailable,
-                format!("{label} returned more rows than its reported total."),
-            ));
-        }
-        if got == 0 || rows.len() >= reported || rows.len() >= GRAPH_LIST_CAP {
-            break;
-        }
+) -> Result<Listing<T>, ToolError> {
+    let mut listing = Listing::default();
+    if let Err(error) = read_edges_into(client, endpoint, &mut listing).await {
+        unavailable_layer(&error, label, caveats, loading)?;
     }
-    if let Some(total) = total
-        && rows.len() != total
-    {
-        caveats.push(format!("{label} incomplete: received {} of {total} reported rows (local fetch limit {GRAPH_LIST_CAP}). Available rows are retained.", rows.len()));
+    if !listing.complete && !listing.rows.is_empty() {
+        caveats.push(format!("{label} incomplete: received the first {} rows (local fetch limit {GRAPH_LIST_CAP}). Available rows are retained.", listing.rows.len()));
     }
-    Ok((rows, total))
+    Ok(listing)
 }
 
 #[cfg(test)]
