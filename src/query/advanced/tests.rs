@@ -357,18 +357,13 @@ async fn context_with_stats(stats: &str) -> String {
 }
 
 #[tokio::test]
-async fn context_counts_skipped_files_as_complete_and_reads_their_absence_as_zero() {
+async fn context_counts_skipped_files_as_complete() {
     let text = context_with_stats(
         r#"{"embeddedFiles":7,"skippedFiles":2,"failedFiles":0,"pendingFiles":1}"#,
     )
     .await;
     assert!(
         text.contains("| files | `embedded 7; skipped 2; failed 0; pending 1` |"),
-        "{text}"
-    );
-    let text = context_with_stats(r#"{"embeddedFiles":9,"failedFiles":0,"pendingFiles":0}"#).await;
-    assert!(
-        text.contains("| files | `embedded 9; skipped 0; failed 0; pending 0` |"),
         "{text}"
     );
 }

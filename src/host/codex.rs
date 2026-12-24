@@ -5,9 +5,7 @@ use anyhow::Result;
 
 use super::mcp_config::{ConfigShape, Syntax};
 use super::plugin_cli::{CliStdio, HostCli};
-use super::{
-    HookEnvironment, Host, HostStatus, Integration, MARKETPLACE_NAME, MARKETPLACE_SLUG, PLUGIN,
-};
+use super::{HookEnvironment, Host, HostStatus, Integration, MARKETPLACE_SLUG, PLUGIN};
 use crate::mcp::presentation::Presentation;
 use crate::term::print_hint;
 
@@ -117,13 +115,6 @@ impl Integration for Codex {
         Some(format!(
             "Install Codex CLI, then:\n    codex plugin marketplace add {MARKETPLACE_SLUG}\n    codex plugin add {PLUGIN}\n    then run /hooks in Codex to trust the semctl hooks"
         ))
-    }
-
-    fn remove_legacy(&self) {
-        // Drop the old plugin + marketplace (same names, previous-repo source) so
-        // `install` re-adds the marketplace from the current slug.
-        CODEX.tolerate(&["plugin", "remove", PLUGIN]);
-        CODEX.tolerate(&["plugin", "marketplace", "remove", MARKETPLACE_NAME]);
     }
 }
 

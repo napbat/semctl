@@ -215,12 +215,12 @@ async fn wait_for_job(client: &Client, job_id: &str) -> Result<()> {
                 embedded = job.files_embedded,
                 skipped = job.files_skipped,
                 failed = job.files_failed,
-                pending = ?job.files_pending(),
-                deleted = ?job.files_deleted,
-                planned_embed = ?job.files_to_embed,
-                planned_delete = ?job.files_to_delete,
+                pending = job.files_pending(),
+                deleted = job.files_deleted,
+                planned_embed = job.files_to_embed,
+                planned_delete = job.files_to_delete,
                 files_per_sec = ?job.operations_per_second,
-                "{}: reported file counts (None means unknown)",
+                "{}: reported file counts",
                 phase(&job),
             );
             next_progress = now + PROGRESS_EVERY;
@@ -252,10 +252,10 @@ mod tests {
 
     fn job(completed: bool, failed: i64, error: Option<&str>) -> api::JobStatus {
         api::JobStatus {
-            files_to_embed: Some(12),
-            files_to_delete: Some(3),
+            files_to_embed: 12,
+            files_to_delete: 3,
             files_embedded: 7,
-            files_deleted: Some(2),
+            files_deleted: 2,
             files_failed: failed,
             files_skipped: 0,
             chunk_count: Some(21),
@@ -300,12 +300,8 @@ mod tests {
     }
 
     #[test]
-    fn completion_does_not_require_matching_or_present_plan_counts() {
+    fn completion_does_not_require_matching_plan_counts() {
         let mut completed = job(true, 0, None);
-        assert!(terminal_result("job-4", &completed).unwrap());
-        completed.files_to_embed = None;
-        completed.files_to_delete = None;
-        completed.files_deleted = None;
         assert!(terminal_result("job-4", &completed).unwrap());
         completed.completed_at = None;
         assert!(!terminal_result("job-4", &completed).unwrap());
@@ -316,15 +312,7 @@ mod tests {
         // #214: 12 planned, 7 embedded, 5 skipped build-output files, graph pending.
         let mut covered = job(false, 0, None);
         covered.files_skipped = 5;
-        assert_eq!(covered.files_pending(), Some(0));
+        assert_eq!(covered.files_pending(), 0);
         assert!(!terminal_result("job-5", &covered).unwrap());
-        // Today's server sends no skipped counter: 7 of 12 settled is pending.
-        let today: api::JobStatus = serde_json::from_value(serde_json::json!({
-            "filesToEmbed": 12, "filesToDelete": 0, "filesEmbedded": 7, "filesFailed": 0,
-            "startedAt": "s"
-        }))
-        .unwrap();
-        assert_eq!(today.files_skipped, 0);
-        assert_eq!(today.files_pending(), Some(5));
     }
 }

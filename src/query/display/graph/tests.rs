@@ -236,7 +236,7 @@ fn type_hierarchy_preserves_external_identity_origin_depth_and_incompleteness() 
 }
 
 #[test]
-fn clusters_are_membership_only_and_unused_preserves_current_and_legacy_page_facts() {
+fn clusters_are_membership_only_and_unused_preserves_page_facts() {
     let clusters = [api::GraphCluster {
         index: 7,
         size: 3,
@@ -262,26 +262,26 @@ fn clusters_are_membership_only_and_unused_preserves_current_and_legacy_page_fac
             .unwrap()
             .contains("same-hash")
     );
-    for carrier in ["data", "items"] {
-        let mut source = json!({"total":9,"page":2,"pageSize":1});
-        source[carrier] = json!([{
+    let page: api::Page<api::UnusedDefinition> = serde_json::from_value(json!({
+        "total":9, "page":2, "pageSize":1,
+        "data":[{
             "definition":{"domainId":"code","id":"unused","score":0,"snippet":"","symbol":"unused"},
             "reason":"No resolved incoming references", "completenessCaveat":"Dynamic references are not covered"
-        }]);
-        let page: api::Page<api::UnusedDefinition> = serde_json::from_value(source).unwrap();
-        let value = view(GraphInput::Unused { page: &page });
-        assert_eq!(value["edges"], json!([]));
-        assert_eq!(
-            node(&value, "unused")["detail"],
-            "No resolved incoming references"
-        );
-        assert!(
-            value["caveats"]
-                .as_array()
-                .unwrap()
-                .contains(&json!("Dynamic references are not covered"))
-        );
-    }
+        }]
+    }))
+    .unwrap();
+    let value = view(GraphInput::Unused { page: &page });
+    assert_eq!(value["edges"], json!([]));
+    assert_eq!(
+        node(&value, "unused")["detail"],
+        "No resolved incoming references"
+    );
+    assert!(
+        value["caveats"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("Dynamic references are not covered"))
+    );
 }
 
 #[test]

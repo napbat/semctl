@@ -154,7 +154,7 @@ async fn catalog_server(body: String) -> (String, Arc<Mutex<Vec<String>>>) {
 fn catalog(paths: &[&str]) -> String {
     let rows: Vec<Value> = paths
         .iter()
-        .map(|path| json!({"path": path, "size": 12, "language": "rust", "contentHash": "h"}))
+        .map(|path| json!({"path": path, "size": 12, "status": "Embedded", "contentHash": "h"}))
         .collect();
     json!({"success": true, "data": rows, "total": rows.len(), "page": 0, "pageSize": 1000})
         .to_string()

@@ -17,8 +17,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, ensure};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 
+use super::binding::SyncRefusal;
 use super::blocking::Cancellation;
-use super::walker::IGNORE_FILES;
+use super::walker::{FORMER_IGNORE_FILE, IGNORE_FILE};
 
 #[derive(Clone, PartialEq, Eq)]
 enum State {
@@ -256,10 +257,15 @@ impl SourcePolicy {
             }
             return Ok(());
         }
-        let custom = self.sources.rules(
-            directory,
-            IGNORE_FILES.iter().map(|name| directory.join(name)),
-        )?;
+        // Git never read this file, so it matters only in a folder. Observe it,
+        // so that a file that appears during a sync stops that sync too.
+        let former = directory.join(FORMER_IGNORE_FILE);
+        if self.sources.observe(&former)?.0 != State::Missing {
+            return Err(SyncRefusal::former_ignore_file(&self.root, former).into());
+        }
+        let custom = self
+            .sources
+            .rules(directory, [directory.join(IGNORE_FILE)])?;
         let ignore = self.sources.rules(directory, [directory.join(".ignore")])?;
         let gitignore = self
             .sources
@@ -548,7 +554,8 @@ fn is_rule_path(path: &Path) -> bool {
         name == ".git"
             || name == ".gitignore"
             || name == ".ignore"
-            || IGNORE_FILES.iter().any(|value| name == *value)
+            || name == IGNORE_FILE
+            || name == FORMER_IGNORE_FILE
     }) || path.ends_with(".git/config")
         || path.ends_with(".git/info/exclude")
 }

@@ -130,15 +130,11 @@ fn failure(code: &str, details: &str) -> Value {
     json!({"success": false, "errors": [{"code": code, "message": "refused", "details": details}]})
 }
 
-/// The answer to one request line, such as `GET /v1/whoami HTTP/1.1`.
+/// The answer to one request line, such as `POST /v1/codebases HTTP/1.1`.
 fn answer(line: &str, lookup: Lookup) -> (&'static str, Value) {
     let target = line.strip_suffix(" HTTP/1.1").unwrap_or(line);
     let (method, path) = target.split_once(' ').unwrap_or((target, ""));
     match (method, path) {
-        ("GET", "/v1/whoami") => (
-            "200 OK",
-            envelope(json!({"capabilities": ["codebase-versions", "project-keys"]})),
-        ),
         ("GET", path) if path.starts_with("/v1/codebases?sourceId=") => (
             "200 OK",
             match lookup {
@@ -156,7 +152,9 @@ fn answer(line: &str, lookup: Lookup) -> (&'static str, Value) {
         ("POST", "/v1/codebases") => ("200 OK", envelope(codebase(FRESH))),
         ("POST", path) if path == format!("/v1/codebases/{FRESH}/sync") => (
             "200 OK",
-            envelope(json!({"jobId": "job", "needContent": [], "toDelete": []})),
+            envelope(
+                json!({"codebaseId": FRESH, "jobId": "job", "needContent": [], "toDelete": []}),
+            ),
         ),
         ("PUT", path) if path.starts_with(&format!("/v1/codebases/{FRESH}/")) => {
             ("200 OK", envelope(json!({})))

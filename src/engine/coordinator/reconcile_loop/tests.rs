@@ -81,6 +81,7 @@ impl ScriptedReconciler {
 fn refusal() -> SyncRefusal {
     SyncRefusal {
         codebase_id: Some("codebase".to_string()),
+        blocked_by: None,
         reason: "The signed-in account has no codebase for the checkout.".to_string(),
         next: "Run `semctl index`.".to_string(),
     }

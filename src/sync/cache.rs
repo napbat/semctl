@@ -1,5 +1,6 @@
 //! Content hashes and stamps of the files of the last complete checkout scan.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{BufReader, ErrorKind};
@@ -13,31 +14,23 @@ use tracing::{debug, warn};
 
 use super::stamp::Stamp;
 
-/// The version of the cache file. Version 6 adds the stamp of each file. A
-/// cache of another version is not used, so the next scan reads every file.
-const SYNC_CACHE_FORMAT_VERSION: u32 = 6;
+/// The version of the cache file. A cache of another version is not used, so
+/// the next scan reads every file.
+const SYNC_CACHE_FORMAT_VERSION: u32 = 7;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub(super) struct CachedContent {
     /// The hash of the bytes that the last read of the file gave.
     pub(super) hash: String,
-    /// Whether those bytes are text, for a server that takes only text.
-    pub(super) text: bool,
     /// The stamp of the file at that read. `None` when it proves nothing
     /// (`stamp::settled`): the next scan then reads the file.
     pub(super) stamp: Option<Stamp>,
 }
 
 #[derive(Deserialize, Serialize)]
-struct StoredSyncCache {
+struct StoredSyncCache<'a> {
     format_version: u32,
-    files: HashMap<String, CachedContent>,
-}
-
-#[derive(Serialize)]
-struct StoredSyncCacheView<'a> {
-    format_version: u32,
-    files: &'a HashMap<String, CachedContent>,
+    files: Cow<'a, HashMap<String, CachedContent>>,
 }
 
 /// Cache of the content hashes of the last scan. A scan calls a file unchanged
@@ -172,20 +165,20 @@ fn read_persistent_cache(path: &Path) -> Result<Option<HashMap<String, CachedCon
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
     };
-    let stored: StoredSyncCache = serde_json::from_reader(BufReader::new(file))
+    let stored: StoredSyncCache<'_> = serde_json::from_reader(BufReader::new(file))
         .with_context(|| format!("parse {}", path.display()))?;
     if stored.format_version != SYNC_CACHE_FORMAT_VERSION {
         return Ok(None);
     }
-    Ok(Some(stored.files))
+    Ok(Some(stored.files.into_owned()))
 }
 
 /// Replace the cache file in one step. A crash during the write leaves the old
 /// cache, whose stamps are still correct for the files that they describe.
 fn write_persistent_cache(path: &Path, files: &HashMap<String, CachedContent>) -> Result<()> {
-    let stored = serde_json::to_vec(&StoredSyncCacheView {
+    let stored = serde_json::to_vec(&StoredSyncCache {
         format_version: SYNC_CACHE_FORMAT_VERSION,
-        files,
+        files: Cow::Borrowed(files),
     })
     .context("serialize sync cache")?;
     crate::config::atomic_write_private(path, &stored)
@@ -199,7 +192,6 @@ mod tests {
     fn content() -> CachedContent {
         CachedContent {
             hash: "abc123".to_string(),
-            text: true,
             stamp: None,
         }
     }
@@ -215,7 +207,6 @@ mod tests {
                 "generated.rs".to_string(),
                 CachedContent {
                     hash: "def456".into(),
-                    text: false,
                     stamp: stamp::of_file(&fs::File::open(temp.path().join("source")).unwrap()),
                 },
             ),
@@ -254,7 +245,7 @@ mod tests {
         let path = temp.path().join("cache.json");
         let stale = StoredSyncCache {
             format_version: SYNC_CACHE_FORMAT_VERSION + 1,
-            files: HashMap::from([("src/main.rs".to_string(), content())]),
+            files: Cow::Owned(HashMap::from([("src/main.rs".to_string(), content())])),
         };
         fs::write(&path, serde_json::to_vec(&stale).unwrap()).unwrap();
 

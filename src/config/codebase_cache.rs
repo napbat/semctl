@@ -118,8 +118,8 @@ impl Config {
     ///
     /// A cache without a recorded owner, or a login whose owner cannot be read,
     /// cannot prove that the cached ids belong to the new account. Such a cache
-    /// is cleared. A server that reports `codebase-versions` finds the checkouts
-    /// of the new account again by source id.
+    /// is cleared. The server finds the checkouts of the new account again by
+    /// source id.
     pub(crate) fn claim_codebase_cache(&mut self, owner: Option<String>) {
         if owner.is_none() || self.codebase_cache_owner != owner {
             self.codebase_cache.clear();
@@ -368,12 +368,12 @@ mod tests {
     }
 
     #[test]
-    fn lossy_legacy_cache_keys_cannot_authorize_a_different_checkout() {
-        let mut config = cfg(&[("/work/\u{fffd}", "legacy")]);
+    fn lossy_cache_keys_cannot_authorize_a_different_checkout() {
+        let mut config = cfg(&[("/work/\u{fffd}", "lossy")]);
         config.umbrella_roots = vec!["/work/\u{fffd}".into()];
         assert_eq!(resolved(&config, "/work/\u{fffd}"), None);
         assert_eq!(resolved(&config, "/work/\u{fffd}/child"), None);
-        assert_eq!(config.codebase_root("legacy", None), None);
+        assert_eq!(config.codebase_root("lossy", None), None);
     }
 
     #[test]

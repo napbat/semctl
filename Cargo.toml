@@ -45,7 +45,7 @@ all = { level = "warn", priority = -1 }
 
 [package]
 name = "semctl"
-version = "0.5.1"
+version = "0.6.0"
 edition = "2024"
 publish = false
 description = "semctl — command-line client for the semctx code-intelligence server. Speaks HTTP+JSON; authenticates to identity via OIDC device-code."
@@ -117,7 +117,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 rustix = { version = "1", features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]
-tempfile = "3"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",

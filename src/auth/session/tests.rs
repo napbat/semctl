@@ -11,8 +11,7 @@ fn store() -> (tempfile::TempDir, CredentialStore) {
     let directory = tempfile::tempdir().unwrap();
     let store = CredentialStore {
         state: config::StateStore {
-            current: directory.path().join("semctl"),
-            legacy: directory.path().join("semctx"),
+            directory: directory.path().join("semctl"),
         },
     };
     (directory, store)
@@ -120,10 +119,7 @@ async fn concurrent_requests_share_refresh_and_keep_the_login_generation() {
     assert_eq!(second.await.unwrap().unwrap().access_token, "new-access");
     let stored = store.load().unwrap().unwrap();
     assert_eq!(stored.tokens.refresh_token.as_deref(), Some("new-refresh"));
-    assert_eq!(
-        stored.session.unwrap().stamp.generation,
-        session.stamp.generation
-    );
+    assert_eq!(stored.session.stamp.generation, session.stamp.generation);
     server.await.unwrap();
 }
 
@@ -298,7 +294,7 @@ async fn purge_waits_for_refresh_and_credentials_do_not_reappear() {
     assert!(purge.await.unwrap().unwrap());
     server.await.unwrap();
     assert!(store.load().unwrap().is_none());
-    assert!(!store.state.current.exists());
+    assert!(!store.state.directory.exists());
     assert_eq!(store.state.generation().unwrap(), 2);
 }
 
@@ -327,7 +323,7 @@ fn purge_invalidates_an_unfinished_device_login_and_config_update() {
             .update_config(generation, |cfg| cfg.active_tenant = Some("old".into()))
             .is_err()
     );
-    assert!(!store.state.current.exists());
+    assert!(!store.state.directory.exists());
 }
 
 #[tokio::test]
@@ -344,65 +340,25 @@ async fn interrupted_login_publication_rejects_old_credentials() {
 }
 
 #[tokio::test]
-async fn legacy_credentials_migrate_only_when_the_issuer_matches() {
-    for matches in [true, false] {
-        let (_directory, store) = store();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let authority = url.clone();
-        let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            assert!(
-                read_request(&mut stream)
-                    .await
-                    .starts_with("GET /.well-known/oauth-protected-resource ")
-            );
-            respond(
-                &mut stream,
-                serde_json::json!({"authorization_servers":[authority]}),
-            )
-            .await;
-        });
-        store
-            .state
-            .save_config(&config::Config {
-                server_url: Some(url.clone()),
-                ..config::Config::default()
-            })
-            .unwrap();
-        let mut token = tokens(false);
-        let issuer = if matches {
-            url.as_str()
-        } else {
-            "http://127.0.0.1:1"
-        };
-        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode(serde_json::json!({"iss":issuer}).to_string());
-        token.access_token = format!("header.{payload}.signature");
-        config::atomic_write_private(
-            &store.state.legacy.join("credentials.json"),
-            &serde_json::to_vec(&token).unwrap(),
-        )
-        .unwrap();
-        let result = valid_stored_session(&http(), &store, &url).await;
-        assert_eq!(result.is_ok(), matches);
-        assert_eq!(
-            store.state.current.join("credentials.json").exists(),
-            matches
-        );
-        server.await.unwrap();
-    }
-}
-
-#[test]
-fn logout_removes_legacy_credentials_and_invalidates_retained_state() {
+async fn credentials_without_a_login_binding_ask_for_a_new_login() {
     let (_directory, store) = store();
     login(&store, "http://127.0.0.1:1", false);
     config::atomic_write_private(
-        &store.state.legacy.join("credentials.json"),
+        &store.state.directory.join("credentials.json"),
         &serde_json::to_vec(&tokens(false)).unwrap(),
     )
     .unwrap();
+    let error = valid_stored_session(&http(), &store, "http://127.0.0.1:1")
+        .await
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("semctl auth login"), "{error:#}");
+}
+
+#[test]
+fn logout_removes_the_credentials_and_advances_the_generation() {
+    let (_directory, store) = store();
+    login(&store, "http://127.0.0.1:1", false);
     let _lock = store.state.lock_blocking().unwrap();
     store.state.advance().unwrap();
     store.clear().unwrap();

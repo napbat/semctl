@@ -84,11 +84,6 @@ pub struct Client {
     /// resolves to THIS working copy rather than to what the server pulled —
     /// the code in front of you, not the code on the trunk.
     checkout_source_id: Option<String>,
-    /// What the server said it can do, read once per process and shared by
-    /// every clone — a capability does not change under a running command,
-    /// and asking again per call would put a round-trip in front of work
-    /// that has nothing to do with it.
-    capabilities: Arc<tokio::sync::OnceCell<Vec<String>>>,
     /// The engine's bound on concurrent request attempts, when this client was
     /// built by one. `None` for a one-shot command, which has nothing to bound.
     /// The handle comes from the caller: this module never reads the
@@ -169,7 +164,6 @@ impl Client {
             codebase,
             local_root: None,
             checkout_source_id: None,
-            capabilities: Arc::new(tokio::sync::OnceCell::new()),
             remote_permits,
             deadline: None,
             partial_answers: None,
@@ -449,25 +443,6 @@ impl Client {
         }
     }
 
-    /// Whether the server reports `capability`.
-    ///
-    /// Asked, never inferred. An old server ignores a query parameter it does
-    /// not know and answers as though it had applied it, so "the filter came
-    /// back with rows" says nothing about whether the filter ran. A server too
-    /// old to answer at all reports nothing, which is the right answer for it.
-    pub async fn supports(&self, capability: &str) -> bool {
-        let capabilities = self
-            .capabilities
-            .get_or_init(|| async {
-                self.get::<api::Whoami>("/v1/whoami")
-                    .await
-                    .map_or_default(|whoami| whoami.capabilities)
-            })
-            .await;
-
-        capabilities.iter().any(|name| name == capability)
-    }
-
     /// GET `path`, parse the JSON response as `T`. The path is appended
     /// to the base URL — pass it WITH leading slash (`/v1/domains`).
     pub async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
@@ -519,8 +494,8 @@ impl Client {
 
     /// GET a flat paginated endpoint, returning the page. Distinct from
     /// [`Self::get`], which unwraps `data` as the entire response payload:
-    /// paginated list endpoints put their rows (`data`, or legacy `items`) and
-    /// page metadata beside `success` (see [`unwrap_page`]).
+    /// paginated list endpoints put their page metadata beside `success` and
+    /// `data` (see [`unwrap_page`]).
     pub async fn get_page<T: DeserializeOwned>(&self, path: &str) -> Result<api::Page<T>> {
         let (resp, url) = self
             .send(reqwest::Method::GET, path, None, Idempotency::Idempotent)
@@ -755,8 +730,7 @@ async fn unwrap_page<T: DeserializeOwned>(
 }
 
 /// The flat `PaginatedApiResponse<T>` envelope — the rows and page fields sit
-/// beside `success`/`errors`. Current servers call the rows `data`; older ones
-/// called them `items`; [`api::Page`] owns that compatibility in one place.
+/// beside `success`/`errors`.
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PageEnvelope<T> {
@@ -765,19 +739,6 @@ struct PageEnvelope<T> {
     errors: Option<Vec<serde_json::Value>>,
     #[serde(flatten)]
     page: api::Page<T>,
-}
-
-/// Whether a codebase's `source_kind` is `Local` — the caller's own working
-/// copy, as opposed to a server-pulled (`Vcs`) index. Accepts both wire forms
-/// (the enum serializes as the number `0` today; tolerate a `"Local"` string
-/// if a converter is ever added) so a server-side change can't silently make
-/// every folder resolve to nothing.
-pub fn is_local_source(v: &serde_json::Value) -> bool {
-    match v {
-        serde_json::Value::Number(n) => n.as_i64() == Some(0),
-        serde_json::Value::String(s) => s.eq_ignore_ascii_case("local"),
-        _ => false,
-    }
 }
 
 pub mod api;
@@ -876,17 +837,6 @@ mod tests {
         assert_eq!(page.page.total, 1);
         assert_eq!(page.page.number, 0);
         assert_eq!(page.page.size, 25);
-    }
-
-    #[test]
-    fn http_page_decoder_still_reads_legacy_item_rows() {
-        let page: PageEnvelope<Row> = serde_json::from_str(
-            r#"{"success":true,"errors":null,"items":[{"id":1}],
-                "page":0,"pageSize":25,"total":1}"#,
-        )
-        .expect("the legacy page shape must keep parsing");
-
-        assert_eq!(page.page.items, vec![Row { id: 1 }]);
     }
 
     /// A gateway's HTML error page must be reported as the gateway failure it is,

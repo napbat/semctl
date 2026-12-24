@@ -24,6 +24,11 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
+/// The first line of the block that this module adds to a shell profile.
+const PROFILE_MARKER: &str = "# added by `semctl install`";
+/// The last line of that block.
+const PROFILE_BLOCK_END: &str = "unset _semctl_dir";
+
 /// What ensuring the binary-on-PATH did, for the caller to report.
 pub enum Outcome {
     /// The running binary is at the canonical `target` (`copied` = written just
@@ -237,18 +242,17 @@ fn unix_add_user_path(dir: &Path) -> Result<bool> {
         .to_str()
         .context("bin dir path is not valid UTF-8 — add it to PATH manually")?;
     let quoted = shell_single_quote(s);
-    let marker = "# added by `semctl install`";
     // Runtime-guarded (only prepends if not already present) so re-sourcing —
     // e.g. ~/.profile sourcing ~/.bashrc — can't prepend the directory twice;
     // the path is single-quoted so shell metacharacters can't be executed.
     let block = format!(
-        "\n{marker}\n_semctl_dir={quoted}\ncase \":$PATH:\" in\n  \
+        "\n{PROFILE_MARKER}\n_semctl_dir={quoted}\ncase \":$PATH:\" in\n  \
          *\":$_semctl_dir:\"*) ;;\n  \
-         *) export PATH=\"$_semctl_dir:$PATH\" ;;\nesac\nunset _semctl_dir\n"
+         *) export PATH=\"$_semctl_dir:$PATH\" ;;\nesac\n{PROFILE_BLOCK_END}\n"
     );
     let mut edited = false;
     for profile in unix_profiles() {
-        if append_once(&profile, marker, &block)? {
+        if append_once(&profile, PROFILE_MARKER, &block)? {
             edited = true;
         }
     }
@@ -365,43 +369,38 @@ pub fn remove_installed_binary() -> Result<BinaryRemoval> {
 /// PATH (the marked shell-profile block on Unix, the registry entry on Windows).
 /// Best-effort and idempotent; returns whether anything was edited.
 pub fn remove_dir_from_user_path() -> Result<bool> {
-    let Some(dir) = bin_dir() else {
-        return Ok(false);
-    };
     if cfg!(windows) {
-        windows_remove_user_path(&dir)
+        bin_dir().map_or(Ok(false), |dir| windows_remove_user_path(&dir))
     } else {
-        unix_remove_user_path(&dir)
+        unix_remove_user_path()
     }
 }
 
 /// Remove our marked block from each shell profile that has it.
-fn unix_remove_user_path(_dir: &Path) -> Result<bool> {
-    let marker = "# added by `semctl install`";
+fn unix_remove_user_path() -> Result<bool> {
     let mut edited = false;
     for profile in unix_profiles() {
-        if remove_marked_block(&profile, marker, "unset _semctl_dir")? {
+        if remove_marked_block(&profile)? {
             edited = true;
         }
     }
     Ok(edited)
 }
 
-/// Strip the PATH block [`unix_add_user_path`] appended — the `marker` line
-/// through its closing line (the one starting with `end_prefix`, e.g.
-/// `unset _semctl_dir`), plus one blank line directly before the marker.
-/// Non-existent / non-UTF-8 / marker-absent → `Ok(false)`.
-fn remove_marked_block(file: &Path, marker: &str, end_prefix: &str) -> Result<bool> {
+/// Strip the PATH block [`unix_add_user_path`] appended — [`PROFILE_MARKER`]
+/// through [`PROFILE_BLOCK_END`], plus one blank line directly before the
+/// marker. Non-existent / non-UTF-8 / marker-absent → `Ok(false)`.
+fn remove_marked_block(file: &Path) -> Result<bool> {
     let Ok(text) = std::fs::read_to_string(file) else {
         return Ok(false);
     };
     let lines: Vec<&str> = text.lines().collect();
-    let Some(start) = lines.iter().position(|l| l.trim() == marker) else {
+    let Some(start) = lines.iter().position(|l| l.trim() == PROFILE_MARKER) else {
         return Ok(false);
     };
     let Some(end_rel) = lines[start..]
         .iter()
-        .position(|l| l.trim_start().starts_with(end_prefix))
+        .position(|l| l.trim_start().starts_with(PROFILE_BLOCK_END))
     else {
         return Ok(false); // marker without our block shape — leave it alone
     };
@@ -463,92 +462,6 @@ fn windows_remove_user_path(dir: &Path) -> Result<bool> {
         broadcast_environment_change();
     }
     Ok(edited)
-}
-
-/// The old `semctx` selfpath install dir: `%LOCALAPPDATA%\semctx\bin` on Windows,
-/// `~/.local/bin` on Unix (same dir as semctl, but the binary is named `semctx`).
-fn legacy_bin_dir() -> Option<PathBuf> {
-    if cfg!(windows) {
-        dirs::data_local_dir().map(|d| d.join("semctx").join("bin"))
-    } else {
-        dirs::home_dir().map(|h| h.join(".local").join("bin"))
-    }
-}
-
-fn legacy_exe_name() -> &'static str {
-    if cfg!(windows) {
-        "semctx.exe"
-    } else {
-        "semctx"
-    }
-}
-
-/// Path to the old selfpath-installed `semctx` binary, if it exists.
-pub fn legacy_binary() -> Option<PathBuf> {
-    legacy_bin_dir()
-        .map(|d| d.join(legacy_exe_name()))
-        .filter(|p| p.exists())
-}
-
-/// A `cargo install`-placed old `semctx` binary in `$CARGO_HOME/bin`, if present
-/// — cargo manages it, so we only point the user at `cargo uninstall`.
-pub fn legacy_cargo_binary() -> Option<PathBuf> {
-    std::env::var_os("CARGO_HOME")
-        .map(PathBuf::from)
-        .or_else(|| dirs::home_dir().map(|h| h.join(".cargo")))
-        .map(|c| c.join("bin").join(legacy_exe_name()))
-        .filter(|p| p.exists())
-}
-
-/// Whether a legacy PATH block left by the old `semctx install` is present in any
-/// shell profile (Unix). Always false on Windows (the check there would spawn a
-/// process; the binary/config presence gates migration instead).
-pub fn legacy_path_block_present() -> bool {
-    if cfg!(windows) {
-        return false;
-    }
-    let marker = "# added by `semctx install`";
-    unix_profiles()
-        .iter()
-        .any(|p| std::fs::read_to_string(p).is_ok_and(|t| t.contains(marker)))
-}
-
-/// Remove the old selfpath-installed `semctx` binary. Returns the removed path.
-pub fn remove_legacy_binary() -> Result<Option<PathBuf>> {
-    let Some(p) = legacy_binary() else {
-        return Ok(None);
-    };
-    std::fs::remove_file(&p).with_context(|| format!("remove {}", p.display()))?;
-    // Tidy the now-likely-empty old Windows bin dir (`~/.local/bin` on Unix is
-    // shared with semctl, so never remove it there).
-    if cfg!(windows)
-        && let Some(dir) = legacy_bin_dir()
-    {
-        // Keep a non-empty directory because it may contain user data.
-        let _ = std::fs::remove_dir(&dir);
-    }
-    Ok(Some(p))
-}
-
-/// Undo the old `semctx install` PATH edit: strip its marked block from the shell
-/// profiles (Unix) or remove its bin dir from the Windows user PATH. Returns
-/// whether anything was edited.
-pub fn remove_legacy_from_user_path() -> Result<bool> {
-    if cfg!(windows) {
-        match legacy_bin_dir() {
-            Some(dir) => windows_remove_user_path(&dir),
-            None => Ok(false),
-        }
-    } else {
-        let marker = "# added by `semctx install`";
-        let mut edited = false;
-        for profile in unix_profiles() {
-            if remove_marked_block(&profile, marker, "unset _semctx_dir")? {
-                edited = true;
-            }
-        }
-        Ok(edited)
-    }
 }
 
 #[cfg(test)]
@@ -644,9 +557,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("semctl-rmblock-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("profile");
-        let marker = "# added by `semctl install`";
         let block = format!(
-            "\n{marker}\n_semctl_dir='/home/u/.local/bin'\ncase \":$PATH:\" in\n  \
+            "\n{PROFILE_MARKER}\n_semctl_dir='/home/u/.local/bin'\ncase \":$PATH:\" in\n  \
              *\":$_semctl_dir:\"*) ;;\n  \
              *) export PATH=\"$_semctl_dir:$PATH\" ;;\nesac\nunset _semctl_dir\n"
         );
@@ -656,19 +568,16 @@ mod tests {
         )
         .unwrap();
 
-        assert!(
-            remove_marked_block(&file, marker, "unset _semctl_dir").unwrap(),
-            "block removed"
-        );
+        assert!(remove_marked_block(&file).unwrap(), "block removed");
         let left = std::fs::read_to_string(&file).unwrap();
-        assert!(!left.contains(marker), "marker gone: {left:?}");
+        assert!(!left.contains(PROFILE_MARKER), "marker gone: {left:?}");
         assert!(!left.contains("_semctl_dir"), "block body gone: {left:?}");
         assert!(left.contains("EDITOR=vim"), "content before kept");
         assert!(left.contains("alias ll"), "content after kept");
 
         // Idempotent: a second removal is a no-op.
         assert!(
-            !remove_marked_block(&file, marker, "unset _semctl_dir").unwrap(),
+            !remove_marked_block(&file).unwrap(),
             "second removal is a no-op"
         );
 

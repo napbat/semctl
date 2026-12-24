@@ -2,9 +2,10 @@
 //! sync may run again.
 //!
 //! A refused sync cannot succeed until a person acts: the server does not know
-//! the codebase for the signed-in account, or it refuses the account. Retrying
-//! on a timer only repeats the refusal. A refused checkout therefore runs again
-//! only for a new first index, or after the local facts its binding depends on
+//! the codebase for the signed-in account, it refuses the account, or a local
+//! file blocks the sync. Retrying on a timer only repeats the refusal. A
+//! refused checkout therefore runs again only for a new first index, after the
+//! blocking file is gone, or after the local facts its binding depends on
 //! change: the stored login, or the codebase that the local cache records for
 //! the checkout. Reading those facts sends no request.
 
@@ -55,7 +56,7 @@ impl fmt::Display for ReconcileError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
             Self::Transient(_) => "the sync failed, and a later attempt can succeed",
-            Self::Refused(_) => "the server refused the sync until a person acts",
+            Self::Refused(_) => "the sync is refused until a person acts",
         })
     }
 }
@@ -126,7 +127,7 @@ pub(super) struct BindingState {
 impl BindingState {
     /// Whether a reconcile for `trigger` may run now. A refused checkout runs
     /// again only for a new first index (`Startup`), or after its evidence
-    /// changed.
+    /// changed or its blocking file is gone.
     pub(super) fn admit(&mut self, trigger: Trigger, evidence: &BindingEvidence) -> Admission {
         // The binding of a new coordinator was resolved under the login that
         // is current when it first runs.
@@ -136,7 +137,9 @@ impl BindingState {
         match &self.refused {
             None => Admission::Run { resume: false },
             Some(_) if trigger == Trigger::Startup => Admission::Run { resume: false },
-            Some(refused) if refused.evidence == *evidence => Admission::Skip,
+            Some(refused) if refused.evidence == *evidence && !refused.refusal.is_unblocked() => {
+                Admission::Skip
+            }
             Some(_) => Admission::Run { resume: true },
         }
     }

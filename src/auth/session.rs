@@ -86,7 +86,7 @@ fn publish_login(
     store.state.save_config(&cfg)?;
     store.save(&StoredCredentials {
         tokens: tokens.clone(),
-        session: Some(binding.clone()),
+        session: binding.clone(),
     })?;
     Ok(snapshot(tokens, binding, cfg.active_tenant))
 }
@@ -157,47 +157,18 @@ pub(super) async fn valid_stored_session(
     let mut credentials = store
         .load()?
         .ok_or_else(|| anyhow!("not logged in — run `semctl auth login`"))?;
-    let mut cfg = store.state.load_config()?;
+    let cfg = store.state.load_config()?;
     let generation = store.state.generation()?;
-    let binding = if let Some(binding) = credentials.session.clone() {
-        ensure!(
-            binding.stamp.generation == generation && cfg.auth_generation == Some(generation),
-            "login state is incomplete or was cleared; run `semctl auth login`"
-        );
-        ensure!(
-            normalize_server_url(&binding.stamp.server_url)? == server_url
-                && normalize_server_url(&cfg.persisted_server_url())? == server_url,
-            "stored login belongs to another server; run `semctl auth login --server <url>` for this server"
-        );
-        binding
-    } else {
-        ensure!(
-            generation == 0 && cfg.auth_generation.is_none(),
-            "legacy login was invalidated; run `semctl auth login`"
-        );
-        ensure!(
-            normalize_server_url(&cfg.persisted_server_url())? == server_url,
-            "legacy login is not bound to this server; run `semctl auth login`"
-        );
-        let authority_url = normalize_server_url(&discover_authority(http, server_url).await?)?;
-        ensure!(
-            legacy_issuer(&credentials.tokens.access_token).as_deref() == Some(&authority_url),
-            "legacy credential issuer cannot be verified; run `semctl auth login`"
-        );
-        let generation = store.state.advance()?;
-        let binding = SessionBinding {
-            stamp: SessionStamp {
-                server_url: server_url.to_string(),
-                generation,
-            },
-            authority_url,
-        };
-        cfg.auth_generation = Some(generation);
-        store.state.save_config(&cfg)?;
-        credentials.session = Some(binding.clone());
-        store.save(&credentials)?;
-        binding
-    };
+    let binding = credentials.session.clone();
+    ensure!(
+        binding.stamp.generation == generation && cfg.auth_generation == Some(generation),
+        "login state is incomplete or was cleared; run `semctl auth login`"
+    );
+    ensure!(
+        normalize_server_url(&binding.stamp.server_url)? == server_url
+            && normalize_server_url(&cfg.persisted_server_url())? == server_url,
+        "stored login belongs to another server; run `semctl auth login --server <url>` for this server"
+    );
     if credentials.tokens.is_expired() {
         let refresh_token = credentials.tokens.refresh_token.clone().ok_or_else(|| {
             anyhow!("access token expired and no refresh token — run `semctl auth login`")
@@ -228,15 +199,11 @@ pub(super) async fn valid_stored_session(
     Ok(snapshot(credentials.tokens, binding, cfg.active_tenant))
 }
 
-fn legacy_issuer(token: &str) -> Option<String> {
-    normalize_server_url(&token_claim(token, "iss")?).ok()
-}
-
 /// The account of a login, as the owner of the codebase cache: a digest of the
 /// server and the subject of the access token. The digest keeps the subject out
 /// of `config.toml`. `None` when the access token is not a JWT with a subject.
 fn cache_owner(server_url: &str, access_token: &str) -> Option<String> {
-    let subject = token_claim(access_token, "sub")?;
+    let subject = token_subject(access_token)?;
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"semctl-codebase-cache-owner-v1\0");
     hasher.update(server_url.as_bytes());
@@ -245,16 +212,16 @@ fn cache_owner(server_url: &str, access_token: &str) -> Option<String> {
     Some(hasher.finalize().to_hex().to_string())
 }
 
-/// One string claim of a JWT. `None` for an opaque token. The signature is not
-/// checked: a caller uses a claim only to choose local state, never to grant
-/// access to the server.
-fn token_claim(token: &str, name: &str) -> Option<String> {
+/// The subject of a JWT. `None` for an opaque token. The signature is not
+/// checked: the subject only chooses local state and never grants access to the
+/// server.
+fn token_subject(token: &str) -> Option<String> {
     let payload = token.split('.').nth(1)?;
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(payload)
         .ok()?;
     let claims: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    claims.get(name)?.as_str().map(str::to_owned)
+    claims.get("sub")?.as_str().map(str::to_owned)
 }
 
 fn snapshot(

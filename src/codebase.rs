@@ -2,14 +2,13 @@
 //!
 //! Local path identity is explicit: the canonical working-copy cache written by
 //! `semctl index` binds a checkout (plus an explicitly configured umbrella
-//! ancestor for read-time resolution). If that cache is missing or stale, a
-//! version-aware server may recover the same checkout by its opaque source id;
-//! Git remotes and folder names are never used as identity.
+//! ancestor for read-time resolution). If that cache is missing or stale, the
+//! server finds the same checkout by its opaque source id. The client never
+//! uses a Git remote or a folder name as identity.
 //!
-//! A Git remote identifies a project only when the server supports separate
-//! checkout copies. Each checkout still owns an independent manifest. A folder
-//! without a remote keeps a checkout-specific slug because its name does not
-//! establish project identity.
+//! The server decides which project a checkout belongs to, from the remote that
+//! the registration and each sync report. Each checkout owns an independent
+//! copy with its own manifest.
 
 mod checkout_path;
 mod git;
@@ -20,11 +19,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 
-use crate::client::{
-    ApiFailure, Client, api, api::CAPABILITY_CODEBASE_VERSIONS, api::CAPABILITY_PROJECT_KEYS,
-    is_local_source,
-};
-use git::{git_capture, git_is_dirty, git_main_worktree, git_remote, git_working_copy_root};
+use crate::client::{ApiFailure, Client, api};
+use git::{git_head, git_main_worktree, git_remote, git_working_copy_root};
 
 pub(crate) use checkout_path::relative_path;
 pub(crate) use identity::{path_from_key, path_key, source_id as checkout_source_id};
@@ -39,17 +35,13 @@ pub(crate) use identity::{path_from_key, path_key, source_id as checkout_source_
 /// it, so saying it once would leave that identity describing a repository this
 /// copy no longer tracks.
 pub(crate) async fn checkout_state(dir: &Path) -> Option<api::CheckoutVcsInfo> {
-    let ref_name = git_capture(dir, &["rev-parse", "--abbrev-ref", "HEAD"]).await;
-    let revision = git_capture(dir, &["rev-parse", "HEAD"]).await;
-    if ref_name.is_none() && revision.is_none() {
-        return None;
-    }
-
+    let (head, remote_url) = tokio::join!(git_head(dir), git_remote(dir));
+    let head = head?;
     Some(api::CheckoutVcsInfo {
-        ref_name,
-        revision,
-        dirty: git_is_dirty(dir).await,
-        remote_url: git_remote(dir).await,
+        ref_name: Some(head.ref_name),
+        revision: Some(head.revision),
+        dirty: head.dirty,
+        remote_url,
     })
 }
 
@@ -77,8 +69,8 @@ pub async fn working_copy_root(dir: &Path) -> PathBuf {
 /// copy root, matching the directory [`sync`](crate::sync) records and walks.
 /// The on-disk path cache is preferred; an explicitly configured umbrella
 /// ancestor may satisfy a child lookup. When the cache is absent or points to a
-/// codebase the server no longer has, a version-aware server is asked for the
-/// codebase holding this exact checkout's opaque source id and the repaired
+/// codebase the server no longer has, the server is asked for the codebase
+/// holding this exact checkout's opaque source id and the repaired
 /// mapping is cached locally.
 ///
 /// A linked worktree of an indexed repository inherits the codebase of the main
@@ -126,16 +118,10 @@ async fn resolve_root(client: &Client, dir: &Path, exact: bool) -> Result<Option
 /// a guess by remote or by folder name. The worktree keeps its own source id,
 /// so its first sync creates a copy of its own, which only its owner and tenant
 /// administrators can read. Nothing is uploaded here.
-///
-/// An older single-manifest server has no copies: a second checkout would
-/// delete the files of the first one there, so it stays unindexed.
 async fn inherit_from_main_worktree(client: &Client, dir: &Path) -> Result<Option<Resolved>> {
     let Some(main) = git_main_worktree(dir).await else {
         return Ok(None);
     };
-    if !client.supports(CAPABILITY_CODEBASE_VERSIONS).await {
-        return Ok(None);
-    }
     let cached = crate::config::load()
         .ok()
         .and_then(|config| config.cached_codebase_exact(&main))
@@ -195,20 +181,15 @@ pub(crate) fn refused_codebase(error: &anyhow::Error) -> Option<&ApiFailure> {
 /// Recover a checkout whose local path cache was lost or whose cached codebase
 /// id became stale after a server-side project merge. The source id hashes this
 /// installation plus the canonical checkout path, so a match is proof that this
-/// exact working copy was indexed before. Older single-manifest servers cannot
-/// safely filter by source id and are deliberately left on cache-only lookup.
+/// exact working copy was indexed before.
 async fn recover_by_source(client: &Client, dir: &Path) -> Result<Option<Resolved>> {
-    if !client.supports(CAPABILITY_CODEBASE_VERSIONS).await {
-        return Ok(None);
-    }
-    let source_id = identity::source_id(dir)?;
-    let Some(existing) = find_by_source(client, &source_id).await? else {
+    let Some(id) = find_existing(client, dir).await? else {
         return Ok(None);
     };
     // Cache failure does not invalidate the authoritative server match.
-    let _ = crate::config::cache_codebase(dir, &existing.id).await;
+    let _ = crate::config::cache_codebase(dir, &id).await;
     Ok(Some(Resolved {
-        id: existing.id,
+        id,
         how: "server source id",
     }))
 }
@@ -221,130 +202,58 @@ pub async fn ensure(client: &Client, dir: &Path) -> Result<String> {
     if let Some(resolved) = resolve_root(client, &dir, true).await? {
         return Ok(resolved.id);
     }
-    let id = match find_existing(client, &dir).await? {
-        Some(existing) => existing,
-        None => register_local(client, &dir).await?,
-    };
+    let id = register_local(client, &dir).await?;
     // Source-id recovery can rebuild this best-effort cache entry.
     let _ = crate::config::cache_codebase(&dir, &id).await;
     Ok(id)
 }
 
-async fn find_by_source(client: &Client, source_id: &str) -> Result<Option<api::CodebaseSummary>> {
-    let page = client
-        .get_page::<api::CodebaseSummary>(&format!(
-            "/v1/codebases?sourceId={source_id}&page=0&pageSize=2"
-        ))
-        .await?;
-    Ok(page.items.into_iter().next())
-}
-
 /// The codebase that already holds the checkout at `dir`, a working-copy root,
-/// as the signed-in account sees it. This is the lookup half of registration
-/// and never registers anything: by source id on a server that supports
-/// separate checkout copies, then by the checkout's digest slug on a server
-/// that does not derive projects.
+/// as the signed-in account sees it. The source id is the only evidence: a slug
+/// is a label, and two unrelated codebases can share one. This lookup never
+/// registers anything.
 pub(crate) async fn find_existing(client: &Client, dir: &Path) -> Result<Option<String>> {
     let source_id = identity::source_id(dir)?;
-    // Legacy servers need one codebase per checkout because each codebase holds
-    // one manifest.
-    if client.supports(CAPABILITY_CODEBASE_VERSIONS).await
-        && let Some(existing) = find_by_source(client, &source_id).await?
-    {
-        return Ok(Some(existing.id));
-    }
-    // Only a project-key server can establish that two remotes identify the
-    // same project, and against it a slug is a label, not evidence.
-    if client.supports(CAPABILITY_PROJECT_KEYS).await {
-        return Ok(None);
-    }
-    let slug = identity::slug(&checkout_name(dir), &source_id);
-    Ok(find_by_slug(client, &slug)
-        .await?
-        .map(|existing| existing.id))
+    let page = client
+        .get_page::<api::CodebaseSummary>(&format!(
+            "/v1/codebases?sourceId={source_id}&page=0&pageSize=1"
+        ))
+        .await?;
+    Ok(page.items.into_iter().next().map(|codebase| codebase.id))
 }
 
 /// Register the checkout at `dir`, a working-copy root, as a Local codebase of
-/// the signed-in account. Call [`find_existing`] first: this function only
-/// registers. Only an explicit request to index the checkout may call it.
+/// the signed-in account. The server answers with the codebase of the project
+/// that the remote names, or with a new one. Call [`find_existing`] first: this
+/// function only registers. Only an explicit request to index the checkout may
+/// call it.
 pub(crate) async fn register_local(client: &Client, dir: &Path) -> Result<String> {
-    let name = checkout_name(dir);
+    // The display name is a label only, never identity.
+    let name = dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("codebase");
     let remote = git_remote(dir).await;
-    let vcs = match &remote {
-        Some(remote) => Some(api::CodebaseVcsInfo {
-            remote_url: Some(remote.clone()),
-            revision: git_capture(dir, &["rev-parse", "HEAD"]).await,
-            ref_name: git_capture(dir, &["rev-parse", "--abbrev-ref", "HEAD"]).await,
-            dirty: git_is_dirty(dir).await,
-        }),
+    let vcs = match remote {
+        Some(remote) => {
+            let head = git_head(dir).await;
+            Some(api::CodebaseVcsInfo {
+                remote_url: Some(remote),
+                dirty: head.as_ref().is_some_and(|head| head.dirty),
+                revision: head.as_ref().map(|head| head.revision.clone()),
+                ref_name: head.map(|head| head.ref_name),
+            })
+        }
         None => None,
     };
-    let source_id = identity::source_id(dir)?;
-    let derives_projects = client.supports(CAPABILITY_PROJECT_KEYS).await;
-
-    // Only a project-key server can establish that two remotes identify the
-    // same project. Older servers use the checkout identity, even when they
-    // support separate copies. A basename never proves project ownership.
-    let slug = if derives_projects {
-        identity::label(&name)
-    } else {
-        identity::slug(&name, &source_id)
-    };
     let body = api::CreateCodebaseRequest {
-        slug: &slug,
-        display_name: &name,
-        source_id: &source_id,
+        slug: &identity::label(name),
+        display_name: name,
+        source_id: &identity::source_id(dir)?,
         vcs,
     };
-    match client
-        .post::<_, api::CodebaseSummary>("/v1/codebases", &body)
-        .await
-    {
-        Ok(created) => Ok(created.id),
-        Err(create_error) => {
-            // Only legacy creation can lose the digest-slug race. A project-key
-            // error has another cause and must be returned.
-            if !derives_projects && let Ok(Some(existing)) = find_by_slug(client, &slug).await {
-                return Ok(existing.id);
-            }
-            Err(create_error)
-        }
-    }
-}
-
-/// The display name of the checkout at `dir`. A label only, never identity.
-fn checkout_name(dir: &Path) -> String {
-    dir.file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("codebase")
-        .to_string()
-}
-
-/// The codebase with this slug, if any.
-///
-/// This slug contains the checkout digest. Only a Local codebase can satisfy
-/// the lookup; a server-pulled corpus must not receive this desired manifest.
-async fn find_by_slug(client: &Client, slug: &str) -> Result<Option<api::CodebaseSummary>> {
-    let mut page_number = 0_u32;
-    loop {
-        let page = client
-            .get_page::<api::CodebaseSummary>(&format!(
-                "/v1/codebases?page={page_number}&pageSize=500"
-            ))
-            .await?;
-        if let Some(found) = page
-            .items
-            .into_iter()
-            .find(|codebase| codebase.slug == slug && is_local_source(&codebase.source_kind))
-        {
-            return Ok(Some(found));
-        }
-        let consumed = page.number.saturating_add(1).saturating_mul(page.size);
-        if page.size == 0 || consumed >= page.total {
-            return Ok(None);
-        }
-        page_number = page_number.saturating_add(1);
-    }
+    let created: api::CodebaseSummary = client.post("/v1/codebases", &body).await?;
+    Ok(created.id)
 }
 
 #[cfg(test)]

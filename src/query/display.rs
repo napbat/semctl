@@ -347,17 +347,13 @@ struct Catalog {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Job<'a> {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    files_to_embed: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    files_to_delete: Option<i64>,
+    files_to_embed: i64,
+    files_to_delete: i64,
     files_embedded: i64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    files_deleted: Option<i64>,
+    files_deleted: i64,
     files_failed: i64,
     files_skipped: i64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    files_pending: Option<i64>,
+    files_pending: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     chunk_count: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]

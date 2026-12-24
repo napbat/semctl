@@ -22,7 +22,6 @@ fn custom_rule_precedence_and_nested_whitelists_match_the_walker() {
     let child = directory.path().join("src");
     fs::create_dir(&child).unwrap();
     fs::write(directory.path().join(".gitignore"), "*.txt\n").unwrap();
-    fs::write(directory.path().join(".semctxignore"), "!allowed.txt\n").unwrap();
     fs::write(directory.path().join(".semctlignore"), "allowed.txt\n").unwrap();
     fs::write(child.join(".semctlignore"), "!allowed.txt\n").unwrap();
     let cancellation = Cancellation::default();
@@ -59,7 +58,6 @@ fn policy_preserves_ignore_precedence_across_nested_repositories() {
     fs::write(nested.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
     fs::write(root.join(".gitignore"), "*.tmp\nblocked/\n*.data\n").unwrap();
     fs::write(root.join(".ignore"), "*.txt\n").unwrap();
-    fs::write(root.join(".semctxignore"), "!custom.txt\n").unwrap();
     fs::write(root.join(".semctlignore"), "custom.txt\n").unwrap();
     fs::write(nested.join(".gitignore"), "!allowed.data\n").unwrap();
     fs::write(nested.join(".semctlignore"), "!custom.txt\n").unwrap();
@@ -81,9 +79,7 @@ fn policy_preserves_ignore_precedence_across_nested_repositories() {
     let mut builder = ignore::WalkBuilder::new(root);
     // A folder has no built-in hidden-file rule; Git's own data never counts.
     builder.require_git(false).hidden(false);
-    for name in IGNORE_FILES {
-        builder.add_custom_ignore_filename(name);
-    }
+    builder.add_custom_ignore_filename(IGNORE_FILE);
     let mut expected: Vec<_> = builder
         .build()
         .map(Result::unwrap)

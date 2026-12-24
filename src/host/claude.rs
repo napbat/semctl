@@ -110,12 +110,4 @@ impl Integration for ClaudeCode {
             "From inside Claude Code:\n    /plugin marketplace add {MARKETPLACE_SLUG}\n    /plugin install {PLUGIN}"
         ))
     }
-
-    fn remove_legacy(&self) {
-        // The old plugin + marketplace carry the same names as the current ones
-        // but were sourced from the previous repo; drop both so `install` re-adds
-        // the marketplace from the current slug. Tolerate absence.
-        CLAUDE.tolerate(&["plugin", "uninstall", PLUGIN, "--scope", "user", "-y"]);
-        CLAUDE.tolerate(&["plugin", "marketplace", "remove", MARKETPLACE_NAME]);
-    }
 }

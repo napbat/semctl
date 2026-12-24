@@ -135,15 +135,11 @@ fn codebase() -> Value {
     json!({"id": CODEBASE, "slug": "repo", "displayName": "repo", "remoteUrl": null})
 }
 
-/// The answer to one request line, such as `GET /v1/whoami HTTP/1.1`.
+/// The answer to one request line, such as `GET /v1/jobs/job HTTP/1.1`.
 fn answer(line: &str) -> (&'static str, Value) {
     let target = line.strip_suffix(" HTTP/1.1").unwrap_or(line);
     let (method, path) = target.split_once(' ').unwrap_or((target, ""));
     match (method, path) {
-        ("GET", "/v1/whoami") => (
-            "200 OK",
-            envelope(json!({"capabilities": ["codebase-versions", "project-keys"]})),
-        ),
         ("GET", path) if path.starts_with("/v1/codebases?sourceId=") => {
             let mut page = json!({"success": true, "total": 1, "page": 0, "pageSize": 2});
             page["data"] = json!([codebase()]);
@@ -154,7 +150,9 @@ fn answer(line: &str) -> (&'static str, Value) {
         }
         ("POST", path) if path == format!("/v1/codebases/{CODEBASE}/sync") => (
             "200 OK",
-            envelope(json!({"jobId": "job", "needContent": [], "toDelete": []})),
+            envelope(
+                json!({"codebaseId": CODEBASE, "jobId": "job", "needContent": [], "toDelete": []}),
+            ),
         ),
         ("PUT", path) if path.starts_with(&format!("/v1/codebases/{CODEBASE}/sync/")) => {
             ("200 OK", envelope(json!({})))
@@ -162,7 +160,11 @@ fn answer(line: &str) -> (&'static str, Value) {
         ("GET", "/v1/jobs/job") => (
             "200 OK",
             envelope(json!({
+                "filesToEmbed": 0,
+                "filesToDelete": 0,
                 "filesEmbedded": 0,
+                "filesDeleted": 0,
+                "filesSkipped": 0,
                 "filesFailed": 0,
                 "startedAt": "2026-12-13T00:00:00Z",
                 "completedAt": "2026-12-13T00:00:01Z"

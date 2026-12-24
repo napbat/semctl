@@ -4,13 +4,13 @@
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-
-#[cfg(windows)]
-use std::io::{Read, Seek};
 #[cfg(windows)]
 use std::process::{Output, Stdio};
 
 use tokio::process::Command;
+
+#[cfg(windows)]
+use crate::sync::scratch::Scratch;
 
 /// The `origin` remote URL of the git repo at `dir`, if any.
 pub(super) async fn git_remote(dir: &Path) -> Option<String> {
@@ -167,27 +167,25 @@ fn native_path(mut bytes: Vec<u8>) -> Option<PathBuf> {
 /// the real `mingw64/bin/git.exe` grandchild. An anonymous pipe can wedge that
 /// inspection before Git reaches `main`, leaving both the `cmd/git.exe` shim
 /// and its grandchild alive forever. MCP stdio makes that failure reproducible.
-/// A disk-backed stdout handle plus null stdin/stderr avoids the MSYS pipe path;
-/// the temporary file is deleted when both parent and child handles close.
+/// A disk-backed stdout handle plus null stdin/stderr avoids the MSYS pipe path.
+/// A probe runs beside a scan, and the temporary directory can be inside the
+/// checkout, so the file is a [`Scratch`], which no manifest takes.
 #[cfg(windows)]
 async fn git_output(command: &mut Command) -> std::io::Result<Output> {
-    let mut stdout = tempfile::tempfile()?;
+    let stdout = Scratch::new().map_err(std::io::Error::other)?;
     // The daemon has no console to inherit. Redirecting stdio alone still lets
     // Windows allocate a new console for each Git probe.
     command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
-    let child_stdout = stdout.try_clone()?;
+    let child_stdout = stdout.file.try_clone()?;
     let status = command
         .stdin(Stdio::null())
         .stdout(Stdio::from(child_stdout))
         .stderr(Stdio::null())
         .status()
         .await?;
-    stdout.rewind()?;
-    let mut bytes = Vec::new();
-    stdout.read_to_end(&mut bytes)?;
     Ok(Output {
         status,
-        stdout: bytes,
+        stdout: std::fs::read(&stdout.path)?,
         stderr: Vec::new(),
     })
 }
@@ -197,21 +195,105 @@ async fn git_output(command: &mut Command) -> std::io::Result<std::process::Outp
     command.output().await
 }
 
-/// Whether the working tree has uncommitted changes (`git status --porcelain`
-/// non-empty). Treated as clean when git isn't available.
+/// Where a checkout stands.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Head {
+    /// The branch, or `HEAD` when none is checked out.
+    pub(super) ref_name: String,
+    /// The commit.
+    pub(super) revision: String,
+    /// Whether the working tree has uncommitted changes.
+    pub(super) dirty: bool,
+}
+
+/// Where the checkout at `dir` stands, from one `git status`. `None` without Git
+/// and in a repository without a commit.
 ///
 /// `--no-optional-locks` keeps this read from writing the index. A plain
 /// `git status` rewrites the index when it refreshes stale file times, and the
 /// file watcher reports that write, which started the next sync.
-pub(super) async fn git_is_dirty(dir: &Path) -> bool {
-    git_capture(dir, &["--no-optional-locks", "status", "--porcelain"])
-        .await
-        .is_some_and(|s| !s.is_empty())
+pub(super) async fn git_head(dir: &Path) -> Option<Head> {
+    let status = git_capture(
+        dir,
+        &[
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v2",
+            "--branch",
+        ],
+    )
+    .await?;
+    parse_head(&status)
+}
+
+/// The head in the output of `git status --porcelain=v2 --branch`: header lines
+/// (`# branch.oid <commit>`), then one line for each change.
+fn parse_head(status: &str) -> Option<Head> {
+    let header = |name: &str| {
+        status.lines().find_map(|line| {
+            line.strip_prefix("# ")?
+                .strip_prefix(name)?
+                .strip_prefix(' ')
+        })
+    };
+    let revision = header("branch.oid").filter(|oid| *oid != "(initial)")?;
+    let branch = header("branch.head")?;
+    Some(Head {
+        ref_name: if branch == "(detached)" {
+            "HEAD"
+        } else {
+            branch
+        }
+        .to_string(),
+        revision: revision.to_string(),
+        dirty: status.lines().any(|line| !line.starts_with("# ")),
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::sanitized_remote;
+    use super::{Head, parse_head, sanitized_remote};
+
+    #[test]
+    fn one_status_gives_the_branch_the_commit_and_the_changes() {
+        let head = |ref_name: &str, dirty| {
+            Some(Head {
+                ref_name: ref_name.into(),
+                revision: "abc1".into(),
+                dirty,
+            })
+        };
+        let change = "1 .M N... 100644 100644 100644 1 1 src/a.rs";
+        for (name, status, expected) in [
+            (
+                "a clean branch with an upstream",
+                "# branch.oid abc1\n# branch.head fix/a\n# branch.upstream origin/fix/a\n# branch.ab +1 -0".to_string(),
+                head("fix/a", false),
+            ),
+            (
+                "a changed file",
+                format!("# branch.oid abc1\n# branch.head main\n{change}"),
+                head("main", true),
+            ),
+            (
+                "an untracked file",
+                "# branch.oid abc1\n# branch.head main\n? new.rs".to_string(),
+                head("main", true),
+            ),
+            (
+                "no branch",
+                "# branch.oid abc1\n# branch.head (detached)".to_string(),
+                head("HEAD", false),
+            ),
+            (
+                "no commit",
+                "# branch.oid (initial)\n# branch.head main\n? new.rs".to_string(),
+                None,
+            ),
+        ] {
+            assert_eq!(parse_head(&status), expected, "{name}");
+        }
+    }
 
     #[test]
     fn remote_metadata_removes_https_credentials_and_parameters() {

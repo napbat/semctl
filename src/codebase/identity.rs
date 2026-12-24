@@ -1,12 +1,11 @@
-//! Stable, opaque identity for one local checkout, and the project slug it
-//! belongs under.
+//! Stable, opaque identity for one local checkout, and the label its codebase
+//! is shown under.
 //!
 //! The server must distinguish two working copies even when their folder names
 //! and Git remotes are identical: each submits a complete desired-state
-//! manifest, so collapsing them onto one codebase makes them delete one
-//! another's files. The raw path never leaves this machine. We hash it together
-//! with the installation id and use that opaque value both for sync arbitration
-//! and for a deterministic, tenant-unique local codebase slug.
+//! manifest, so collapsing them onto one copy makes them delete one another's
+//! files. The raw path never leaves this machine. We hash it together with the
+//! installation id, and that opaque value names the copy of the checkout.
 
 use std::path::{Path, PathBuf};
 
@@ -25,38 +24,25 @@ pub(crate) fn source_id(dir: &Path) -> Result<String> {
     Ok(source_id_for(&installation_id, &dir))
 }
 
-/// The label a codebase is shown under, from the checkout's folder name.
+/// The slug a codebase is shown under, from the checkout's folder name.
 ///
-/// Only for a server that derives projects itself. There the slug carries no
-/// identity and needs no uniqueness, so it can be the readable thing a person
-/// expects to see — `semctx`, not `semctx-4f1c9e...` — and two of them
-/// colliding costs nothing.
+/// The server decides project membership from the remote, so the slug carries no
+/// identity and needs no uniqueness. It is the readable name a person expects.
 pub(super) fn label(display_name: &str) -> String {
-    let mut base = slugify(display_name);
-    base.truncate(MAX_SLUG_LEN);
-
-    let trimmed = base.trim_matches('-');
-
-    if trimmed.is_empty() {
-        "codebase".to_string()
-    } else {
-        trimmed.to_string()
+    let mut label = String::with_capacity(display_name.len());
+    for ch in display_name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            label.push(ch.to_ascii_lowercase());
+        } else if !label.is_empty() && !label.ends_with('-') {
+            label.push('-');
+        }
     }
-}
-
-/// A deterministic slug for this checkout. `display_name` remains the friendly
-/// folder name; the slug carries the opaque checkout identity so two folders
-/// with that same name can coexist in one tenant. Using the full digest makes a
-/// collision a cryptographic event rather than a naming race.
-pub(super) fn slug(display_name: &str, source_id: &str) -> String {
-    let suffix_len = source_id.len().min(MAX_SLUG_LEN.saturating_sub(2));
-    let suffix = &source_id[..suffix_len];
-    let max_base_len = MAX_SLUG_LEN.saturating_sub(suffix.len() + 1);
-    let mut base = slugify(display_name);
-    base.truncate(max_base_len);
-    let base = base.trim_matches('-');
-    let base = if base.is_empty() { "codebase" } else { base };
-    format!("{base}-{suffix}")
+    label.truncate(MAX_SLUG_LEN);
+    label.truncate(label.trim_end_matches('-').len());
+    if label.is_empty() {
+        label.push_str("codebase");
+    }
+    label
 }
 
 fn source_id_for(installation_id: &str, dir: &Path) -> String {
@@ -133,9 +119,8 @@ pub(crate) fn path_from_key(key: &str) -> Option<PathBuf> {
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 
     if !key.starts_with("semctl-path:") {
-        // A legacy Unix backslash key may name a shared single-manifest
-        // codebase created through the old source-id collision. It cannot
-        // authorize recovery into that codebase under the new identity.
+        // Two different native paths can have the same raw key here, so the key
+        // cannot prove which checkout it names.
         if legacy_key_is_ambiguous(key) {
             return None;
         }
@@ -170,33 +155,13 @@ pub(crate) fn path_from_key(key: &str) -> Option<PathBuf> {
     }
 }
 
-fn slugify(name: &str) -> String {
-    let mut out = String::with_capacity(name.len());
-    let mut prev_dash = false;
-    for ch in name.chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
-            prev_dash = false;
-        } else if !prev_dash {
-            out.push('-');
-            prev_dash = true;
-        }
-    }
-    let slug = out.trim_matches('-').to_string();
-    if slug.is_empty() {
-        "codebase".to_string()
-    } else {
-        slug
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::path::Path;
 
     #[cfg(unix)]
     use super::path_key;
-    use super::{MAX_SLUG_LEN, label, path_from_key, slug, source_id_for};
+    use super::{MAX_SLUG_LEN, label, path_from_key, source_id_for};
 
     #[test]
     fn source_identity_is_stable_for_the_same_checkout() {
@@ -207,11 +172,10 @@ mod tests {
     }
 
     #[test]
-    fn same_named_checkouts_receive_distinct_catalog_slugs() {
+    fn same_named_checkouts_receive_distinct_source_identities() {
         let first = source_id_for("install-a", Path::new("/work/first/repo"));
         let second = source_id_for("install-a", Path::new("/work/second/repo"));
         assert_ne!(first, second);
-        assert_ne!(slug("repo", &first), slug("repo", &second));
     }
 
     #[test]
@@ -223,23 +187,7 @@ mod tests {
     }
 
     #[test]
-    fn checkout_slug_is_valid_and_bounded() {
-        let source = source_id_for("install-a", Path::new("/work/repo"));
-        let value = slug(&"A Very Long Name!".repeat(20), &source);
-        assert_eq!(value.len(), MAX_SLUG_LEN);
-        assert!(
-            value
-                .bytes()
-                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
-        );
-        assert!(value.ends_with(&source));
-    }
-
-    #[test]
     fn a_label_is_the_readable_folder_name() {
-        // Against a server that derives projects itself the slug identifies
-        // nothing, so it is what a person would expect to read rather than a
-        // digest they have to look past.
         assert_eq!(label("semctx"), "semctx");
         assert_eq!(label("My Repo!"), "my-repo");
         assert_eq!(label("  "), "codebase");
@@ -260,14 +208,6 @@ mod tests {
     }
 
     #[test]
-    fn two_checkouts_of_the_same_name_may_share_a_label() {
-        // The collision the digest used to prevent is allowed now, because the
-        // server no longer decides anything by the slug. Two of them meeting is
-        // two rows with one name, not one row with two checkouts in it.
-        assert_eq!(label("hv"), label("hv"));
-    }
-
-    #[test]
     fn ordinary_paths_keep_the_deployed_source_identity() {
         let path = Path::new("/work/repo");
         let legacy = format!("semctl-sync-source-v1\0install-a\0{}", path.display());
@@ -275,14 +215,6 @@ mod tests {
             source_id_for("install-a", path),
             blake3::hash(legacy.as_bytes()).to_hex().to_string()
         );
-    }
-
-    #[test]
-    fn a_folder_with_no_remote_keeps_a_slug_of_its_own() {
-        // Nothing says two unrelated folders of this name are one project, so
-        // nothing may fuse them: the checkout digest stays in the slug.
-        let source = source_id_for("install-a", Path::new("/work/src"));
-        assert!(slug("src", &source).ends_with(&source));
     }
 
     #[cfg(unix)]

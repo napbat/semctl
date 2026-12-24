@@ -20,7 +20,7 @@ mod owner;
 mod parallel;
 pub(crate) mod policy;
 mod scan;
-mod scratch;
+pub(crate) mod scratch;
 mod source;
 mod stamp;
 #[cfg(test)]
@@ -203,17 +203,17 @@ where
     debug!(codebase_id = %binding.codebase(), dir = %dir.display(), "indexing codebase");
     on_progress(&SyncProgress::Scanning { root: dir.clone() });
 
-    let uploads = if client.supports(api::CAPABILITY_BINARY_CONTENT).await {
-        scan::Uploads::TextAndBinary
-    } else {
-        scan::Uploads::Text
-    };
+    // Git takes about as long as the scan of an unchanged checkout.
+    let (scanned, vcs) = tokio::join!(
+        scan::run(dir.clone(), source_id.clone(), &cache),
+        crate::codebase::checkout_state(&dir),
+    );
     let ScanResult {
         manifest,
         changed,
         cached_files,
         policy,
-    } = scan::run(dir.clone(), source_id.clone(), &cache, uploads).await?;
+    } = scanned?;
     on_progress(&SyncProgress::Planning {
         files: manifest.len(),
         cached_files,
@@ -222,7 +222,7 @@ where
     let mut request = api::SyncManifestRequest {
         files: manifest,
         source_id: source_id.clone(),
-        vcs: crate::codebase::checkout_state(&dir).await,
+        vcs,
     };
     // The server reads the manifest as a set. One order makes equal sets
     // equal digests.
@@ -251,23 +251,20 @@ where
     })
     .await
     .context("validate source policy before sync")?;
-    let (codebase_id, plan) = binding.plan(client, &dir, &request).await?;
+    let (posted, plan) = binding.plan(client, &dir, &request).await?;
 
     // A checkout whose remote was re-pointed belongs to a different project
     // than the one it was filed under, and the server moves it rather than
     // letting it go on writing into a codebase it has left. Everything after
     // this — the uploads, the cache, what gets reported — is about where the
     // checkout actually is now.
-    let codebase_id = match plan.codebase_id.as_deref() {
-        Some(moved) if moved != codebase_id => {
-            if let Err(error) = crate::config::cache_codebase(&dir, moved).await {
-                // Continue because the server move is authoritative and recoverable.
-                warn!(%error, "could not cache the moved codebase");
-            }
-            moved.to_string()
-        }
-        _ => codebase_id,
-    };
+    let codebase_id = plan.codebase_id;
+    if codebase_id != posted
+        && let Err(error) = crate::config::cache_codebase(&dir, &codebase_id).await
+    {
+        // Continue because the server move is authoritative and recoverable.
+        warn!(%error, "could not cache the moved codebase");
+    }
 
     let files = upload::Files::new(dir, &plan.need_content, request.files, changed, policy)?;
     let delivery = upload::run(

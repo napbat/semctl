@@ -374,7 +374,7 @@ fn catalog_races_preserve_known_files_and_connect_only_exact_existing_endpoints(
         {"path":"src/main.rs","size":12,"status":"Pending"},
         {"path":"src/lib.rs","size":10,"status":"Failed"},
         {"path":"new.rs","size":4,"status":"Embedded"},
-        {"path":"future.rs","size":4,"status":"NewBackendState"}
+        {"path":"future.rs","size":4,"status":"Removing"}
     ]))
     .unwrap();
     let imports: Vec<api::ImportEdge> = serde_json::from_value(json!([

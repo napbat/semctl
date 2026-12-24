@@ -254,16 +254,6 @@ worktree that nobody uses is never uploaded. Git must prove the relation: a
 separate clone, a worktree of a bare repository, and a worktree whose main
 worktree is not indexed still need an explicit index.
 
-## Migration
-
-### Coming from the old `semctx` CLI
-
-The first `semctl install` automatically retires a previous `semctx` install: it
-migrates your config + credentials to `~/.config/semctl`, removes the old binary
-and its PATH entry, and re-points the Claude Code / Codex plugin at semctl's
-source (the plugin itself stays the same). A `cargo install`'d `semctx` is left
-for you to remove with `cargo uninstall semctx-cli`.
-
 ## Shared local daemon
 
 `semctl mcp` can serve its session from one shared local process instead of
@@ -296,11 +286,11 @@ the Git status of a sync rewrote the index, and Windows reported the change of
 A refused background sync does not retry. When the server answers
 `404 CodebaseNotFound` or `403 CodebaseAccessDenied` for the codebase of the
 checkout, semctl drops the cached codebase of the checkout and looks the
-checkout up once, by source id when the server reports `codebase-versions`. The
-lookup finds only a codebase of the signed-in account, and the background sync
-never registers one. When the lookup finds another codebase, the sync continues
-there. When it finds no other codebase, or the server answers another `403`, the
-sync stops. `semctl daemon status`, `sync_status`, and `current_context` report
+checkout up once, by source id. The lookup finds only a codebase of the
+signed-in account, and the background sync never registers one. When the lookup
+finds another codebase, the sync continues there. When it finds no other
+codebase, or the server answers another `403`, the sync stops.
+`semctl daemon status`, `sync_status`, and `current_context` report
 the reason and the next step, for example `semctl index <path>` to index the
 checkout for the signed-in account. The sync starts again after a new
 `semctl auth login`, a new cached codebase for the checkout, or a call of
@@ -478,23 +468,18 @@ Config lives at `~/.config/semctl/config.toml` (credentials in a sibling
 `0600 credentials.json`); `XDG_CONFIG_HOME` overrides the base. A non-secret
 `installation-id` in the same directory lets the server distinguish concurrent
 local checkouts without receiving a host name or local path. Local codebases are
-mapped by canonical checkout path, not guessed from Git remote or folder name:
-servers without project-key support keep separate checkout slugs. Servers with
-project-key support decide project membership from complete remote identities.
-Ordinary checkout paths retain their existing source IDs. Native paths with
-invalid UTF-8, the Unicode replacement character, or a literal Unix backslash
-receive lossless source IDs and cache keys. Old ambiguous cache entries do not
-authorize a checkout or reuse its single-manifest codebase. These paths require
-indexing again because the old encoding could identify another checkout. An older
-`~/.config/semctx/` install remains readable.
-Legacy credentials migrate when their JWT issuer matches the configured server's
-advertised authority. Credentials without that evidence require a new login.
+mapped by canonical checkout path, not guessed from Git remote or folder name.
+The server decides project membership from the complete remote identity. Native
+paths with invalid UTF-8, the Unicode replacement character, or a literal Unix
+backslash have lossless source IDs and cache keys. A cache entry that holds such
+a path in plain text does not authorize a checkout, because it can name another
+checkout.
 
 Each stored login records its resource server, authentication authority, and
 generation. Requests refuse credentials from another server. A server override
 therefore needs a login for that server, or an explicit `SEMCTX_TOKEN` for the
 invocation. Refresh tokens remain bound to the authority that issued them.
-Login, logout, refresh, migration, and purge share one state lock. The non-secret
+Login, logout, refresh, and purge share one state lock. The non-secret
 `.semctl.state.lock` and `.semctl.state.generation` files remain in the config
 base after purge. They prevent pending operations from restoring cleared login
 state. Blank server flags and environment values fall through to the next
@@ -533,22 +518,22 @@ Git does. A nested directory with its own `.git` file or directory is another
 checkout, so its files never enter this checkout's upload.
 
 A folder that is not a checkout, such as a folder of several repositories,
-indexes all of them by its own rules: `.gitignore` files, and `.semctlignore`
-files (the legacy `.semctxignore` name remains supported) with Git ignore
-syntax. Only these ignore files exclude a file. No built-in name excludes a
-file: no build directory of a language (such as `target/` or `node_modules/`),
-no hidden file, and no lock file. These ignore files have no effect in a Git
-checkout, because the server's pull does not read them. A folder uploads
-everything its ignore files allow, and the server decides which files are
-build output. A sync aborts when any effective exclusion source cannot be read or
-changes during the scan. This includes Git global exclusions, included
-configuration, and worktree `info/exclude` files.
+indexes all of them by its own rules: `.gitignore`, `.ignore`, and
+`.semctlignore` files with Git ignore syntax. Only these ignore files exclude a
+file. No built-in name excludes a file: no build directory of a language (such
+as `target/` or `node_modules/`), no hidden file, and no lock file. These ignore
+files have no effect in a Git checkout, because the server's pull does not read
+them. A folder uploads everything its ignore files allow, and the server decides
+which files are build output. A sync of such a folder stops before any upload
+when a directory holds a `.semctxignore` file, the former name of
+`.semctlignore`: its rules have no effect any more. Rename the file, then run
+`semctl index` again. A sync aborts when any effective exclusion source
+cannot be read or changes during the scan. This includes Git global exclusions,
+included configuration, and worktree `info/exclude` files.
 
 No rule looks at file content. Generated, minified, lock, empty, and binary
 files are uploaded like other files, and the server ranks them for both copies
-alike. A server that does not report the `binary-content` capability stores
-uploads as text only, so semctl does not offer it a binary file. Both copies
-leave out a file larger than 16 MiB.
+alike. Both copies leave out a file larger than 16 MiB.
 
 | Setting         | Flag         | Env               |
 | --------------- | ------------ | ----------------- |

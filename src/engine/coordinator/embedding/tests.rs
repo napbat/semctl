@@ -3,7 +3,8 @@ use crate::client::stub::{Reply, Stub};
 
 fn job(completed: bool, failed: i64) -> api::JobStatus {
     serde_json::from_value(serde_json::json!({
-        "filesToEmbed": 10, "filesEmbedded": 3, "filesFailed": failed,
+        "filesToEmbed": 10, "filesToDelete": 0, "filesEmbedded": 3,
+        "filesDeleted": 0, "filesSkipped": 0, "filesFailed": failed,
         "startedAt": "started", "completedAt": completed.then_some("completed"),
     }))
     .expect("valid job fixture")
@@ -57,12 +58,7 @@ fn partial_failure_and_invalid_progress_are_not_completion() {
     assert_eq!(status.state, EmbeddingState::Failed);
     assert_eq!(status.files_failed, Some(2));
     assert!(status.error.unwrap().contains("2 failed file(s)"));
-    for malformed in [
-        (-1, Some(10), 0),
-        (11, Some(10), 0),
-        (3, Some(-1), 0),
-        (3, None, -1),
-    ] {
+    for malformed in [(-1, 10, 0), (11, 10, 0), (3, -1, 0), (3, 10, -1)] {
         let mut invalid = job(true, 0);
         (
             invalid.files_embedded,
@@ -71,9 +67,6 @@ fn partial_failure_and_invalid_progress_are_not_completion() {
         ) = malformed;
         assert!(initial_job_result("job", &invalid).unwrap().is_err());
     }
-    let mut unknown_total = job(true, 0);
-    unknown_total.files_to_embed = None;
-    assert_eq!(initial_job_result("job", &unknown_total), Some(Ok(())));
 }
 
 #[test]
@@ -92,7 +85,7 @@ fn unavailable_observation_retains_its_diagnostic_and_does_not_keep_the_owner_al
 }
 
 #[test]
-fn embedding_evidence_round_trips_without_making_legacy_fields_required() {
+fn embedding_evidence_round_trips_through_its_wire_form() {
     let progress = Arc::new(ProgressSlot::new());
     let observer = progress.observe_job("job".to_string());
     let _ = observer.observed("job", &job(false, 0));
@@ -107,8 +100,8 @@ fn embedding_evidence_round_trips_without_making_legacy_fields_required() {
 #[tokio::test]
 async fn the_existing_job_waiter_publishes_real_progress_and_stops_at_terminal_completion() {
     let stub = Stub::serve(vec![
-        Reply::ok(r#"{"filesToEmbed":10,"filesEmbedded":3,"filesFailed":0,"startedAt":"started"}"#),
-        Reply::ok(r#"{"filesToEmbed":10,"filesEmbedded":10,"filesFailed":0,"startedAt":"started","completedAt":"completed"}"#),
+        Reply::ok(r#"{"filesToEmbed":10,"filesToDelete":0,"filesEmbedded":3,"filesDeleted":0,"filesSkipped":0,"filesFailed":0,"startedAt":"started"}"#),
+        Reply::ok(r#"{"filesToEmbed":10,"filesToDelete":0,"filesEmbedded":10,"filesDeleted":0,"filesSkipped":0,"filesFailed":0,"startedAt":"started","completedAt":"completed"}"#),
     ]).await;
     let client = Client::for_test_server(&stub.url);
     let progress = Arc::new(ProgressSlot::new());
@@ -127,7 +120,7 @@ async fn the_existing_job_waiter_publishes_real_progress_and_stops_at_terminal_c
 #[tokio::test]
 async fn a_terminal_partial_server_job_retains_its_failure_and_never_reports_completion() {
     let stub = Stub::serve(vec![Reply::ok(
-        r#"{"filesToEmbed":10,"filesEmbedded":8,"filesFailed":2,"completedAt":"completed"}"#,
+        r#"{"filesToEmbed":10,"filesToDelete":0,"filesEmbedded":8,"filesDeleted":0,"filesSkipped":0,"filesFailed":2,"completedAt":"completed"}"#,
     )])
     .await;
     let client = Client::for_test_server(&stub.url);

@@ -356,7 +356,7 @@ pub(super) fn render_job(job_id: &str, j: &api::JobStatus) -> String {
         out.push_str("\nServer diagnostic:\n\n");
         render_fenced(&mut out, error, None);
     }
-    if phase == JobPhase::Done && j.files_to_embed == Some(0) && j.files_to_delete == Some(0) {
+    if phase == JobPhase::Done && j.files_to_embed == 0 && j.files_to_delete == 0 {
         out.push_str(
             "\nThis job reported no planned work; this does not establish checkout freshness.\n",
         );
@@ -366,12 +366,11 @@ pub(super) fn render_job(job_id: &str, j: &api::JobStatus) -> String {
 
 /// Named wire counters are evidence, not a derived completion ratio.
 fn render_job_counts(out: &mut String, job: &api::JobStatus) {
-    let pending = job.files_pending();
     for (index, (label, count)) in [
-        ("embedded", Some(job.files_embedded)),
-        ("skipped", Some(job.files_skipped)),
-        ("failed", Some(job.files_failed)),
-        ("pending", pending),
+        ("embedded", job.files_embedded),
+        ("skipped", job.files_skipped),
+        ("failed", job.files_failed),
+        ("pending", job.files_pending()),
         ("deleted", job.files_deleted),
         ("planned embed", job.files_to_embed),
         ("planned delete", job.files_to_delete),
@@ -382,11 +381,7 @@ fn render_job_counts(out: &mut String, job: &api::JobStatus) {
         if index > 0 {
             out.push_str("; ");
         }
-        write!(out, "{label} ").expect("writing to a String cannot fail");
-        match count {
-            Some(value) => write!(out, "{value}").expect("writing to a String cannot fail"),
-            None => out.push_str("unknown"),
-        }
+        write!(out, "{label} {count}").expect("writing to a String cannot fail");
     }
     if let Some(stage) = job.current_stage.as_deref() {
         write!(out, "; stage {}", markdown_code(stage)).expect("writing to a String cannot fail");

@@ -54,12 +54,7 @@ impl Server {
                 }
                 let mut bytes = vec![0; length];
                 reader.read_exact(&mut bytes).unwrap();
-                // A `GET` (the capability probe of `/v1/whoami`) has no body.
-                let request: Value = if bytes.is_empty() {
-                    Value::Null
-                } else {
-                    serde_json::from_slice(&bytes).unwrap()
-                };
+                let request: Value = serde_json::from_slice(&bytes).unwrap();
                 recorded
                     .lock()
                     .unwrap()
@@ -72,7 +67,7 @@ impl Server {
                         .iter()
                         .map(|entry| entry["path"].clone())
                         .collect();
-                    json!({"jobId": "fixture-job", "needContent": paths, "toDelete": []})
+                    json!({"codebaseId": "A", "jobId": "fixture-job", "needContent": paths, "toDelete": []})
                 } else {
                     json!({})
                 };
@@ -264,27 +259,6 @@ fn manifests_hash_current_bytes_after_timestamp_preserving_edits() {
             "fn modified() {}\n"
         );
     }
-}
-
-/// A server without the `binary-content` capability takes text only. A file
-/// that becomes text with an edit that keeps its size and timestamp enters
-/// the next manifest, because every scan classifies the current bytes.
-#[test]
-fn a_text_only_server_gets_a_file_once_its_current_bytes_are_text() {
-    let before = b"\xffn main() {}\n".as_slice();
-    let after = b"fn main() {}\n".as_slice();
-    assert_eq!(before.len(), after.len());
-    let checkout = Checkout::new();
-    let file = checkout.root.join("main.rs");
-    fs::write(&file, before).unwrap();
-    let server = Server::start(|| {});
-    checkout.success(&server);
-    assert_eq!(server.bodies("POST")[0]["files"], json!([]));
-    let modified = fs::metadata(&file).unwrap().modified().unwrap();
-    fs::write(&file, after).unwrap();
-    restore_mtime(&file, modified);
-    checkout.success(&server);
-    assert_eq!(server.bodies("POST")[1]["files"][0]["path"], "main.rs");
 }
 
 #[test]
@@ -568,6 +542,30 @@ fn null_device_configuration_remains_supported() {
     let server = Server::start(|| {});
     checkout.success(&server);
     assert_eq!(server.bodies("POST")[0]["files"][0]["path"], "main.rs");
+}
+
+/// The former name of `.semctlignore` has no effect, so a sync of a folder
+/// would upload what it excludes. Git never read it in a checkout.
+#[test]
+fn a_folder_with_the_former_ignore_file_sends_nothing() {
+    let checkout = Checkout::new();
+    let nested = checkout.root.join("nested");
+    fs::create_dir(&nested).unwrap();
+    fs::write(nested.join(".semctxignore"), "secret.txt\n").unwrap();
+    fs::write(nested.join("secret.txt"), "private\n").unwrap();
+    let server = Server::start(|| {});
+
+    let output = checkout.run(&server, &checkout.root);
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains(".semctxignore has no effect"), "{stderr}");
+    assert!(stderr.contains("Rename it to `.semctlignore`"), "{stderr}");
+    assert!(server.requests.lock().unwrap().is_empty());
+
+    checkout.git(&["init", "--quiet"]);
+    checkout.success(&server);
+    assert_eq!(server.bodies("POST").len(), 1);
 }
 
 #[test]
