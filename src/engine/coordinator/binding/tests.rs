@@ -17,6 +17,7 @@ fn evidence(login: u64, cached: Option<&str>) -> BindingEvidence {
 fn refusal() -> SyncRefusal {
     SyncRefusal {
         codebase_id: Some("stale".to_string()),
+        blocked_by: None,
         reason: "The signed-in account has no codebase for /work/checkout.".to_string(),
         next: "Run `semctl index`.".to_string(),
     }
@@ -55,6 +56,30 @@ fn a_refused_binding_runs_again_only_after_its_evidence_changes() {
     assert_eq!(
         state.target(Some("stale".to_string()), &indexed, true),
         SyncTarget::Rebind("stale".to_string())
+    );
+}
+
+#[test]
+fn a_checkout_that_a_file_blocks_runs_again_when_the_file_is_gone() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("blocking");
+    std::fs::write(&file, "").unwrap();
+    let mut state = BindingState::default();
+    let current = evidence(1, Some("codebase"));
+    state.refuse(
+        SyncRefusal {
+            blocked_by: Some(file.clone()),
+            ..refusal()
+        },
+        current.clone(),
+    );
+    assert_eq!(state.admit(Trigger::Periodic, &current), Admission::Skip);
+
+    std::fs::remove_file(&file).unwrap();
+
+    assert_eq!(
+        state.admit(Trigger::Periodic, &current),
+        Admission::Run { resume: true }
     );
 }
 

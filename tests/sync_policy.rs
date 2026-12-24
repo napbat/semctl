@@ -544,6 +544,30 @@ fn null_device_configuration_remains_supported() {
     assert_eq!(server.bodies("POST")[0]["files"][0]["path"], "main.rs");
 }
 
+/// The former name of `.semctlignore` has no effect, so a sync of a folder
+/// would upload what it excludes. Git never read it in a checkout.
+#[test]
+fn a_folder_with_the_former_ignore_file_sends_nothing() {
+    let checkout = Checkout::new();
+    let nested = checkout.root.join("nested");
+    fs::create_dir(&nested).unwrap();
+    fs::write(nested.join(".semctxignore"), "secret.txt\n").unwrap();
+    fs::write(nested.join("secret.txt"), "private\n").unwrap();
+    let server = Server::start(|| {});
+
+    let output = checkout.run(&server, &checkout.root);
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains(".semctxignore has no effect"), "{stderr}");
+    assert!(stderr.contains("Rename it to `.semctlignore`"), "{stderr}");
+    assert!(server.requests.lock().unwrap().is_empty());
+
+    checkout.git(&["init", "--quiet"]);
+    checkout.success(&server);
+    assert_eq!(server.bodies("POST").len(), 1);
+}
+
 #[test]
 fn policy_scratch_files_inside_the_checkout_never_enter_a_whitelisted_manifest() {
     let checkout = Checkout::new();

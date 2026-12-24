@@ -40,6 +40,10 @@ pub(crate) const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 /// checkout.
 pub(crate) const IGNORE_FILE: &str = ".semctlignore";
 
+/// The former name of [`IGNORE_FILE`]. Its rules have no effect any more, so a
+/// sync of a folder that holds one stops: it would upload excluded files.
+pub(super) const FORMER_IGNORE_FILE: &str = ".semctxignore";
+
 /// A file accepted by the source policy.
 #[derive(Debug)]
 pub struct Candidate {

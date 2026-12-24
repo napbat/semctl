@@ -13,13 +13,14 @@
 //! what to do next. The coordinator does not retry it automatically.
 
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
+use super::walker::IGNORE_FILE;
 use crate::client::{ApiFailure, Client, api};
 use crate::codebase;
 
@@ -43,7 +44,8 @@ pub(crate) enum SyncTarget {
 }
 
 /// A sync that another attempt cannot complete until a person acts: signs in,
-/// gets access, or indexes the checkout. Automatic sync stops on it.
+/// gets access, indexes the checkout, or renames a file. Automatic sync stops
+/// on it.
 ///
 /// `semctl daemon status` and `sync_status` report it, so it is also a wire
 /// type.
@@ -52,6 +54,10 @@ pub(crate) struct SyncRefusal {
     /// The codebase that the server refused, when the sync named one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) codebase_id: Option<String>,
+    /// The local file that blocks the sync. Automatic sync resumes when it is
+    /// gone. `None` for a refusal by the server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) blocked_by: Option<PathBuf>,
     /// Why the sync cannot complete, as one line for a person.
     pub(crate) reason: String,
     /// What a person can do about it.
@@ -65,12 +71,38 @@ pub(crate) const REFUSAL_RESUMES: &str = "Automatic sync resumes after a new `se
      login`, a new `semctl index` of this checkout, or a call of `index_codebase`.";
 
 impl SyncRefusal {
+    /// The folder at `root` has an ignore file under its former name. Its rules
+    /// have no effect, so a sync would upload the files that it excludes.
+    pub(super) fn former_ignore_file(root: &Path, file: PathBuf) -> Self {
+        Self {
+            codebase_id: None,
+            reason: format!(
+                "{} has no effect any more, and a sync would upload the files that it excludes.",
+                file.display()
+            ),
+            next: format!(
+                "Rename it to `{IGNORE_FILE}`, then run `semctl index \"{}\"`.",
+                root.display()
+            ),
+            blocked_by: Some(file),
+        }
+    }
+
+    /// Whether the local file that blocked the sync is gone.
+    pub(crate) fn is_unblocked(&self) -> bool {
+        self.blocked_by.as_deref().is_some_and(|file| {
+            std::fs::symlink_metadata(file)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        })
+    }
+
     /// The signed-in account has no codebase for the checkout at `dir`, and
     /// this sync may not register one.
     fn unbound(dir: &Path, refused: &str) -> Self {
         let path = dir.display();
         Self {
             codebase_id: Some(refused.to_string()),
+            blocked_by: None,
             reason: format!("The signed-in account has no codebase for {path}."),
             next: format!(
                 "To index this checkout for the signed-in account, run `semctl index \"{path}\"`. \
@@ -83,6 +115,7 @@ impl SyncRefusal {
     fn still_refused(refused: &str, failure: &ApiFailure) -> Self {
         Self {
             codebase_id: Some(refused.to_string()),
+            blocked_by: None,
             reason: format!(
                 "The server lists this checkout in codebase {refused}, but refused to sync it \
                  for the signed-in account: {failure}"
@@ -98,6 +131,7 @@ impl SyncRefusal {
     fn refused(codebase: Option<&str>, failure: &ApiFailure) -> Self {
         Self {
             codebase_id: codebase.map(str::to_string),
+            blocked_by: None,
             reason: failure.to_string(),
             next: failure.next_step().unwrap_or_else(|| {
                 "Ask the owner of the codebase for access, or sign in with an account that may \

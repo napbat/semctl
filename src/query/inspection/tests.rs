@@ -323,6 +323,7 @@ async fn a_refused_sync_reports_the_next_step_and_no_retry() {
     status.last_error = Some("The signed-in account has no codebase for /work/checkout.".into());
     status.refusal = Some(crate::sync::SyncRefusal {
         codebase_id: Some("A".into()),
+        blocked_by: None,
         reason: status.last_error.clone().unwrap(),
         next: "To index this checkout for the signed-in account, run `semctl index`.".into(),
     });

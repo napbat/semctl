@@ -251,6 +251,7 @@ mod tests {
         let mut status = status();
         status.coordinators[0].refusal = Some(crate::sync::SyncRefusal {
             codebase_id: Some("codebase-1".to_string()),
+            blocked_by: None,
             reason: "The signed-in account has no codebase for /work/checkout.".to_string(),
             next: "Run `semctl index \"/work/checkout\"`.".to_string(),
         });

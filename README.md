@@ -524,7 +524,10 @@ file. No built-in name excludes a file: no build directory of a language (such
 as `target/` or `node_modules/`), no hidden file, and no lock file. These ignore
 files have no effect in a Git checkout, because the server's pull does not read
 them. A folder uploads everything its ignore files allow, and the server decides
-which files are build output. A sync aborts when any effective exclusion source
+which files are build output. A sync of such a folder stops before any upload
+when a directory holds a `.semctxignore` file, the former name of
+`.semctlignore`: its rules have no effect any more. Rename the file, then run
+`semctl index` again. A sync aborts when any effective exclusion source
 cannot be read or changes during the scan. This includes Git global exclusions,
 included configuration, and worktree `info/exclude` files.
 
