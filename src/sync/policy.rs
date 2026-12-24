@@ -18,7 +18,7 @@ use anyhow::{Context, Result, ensure};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 
 use super::blocking::Cancellation;
-use super::walker::IGNORE_FILES;
+use super::walker::IGNORE_FILE;
 
 #[derive(Clone, PartialEq, Eq)]
 enum State {
@@ -256,10 +256,9 @@ impl SourcePolicy {
             }
             return Ok(());
         }
-        let custom = self.sources.rules(
-            directory,
-            IGNORE_FILES.iter().map(|name| directory.join(name)),
-        )?;
+        let custom = self
+            .sources
+            .rules(directory, [directory.join(IGNORE_FILE)])?;
         let ignore = self.sources.rules(directory, [directory.join(".ignore")])?;
         let gitignore = self
             .sources
@@ -545,10 +544,7 @@ pub(crate) fn event_may_affect_policy(
 
 fn is_rule_path(path: &Path) -> bool {
     path.file_name().is_some_and(|name| {
-        name == ".git"
-            || name == ".gitignore"
-            || name == ".ignore"
-            || IGNORE_FILES.iter().any(|value| name == *value)
+        name == ".git" || name == ".gitignore" || name == ".ignore" || name == IGNORE_FILE
     }) || path.ends_with(".git/config")
         || path.ends_with(".git/info/exclude")
 }

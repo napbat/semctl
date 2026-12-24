@@ -199,7 +199,6 @@ that did not exist. Leave the block out if you did not use semctx; do not pad it
 - A narrow literal or filename check targets one known file.
 - Semctx tools are unavailable (plugin not installed, disabled, or degraded).
 - The target is excluded from the index: an untracked file that Git ignores,
-  build output, a file that `.semctlignore` or legacy `.semctxignore` matches
-  in a folder that is not a Git checkout, or a file over 16 MiB. Markdown docs
-  ARE indexed — search them with
-  `prefer: "docs"`.
+  build output, a file that `.semctlignore` matches in a folder that is not a
+  Git checkout, or a file over 16 MiB. Markdown docs ARE indexed — search them
+  with `prefer: "docs"`.

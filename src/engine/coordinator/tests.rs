@@ -21,6 +21,7 @@ use crate::client::{Client, api};
 use crate::engine::registry::CheckoutKey;
 use crate::mcp::readiness::{FirstIndexPhase, InitialIndexGate};
 use crate::sync::policy::SourcePolicy;
+use crate::sync::walker::IGNORE_FILE;
 use crate::sync::{SyncProgress, blocking, policy};
 
 /// Somewhere no test writes, so a coordinator that starts reading the
@@ -717,30 +718,23 @@ fn vcs_events_remain_ignored() {
 }
 
 #[test]
-fn both_project_ignore_files_filter_watcher_events() {
-    for ignore_name in crate::sync::walker::IGNORE_FILES {
-        let temp = tempfile::tempdir().expect("temporary checkout");
-        std::fs::write(temp.path().join(ignore_name), "private.txt\n").expect("write ignore rules");
-        let mut policy = test_policy(temp.path());
-        let event = Event::new(EventKind::Modify(ModifyKind::Any))
-            .add_path(temp.path().join("private.txt"));
-        assert!(!is_interesting(&[event], &mut policy));
-    }
+fn the_ignore_file_filters_watcher_events() {
+    let temp = tempfile::tempdir().expect("temporary checkout");
+    std::fs::write(temp.path().join(IGNORE_FILE), "private.txt\n").expect("write ignore rules");
+    let mut policy = test_policy(temp.path());
+    let event =
+        Event::new(EventKind::Modify(ModifyKind::Any)).add_path(temp.path().join("private.txt"));
+    assert!(!is_interesting(&[event], &mut policy));
 }
 
 #[test]
 fn ignore_file_changes_always_schedule_a_scan() {
     let temp = tempfile::tempdir().expect("temporary checkout");
-    std::fs::write(
-        temp.path().join(".gitignore"),
-        ".semctxignore\n.semctlignore\n",
-    )
-    .expect("write ignore rules");
+    std::fs::write(temp.path().join(".gitignore"), IGNORE_FILE).expect("write ignore rules");
     let mut policy = test_policy(temp.path());
-    for name in crate::sync::walker::IGNORE_FILES {
-        let event = Event::new(EventKind::Modify(ModifyKind::Any)).add_path(temp.path().join(name));
-        assert!(is_interesting(&[event], &mut policy));
-    }
+    let event =
+        Event::new(EventKind::Modify(ModifyKind::Any)).add_path(temp.path().join(IGNORE_FILE));
+    assert!(is_interesting(&[event], &mut policy));
 }
 
 /// The batch check must apply the same rules the manifest applies, and it must

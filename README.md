@@ -518,14 +518,13 @@ Git does. A nested directory with its own `.git` file or directory is another
 checkout, so its files never enter this checkout's upload.
 
 A folder that is not a checkout, such as a folder of several repositories,
-indexes all of them by its own rules: `.gitignore` files, and `.semctlignore`
-files (the legacy `.semctxignore` name remains supported) with Git ignore
-syntax. Only these ignore files exclude a file. No built-in name excludes a
-file: no build directory of a language (such as `target/` or `node_modules/`),
-no hidden file, and no lock file. These ignore files have no effect in a Git
-checkout, because the server's pull does not read them. A folder uploads
-everything its ignore files allow, and the server decides which files are
-build output. A sync aborts when any effective exclusion source cannot be read or
+indexes all of them by its own rules: `.gitignore`, `.ignore`, and
+`.semctlignore` files with Git ignore syntax. Only these ignore files exclude a
+file. No built-in name excludes a file: no build directory of a language (such
+as `target/` or `node_modules/`), no hidden file, and no lock file. These ignore
+files have no effect in a Git checkout, because the server's pull does not read
+them. A folder uploads everything its ignore files allow, and the server decides
+which files are build output. A sync aborts when any effective exclusion source cannot be read or
 changes during the scan. This includes Git global exclusions, included
 configuration, and worktree `info/exclude` files.
 

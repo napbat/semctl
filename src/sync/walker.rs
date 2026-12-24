@@ -10,8 +10,7 @@
 //!     as Git treats it. This is the file set of the server pull of a commit;
 //!   - in a folder that is not a checkout, every file except those that the
 //!     ignore files present in the tree exclude: `.gitignore`, `.ignore`,
-//!     `.semctlignore` and the legacy `.semctxignore`, and the Git global
-//!     exclusions.
+//!     `.semctlignore`, and the Git global exclusions.
 //!
 //! No built-in name excludes a file: no build directory of one language, no
 //! hidden file, no lock file. Both apply the size cap of the server
@@ -37,8 +36,9 @@ use super::stamp::{Listed, Listing, Stamp};
 /// semctx), so a larger file is in neither copy.
 pub(crate) const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
-/// Both names remain supported at the indexing boundary of a folder.
-pub(crate) const IGNORE_FILES: &[&str] = &[".semctxignore", ".semctlignore"];
+/// The ignore file of semctl. It has an effect only in a folder that is not a
+/// checkout.
+pub(crate) const IGNORE_FILE: &str = ".semctlignore";
 
 /// A file accepted by the source policy.
 #[derive(Debug)]
@@ -466,7 +466,7 @@ mod tests {
     #[test]
     fn malformed_ignore_rules_abort_the_walk() {
         let temp = tempfile::tempdir().unwrap();
-        fs::write(temp.path().join(".semctxignore"), "{unterminated\n").unwrap();
+        fs::write(temp.path().join(IGNORE_FILE), "{unterminated\n").unwrap();
         fs::write(temp.path().join("main.rs"), "fn main() {}\n").unwrap();
         assert!(
             walk(
@@ -481,7 +481,7 @@ mod tests {
     #[test]
     fn an_unreadable_ignore_path_aborts_the_walk() {
         let temp = tempfile::tempdir().unwrap();
-        fs::create_dir(temp.path().join(".semctxignore")).unwrap();
+        fs::create_dir(temp.path().join(IGNORE_FILE)).unwrap();
         fs::write(temp.path().join("main.rs"), "fn main() {}\n").unwrap();
         let error = walk(
             temp.path(),
@@ -493,29 +493,19 @@ mod tests {
     }
 
     #[test]
-    fn both_project_ignore_names_apply_in_nested_directories() {
+    fn the_ignore_file_applies_in_nested_directories() {
         let temp = tempfile::tempdir().unwrap();
-        for (index, name) in IGNORE_FILES.iter().enumerate() {
-            let directory = temp.path().join(format!("part{index}"));
-            fs::create_dir(&directory).unwrap();
-            fs::write(directory.join(name), "private.txt\n").unwrap();
-            fs::write(directory.join("private.txt"), "TEST DATA\n").unwrap();
-            fs::write(directory.join("main.rs"), "fn main() {}\n").unwrap();
-        }
+        let directory = temp.path().join("part");
+        fs::create_dir(&directory).unwrap();
+        fs::write(directory.join(IGNORE_FILE), "private.txt\n").unwrap();
+        fs::write(directory.join("private.txt"), "TEST DATA\n").unwrap();
+        fs::write(directory.join("main.rs"), "fn main() {}\n").unwrap();
         let files = walk(
             temp.path(),
             WalkOptions::default(),
             &Cancellation::default(),
         )
         .unwrap();
-        assert_eq!(
-            rels(&files),
-            vec![
-                "part0/.semctxignore",
-                "part0/main.rs",
-                "part1/.semctlignore",
-                "part1/main.rs"
-            ]
-        );
+        assert_eq!(rels(&files), vec!["part/.semctlignore", "part/main.rs"]);
     }
 }
