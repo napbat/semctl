@@ -110,5 +110,5 @@ async fn refuse(stream: &mut Stream, reason: &str) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;

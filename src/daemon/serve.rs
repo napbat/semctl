@@ -229,7 +229,7 @@ impl Daemon {
         self.pid
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn for_test(engine: Arc<Engine>) -> Arc<Self> {
         Arc::new(Self {
             engine,

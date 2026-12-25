@@ -1,32 +1,19 @@
-#[cfg(unix)]
 use std::path::PathBuf;
-#[cfg(unix)]
 use std::sync::Arc;
-#[cfg(unix)]
 use std::time::{Duration, Instant};
 
-#[cfg(unix)]
 use crate::client;
-#[cfg(unix)]
 use crate::code::service::CodeInput;
-#[cfg(unix)]
 use crate::daemon::VERSION;
-#[cfg(unix)]
 use crate::daemon::serve::{Daemon, Sessions};
-#[cfg(unix)]
 use crate::engine::Engine;
-#[cfg(unix)]
 use crate::engine::coordinator::IdleReconciler;
-#[cfg(unix)]
 use crate::ipc::Stream;
-#[cfg(unix)]
 use crate::ipc::handshake::{
     self, CodeAnswer, PROTOCOL, SessionRequest, Token, decode_code_answer, read_code_answer_async,
 };
-#[cfg(unix)]
 use crate::session::SessionContext;
 
-#[cfg(unix)]
 fn fixture_session(cwd: PathBuf, fixture: PathBuf) -> SessionRequest {
     SessionRequest {
         cwd,
@@ -42,7 +29,6 @@ fn fixture_session(cwd: PathBuf, fixture: PathBuf) -> SessionRequest {
     }
 }
 
-#[cfg(unix)]
 fn write_minimal_fixture(dir: &std::path::Path) -> PathBuf {
     std::fs::write(dir.join("lib.rs"), "pub fn alpha() -> i32 { 42 }\n").expect("write lib.rs");
     let fixture_path = dir.join("fixture.json");
@@ -73,7 +59,6 @@ fn write_minimal_fixture(dir: &std::path::Path) -> PathBuf {
     fixture_path
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn code_rpc_executes_fixture_and_returns_structured_answer() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -122,7 +107,6 @@ async fn code_rpc_executes_fixture_and_returns_structured_answer() {
     assert!(execution.metrics.rounds >= 1);
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn code_rpc_observes_shared_engine_first_index_gate_across_sessions() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -205,7 +189,6 @@ async fn code_rpc_observes_shared_engine_first_index_gate_across_sessions() {
     );
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn code_rpc_cancels_quickjs_promptly_when_peer_disconnects() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -252,7 +235,6 @@ async fn code_rpc_cancels_quickjs_promptly_when_peer_disconnects() {
     );
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn code_rpc_rejects_mismatched_client_version() {
     let daemon = Daemon::for_test(Engine::for_test(Arc::new(IdleReconciler)));
