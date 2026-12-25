@@ -49,6 +49,7 @@ AREAS: dict[str, tuple[str, ...]] = {
 NO_CHECK: tuple[str, ...] = (
     "AGENTS.md",
     "README.md",
+    "docs/",
     "LICENSE-",
     ".github/workflows/",
     ".gitignore",
