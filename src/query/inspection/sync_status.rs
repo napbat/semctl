@@ -3,7 +3,7 @@
 
 use std::fmt::Write;
 
-use super::{CatalogTotals, FILES_PAGE_MAX, fetch_files_page, human_bytes};
+use super::{catalog_stats, human_bytes};
 use crate::client::{Client, api};
 use crate::engine::coordinator::CoordinatorStatus;
 use crate::mcp::readiness::FirstIndexPhase;
@@ -24,7 +24,7 @@ pub async fn sync_status(
     presentation: QueryPresentation,
 ) -> Result<QueryOutput, ToolError> {
     let codebase_id = bound_codebase(client, "sync_status")?;
-    let totals = catalog_totals(client, codebase_id).await;
+    let totals = catalog_stats(client, codebase_id).await;
     let job_id = checkout.and_then(|status| status.last_job_id.as_deref());
     let job = match job_id {
         Some(id) => Some((
@@ -205,7 +205,7 @@ fn diagnostic_preview(reason: &str) -> String {
 fn render_sync_state(
     out: &mut String,
     checkout: Option<&CoordinatorStatus>,
-    totals: &anyhow::Result<CatalogTotals>,
+    totals: &anyhow::Result<api::CatalogStats>,
     job: Option<&api::JobStatus>,
 ) {
     match totals {
@@ -213,13 +213,13 @@ fn render_sync_state(
             writeln!(
                 out,
                 "Persisted catalog: {} files; {} ({} bytes); {}.  ",
-                totals.files,
+                totals.files(),
                 human_bytes(totals.bytes),
                 totals.bytes,
-                totals.counts,
+                totals,
             )
             .expect("writing to a String cannot fail");
-            if totals.counts.skipped > 0 {
+            if totals.skipped > 0 {
                 out.push_str("Skipped files are complete: listed and readable, with no symbol or chunk (for example build output).  \n");
             }
         }
@@ -522,17 +522,14 @@ fn headline(
     checkout: Option<&CoordinatorStatus>,
     job: Option<&api::JobStatus>,
     unavailable: bool,
-    totals: &anyhow::Result<CatalogTotals>,
+    totals: &anyhow::Result<api::CatalogStats>,
 ) -> &'static str {
     let summary = sync_summary(checkout, job, unavailable);
     if summary != UNKNOWN_SUMMARY {
         return summary;
     }
     match totals {
-        Ok(totals)
-            if totals.files > 0
-                && totals.counts.embedded + totals.counts.skipped == u64::from(totals.files) =>
-        {
+        Ok(totals) if totals.files() > 0 && totals.embedded + totals.skipped == totals.files() => {
             "**Indexed** · Server copy complete; checkout freshness not established"
         }
         _ => summary,
@@ -540,26 +537,3 @@ fn headline(
 }
 
 const UNKNOWN_SUMMARY: &str = "**Indexing state unknown — no completion reported**";
-
-async fn catalog_totals(client: &Client, codebase_id: &str) -> anyhow::Result<CatalogTotals> {
-    let mut page = 0u32;
-    let mut bytes = 0i64;
-    let mut counts = api::CatalogCounts::default();
-    loop {
-        let p = fetch_files_page(client, codebase_id, page, FILES_PAGE_MAX).await?;
-        let got = p.items.len();
-        let files = p.total;
-        for file in &p.items {
-            bytes = bytes.saturating_add(file.size.max(0));
-            counts.add(file);
-        }
-        page += 1;
-        if got == 0 || page.saturating_mul(FILES_PAGE_MAX) >= files {
-            return Ok(CatalogTotals {
-                files,
-                bytes,
-                counts,
-            });
-        }
-    }
-}

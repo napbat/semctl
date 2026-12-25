@@ -262,7 +262,7 @@ async fn mcp_scoped_search_works_from_an_unindexed_directory() {
 }
 
 #[tokio::test]
-async fn search_keeps_old_evidence_visible_when_source_is_pending_despite_current_catalog() {
+async fn search_keeps_old_evidence_visible_when_source_is_pending() {
     let checkout = Checkout::new();
     let current = "fn current_name() {}\n";
     fs::write(checkout.root.join("src/lib.rs"), current).unwrap();
@@ -274,12 +274,6 @@ async fn search_keeps_old_evidence_visible_when_source_is_pending_despite_curren
             hit["snippetByteEnd"] = json!(16);
             json!({"success": true, "data": [hit]})
         }
-        "/v1/codebases/A/files?page=0&pageSize=1000" => json!({
-            "success": true, "data": [{
-                "path": "src/lib.rs", "size": current.len(),
-                "contentHash": blake3::hash(current.as_bytes()).to_hex().to_string()
-            }], "page": 0, "pageSize": 1000, "total": 1
-        }),
         "/v1/codebases/A/files/content?path=src%2Flib.rs&byteStart=0&byteEnd=1" => json!({
             "success": false,
             "errors": [{"code": "FileNotIndexed", "message": "source unavailable", "details": {"status": "Pending"}}]

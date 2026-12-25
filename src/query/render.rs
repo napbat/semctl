@@ -15,7 +15,7 @@ use std::path::Path;
 use crate::client::api;
 
 use super::completeness::write_expansion_marker;
-use super::inspection::GRAPH_LIST_CAP;
+use super::listing::GRAPH_LIST_CAP;
 use super::source::HitSource;
 
 mod score;
@@ -231,12 +231,12 @@ pub fn render_projects(graph: &api::ProjectGraph) -> String {
     out
 }
 
-/// Append a note when the listing was capped below the reported total.
-pub(super) fn truncation_note(out: &mut String, shown: usize, total: u32) {
-    if shown < total as usize {
+/// Append a note when the listing stopped before its last row.
+pub(super) fn truncation_note(out: &mut String, shown: usize, complete: bool) {
+    if !complete {
         write!(
             out,
-            "\n(showing {shown} of {total} — capped at {GRAPH_LIST_CAP}; narrow the codebase to see the rest)\n"
+            "\n(showing the first {shown} rows — capped at {GRAPH_LIST_CAP}; narrow the codebase to see the rest)\n"
         )
         .expect("writing to a String cannot fail");
     }

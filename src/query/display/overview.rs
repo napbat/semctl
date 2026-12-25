@@ -110,6 +110,7 @@ fn project_catalog<'a>(
     let mut files = Vec::new();
     let mut stack: Vec<_> = tree.iter().rev().map(|node| (node, "")).collect();
     let mut root_wrapper = false;
+    let mut unsettled = false;
     while let Some((node, parent)) = stack.pop() {
         let path = relative(&node.path, node.is_directory)?;
         if path.is_empty() {
@@ -148,6 +149,11 @@ fn project_catalog<'a>(
             paths.insert(path, (index, node.is_directory));
             if !node.is_directory {
                 files.push((path, index));
+                graph.nodes[index].indexing = node.status.map(api::CatalogFileStatus::indexing);
+                unsettled |= matches!(
+                    node.status,
+                    Some(api::CatalogFileStatus::Pending | api::CatalogFileStatus::Failed)
+                );
             }
             add_edge(
                 graph,
@@ -169,56 +175,11 @@ fn project_catalog<'a>(
             stack.extend(children.iter().rev().map(|child| (child, path)));
         }
     }
-    Ok(Catalog { paths, files })
-}
-
-fn project_file_status<'a>(
-    graph: &mut Graph<'a>,
-    catalog: &mut Catalog<'a>,
-    files: &'a [api::CodebaseFile],
-) -> Result<(), ToolError> {
-    let mut seen = std::collections::HashSet::new();
-    for file in files {
-        let path = relative(&file.path, false)?;
-        if file.size < 0 || !seen.insert(path) {
-            return Err(invalid(
-                "Backend file catalog contains invalid sizes or duplicate paths.",
-            ));
-        }
-        let index = match catalog.paths.get(path) {
-            Some(&(_, true)) => {
-                return Err(invalid(
-                    "Backend file catalog identifies a directory as a file.",
-                ));
-            }
-            Some(&(index, false)) => index,
-            None => {
-                let label = path
-                    .rsplit('/')
-                    .next()
-                    .expect("validated relative paths have a name");
-                let index = add_node(graph, label, Some("file"), path, None)?;
-                catalog.paths.insert(path, (index, false));
-                catalog.files.push((path, index));
-                // The flat catalog proves the file identity, but not a missing
-                // tree snapshot's containment. Do not invent directory nodes.
-                graph.roots.push(graph.nodes[index].id.clone());
-                graph.truncated = true;
-                index
-            }
-        };
-        graph.nodes[index].indexing = Some(file.status.indexing());
-    }
-    if files.iter().any(|file| {
-        matches!(
-            file.status,
-            api::CatalogFileStatus::Pending | api::CatalogFileStatus::Failed
-        )
-    }) {
+    if unsettled {
         graph.truncated = true;
         graph.caveats.push("Per-file catalog evidence reports pending or failed indexing. Available structural relationships remain visible; embedding completion is not required.".into());
     }
-    Ok(())
+    Ok(Catalog { paths, files })
 }
 
 fn project_build_units<'a>(
@@ -424,10 +385,11 @@ pub(in crate::query) struct OverviewInput<'a> {
     pub tree: &'a [api::FileTreeNode],
     pub projects: &'a api::ProjectGraph,
     pub imports: &'a [api::ImportEdge],
-    pub imports_total: Option<usize>,
+    /// Whether `imports` holds every reported edge.
+    pub imports_complete: bool,
     pub references: &'a [api::SymbolEdge],
-    pub references_total: Option<usize>,
-    pub files: &'a [api::CodebaseFile],
+    /// Whether `references` holds every reported edge.
+    pub references_complete: bool,
     pub caveats: Vec<String>,
     pub loading: bool,
 }
@@ -442,20 +404,12 @@ pub(in crate::query) fn project_overview(
         tree,
         projects,
         imports,
-        imports_total,
+        imports_complete,
         references,
-        references_total,
-        files,
+        references_complete,
         caveats,
         loading,
     } = input;
-    if imports_total.is_some_and(|total| imports.len() > total)
-        || references_total.is_some_and(|total| references.len() > total)
-    {
-        return Err(invalid(
-            "Backend overview relationship counts are inconsistent.",
-        ));
-    }
     if tree.len() > MAX_OVERVIEW_NODES
         || projects
             .projects
@@ -469,12 +423,9 @@ pub(in crate::query) fn project_overview(
     }
     let mut graph = Graph::new("Indexed project overview", None);
     graph.loading = loading.then_some(true);
-    graph.truncated = !caveats.is_empty()
-        || Some(imports.len()) != imports_total
-        || Some(references.len()) != references_total;
+    graph.truncated = !caveats.is_empty() || !imports_complete || !references_complete;
     graph.caveats = caveats;
-    let mut catalog = project_catalog(&mut graph, tree)?;
-    project_file_status(&mut graph, &mut catalog, files)?;
+    let catalog = project_catalog(&mut graph, tree)?;
     let project_roots = project_build_units(&mut graph, projects, &catalog)?;
     connect_project_files(&mut graph, &catalog.files, &project_roots)?;
     let before_imports = graph.edges.len();
@@ -494,10 +445,14 @@ pub(in crate::query) fn project_overview(
         projects.groups.len()
     );
     for (count, total, kind) in [
-        (import_count, imports_total, "resolved file imports"),
+        (
+            import_count,
+            imports_complete.then_some(imports.len()),
+            "resolved file imports",
+        ),
         (
             reference_count,
-            references_total,
+            references_complete.then_some(references.len()),
             "resolved symbol bindings",
         ),
     ] {

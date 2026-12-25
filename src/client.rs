@@ -497,6 +497,12 @@ impl Client {
     /// paginated list endpoints put their page metadata beside `success` and
     /// `data` (see [`unwrap_page`]).
     pub async fn get_page<T: DeserializeOwned>(&self, path: &str) -> Result<api::Page<T>> {
+        self.get_flat(path).await
+    }
+
+    /// GET an endpoint that puts its rows and page fields beside `success`,
+    /// as the page type `P` reads them.
+    pub async fn get_flat<P: DeserializeOwned>(&self, path: &str) -> Result<P> {
         let (resp, url) = self
             .send(reqwest::Method::GET, path, None, Idempotency::Idempotent)
             .await?;
@@ -700,16 +706,16 @@ struct BareError {
     _code: String,
 }
 
-/// Unwrap a flat paginated envelope (`PaginatedApiResponse<T>` —
-/// `{ success, errors, data, total, page, pageSize }`) into its [`api::Page`].
+/// Unwrap a flat paginated envelope (`{ success, errors, data, total, … }`)
+/// into its page type, [`api::Page`] or [`api::CursorPage`].
 /// The list endpoints inline the rows and page metadata beside `success`; the
 /// standard [`unwrap_envelope`] (which extracts `.data` as one value) doesn't
 /// apply.
-async fn unwrap_page<T: DeserializeOwned>(
+async fn unwrap_page<P: DeserializeOwned>(
     resp: reqwest::Response,
     method: &str,
     url: &str,
-) -> Result<api::Page<T>> {
+) -> Result<P> {
     let status = resp.status();
     let retry_after = failure::retry_after(resp.headers());
     let body = resp
@@ -719,7 +725,7 @@ async fn unwrap_page<T: DeserializeOwned>(
     if !status.is_success() {
         return Err(envelope_failure(method, url, status, retry_after, &body));
     }
-    let Ok(env) = serde_json::from_str::<PageEnvelope<T>>(&body) else {
+    let Ok(env) = serde_json::from_str::<PageEnvelope<P>>(&body) else {
         return Err(envelope_failure(method, url, status, retry_after, &body));
     };
     if !env.success {
@@ -729,16 +735,16 @@ async fn unwrap_page<T: DeserializeOwned>(
     Ok(env.page)
 }
 
-/// The flat `PaginatedApiResponse<T>` envelope — the rows and page fields sit
-/// beside `success`/`errors`.
+/// The flat page envelope — the rows and page fields sit beside
+/// `success`/`errors`.
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct PageEnvelope<T> {
+struct PageEnvelope<P> {
     success: bool,
     #[serde(default)]
     errors: Option<Vec<serde_json::Value>>,
     #[serde(flatten)]
-    page: api::Page<T>,
+    page: P,
 }
 
 pub mod api;
@@ -827,7 +833,7 @@ mod tests {
 
     #[test]
     fn http_page_decoder_reads_standard_data_rows() {
-        let page: PageEnvelope<Row> = serde_json::from_str(
+        let page: PageEnvelope<super::api::Page<Row>> = serde_json::from_str(
             r#"{"success":true,"errors":null,"data":[{"id":1}],
                 "page":0,"pageSize":25,"count":1,"total":1}"#,
         )

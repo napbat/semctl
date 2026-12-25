@@ -135,7 +135,8 @@ fn a_new_first_index_attempt_supersedes_an_older_job_until_embedding() {
     assert!(sync_summary(Some(&status), Some(&job), false).contains("Server indexing failed"));
 }
 
-const EMPTY_CATALOG_PAGE: &str = r#"{"success":true,"data":[],"page":0,"pageSize":1000,"total":0}"#;
+const EMPTY_STATS: &str =
+    r#"{"embeddedFiles":0,"skippedFiles":0,"failedFiles":0,"pendingFiles":0,"indexedBytes":0}"#;
 
 fn checkout(
     first_index: Option<FirstIndexPhase>,
@@ -162,12 +163,7 @@ fn checkout(
 }
 
 async fn catalog_stub() -> (Stub, Client) {
-    let stub = Stub::serve(vec![Reply::Answer {
-        status: "200 OK",
-        headers: Vec::new(),
-        body: EMPTY_CATALOG_PAGE.to_string(),
-    }])
-    .await;
+    let stub = Stub::serve(vec![Reply::ok(EMPTY_STATS)]).await;
     let client = Client::for_test_server(&stub.url).with_codebase("A".to_string());
     (stub, client)
 }
@@ -491,9 +487,7 @@ fn completion_does_not_claim_checkout_freshness_and_missing_state_is_unknown() {
 #[tokio::test]
 async fn a_previous_completed_job_does_not_hide_a_local_sync_failure() {
     let stub = Stub::serve(vec![
-        Reply::Answer {
-            status: "200 OK", headers: Vec::new(), body: EMPTY_CATALOG_PAGE.into(),
-        },
+        Reply::ok(EMPTY_STATS),
         Reply::ok(r#"{"id":"old-job","completedAt":"2026-10-01T00:00:00Z","filesToEmbed":0,"filesToDelete":0,"filesEmbedded":0,"filesDeleted":0,"filesSkipped":0,"filesFailed":0,"error":null}"#),
     ])
     .await;
@@ -568,11 +562,7 @@ async fn catalog_failure_is_unknown_not_an_empty_catalog() {
 #[tokio::test]
 async fn unreadable_server_job_is_unknown_not_successful_or_failed() {
     let stub = Stub::serve(vec![
-        Reply::Answer {
-            status: "200 OK",
-            headers: Vec::new(),
-            body: EMPTY_CATALOG_PAGE.into(),
-        },
+        Reply::ok(EMPTY_STATS),
         Reply::Answer {
             status: "503 Service Unavailable",
             headers: Vec::new(),
@@ -599,10 +589,7 @@ async fn unreadable_server_job_is_unknown_not_successful_or_failed() {
 #[tokio::test]
 async fn no_op_job_does_not_replace_persisted_catalog_totals() {
     let stub = Stub::serve(vec![
-        Reply::Answer {
-            status: "200 OK", headers: Vec::new(),
-            body: r#"{"success":true,"data":[{"path":"source.rs","size":2048,"status":"Embedded"}],"page":0,"pageSize":1000,"total":1}"#.into(),
-        },
+        Reply::ok(r#"{"embeddedFiles":1,"skippedFiles":0,"failedFiles":0,"pendingFiles":0,"indexedBytes":2048}"#),
         Reply::ok(r#"{"completedAt":"2026-10-01T00:00:00Z","filesToEmbed":0,"filesToDelete":0,"filesEmbedded":0,"filesDeleted":0,"filesSkipped":0,"filesFailed":0,"chunkCount":91234567}"#),
     ])
     .await;
@@ -626,11 +613,7 @@ async fn no_op_job_does_not_replace_persisted_catalog_totals() {
 #[tokio::test]
 async fn active_local_work_never_borrows_a_previous_jobs_progress() {
     let stub = Stub::serve(vec![
-        Reply::Answer {
-            status: "200 OK",
-            headers: Vec::new(),
-            body: EMPTY_CATALOG_PAGE.into(),
-        },
+        Reply::ok(EMPTY_STATS),
         Reply::ok(r#"{"filesToEmbed":73,"filesToDelete":0,"filesEmbedded":41,"filesDeleted":0,"filesSkipped":0,"filesFailed":0,"completedAt":"old-completion","error":"old worker failure"}"#),
     ])
     .await;
@@ -679,15 +662,7 @@ async fn a_failed_server_job_exposes_its_diagnostic_before_completion_evidence()
         "completedAt": "completed-evidence",
         "error": reason,
     });
-    let stub = Stub::serve(vec![
-        Reply::Answer {
-            status: "200 OK",
-            headers: Vec::new(),
-            body: EMPTY_CATALOG_PAGE.into(),
-        },
-        Reply::ok(&job.to_string()),
-    ])
-    .await;
+    let stub = Stub::serve(vec![Reply::ok(EMPTY_STATS), Reply::ok(&job.to_string())]).await;
     let client = Client::for_test_server(&stub.url).with_codebase("A".into());
     let mut status = checkout(Some(FirstIndexPhase::Ready), None);
     status.last_job_id = Some("failed-job".into());

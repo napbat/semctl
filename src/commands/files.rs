@@ -14,9 +14,9 @@ pub enum FilesCommand {
     /// The codebase's files as an indented directory tree (from the catalog).
     Tree,
 
-    /// List indexed files. `--filter` narrows to paths containing a substring,
-    /// searched across the whole catalog; otherwise one page is returned with a
-    /// footer telling you how to fetch the next.
+    /// List indexed files in path order, one page at a time. `--filter` narrows
+    /// the whole catalog to paths containing a substring. The footer names the
+    /// `--after` of the next page.
     List(ListArgs),
 
     /// Read a revision-pinned source line or byte range.
@@ -50,9 +50,10 @@ pub struct ListArgs {
     #[arg(long)]
     filter: Option<String>,
 
-    /// Zero-based page to return when not filtering. Defaults to 0.
+    /// Continue after this path: the value that the footer of the previous page
+    /// names.
     #[arg(long)]
-    page: Option<u32>,
+    after: Option<String>,
 
     /// Rows per page (1–1000). Defaults to 1000 — the whole list in one call for
     /// a normal repo.
@@ -65,7 +66,13 @@ pub async fn run(cmd: FilesCommand, cli: &Cli) -> Result<()> {
     let out = match cmd {
         FilesCommand::Tree => query::file_tree(&client).await,
         FilesCommand::List(a) => {
-            query::list_files(&client, a.filter.as_deref(), a.page, a.page_size).await
+            query::list_files(
+                &client,
+                a.filter.as_deref(),
+                a.after.as_deref(),
+                a.page_size,
+            )
+            .await
         }
         FilesCommand::Read(a) => query::read_source(
             &client,

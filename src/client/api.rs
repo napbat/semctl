@@ -259,6 +259,20 @@ pub struct Page<T> {
     pub size: u32,
 }
 
+/// One page of an endpoint that pages by cursor: the files, the import edges,
+/// and the symbol edges.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CursorPage<T> {
+    #[serde(rename = "data")]
+    pub rows: Vec<T>,
+    /// Every row that the listing covers. Only the first page of the files
+    /// counts: the files of the whole catalog.
+    pub total: Option<u32>,
+    /// The `cursor` of the next page. `None` on the last page.
+    pub next_cursor: Option<String>,
+}
+
 /// One `GET /v1/codebases/{id}/files` catalog row.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -266,15 +280,6 @@ pub struct CodebaseFile {
     pub path: String,
     pub size: i64,
     pub status: CatalogFileStatus,
-    /// Blake3 hex of the file's indexed content — the same hash the sync
-    /// manifest sends (see [`ManifestEntry::hash`]). Compared against a
-    /// freshly-hashed local file to flag results that lag a local edit.
-    #[serde(default)]
-    pub content_hash: Option<String>,
-    /// When the file's chunks were last embedded. Carried for completeness
-    /// (the staleness check keys on `content_hash`).
-    #[serde(default)]
-    pub embedded_at: Option<String>,
     /// Why the server derives nothing of a `Skipped` file, for example
     /// `build_output`.
     pub skip_reason: Option<String>,
@@ -878,7 +883,7 @@ pub struct TenantDto {
 }
 
 mod catalog;
-pub use catalog::CatalogCounts;
+pub use catalog::CatalogStats;
 
 #[cfg(test)]
 mod tests;

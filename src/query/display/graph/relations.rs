@@ -69,18 +69,18 @@ pub(super) fn types<'a>(symbol: &'a str, source: &'a api::TypeHierarchy) -> Grap
     graph
 }
 
-fn paged(graph: &mut Graph<'_>, total: u32, returned: usize) {
-    graph.caveat(format!(
-        "{returned} relationships returned · {total} total reported"
-    ));
-    if usize::try_from(total).is_ok_and(|total| total > returned) {
-        graph.caveat("This response is one page, not the complete relationship graph.");
+fn listed(graph: &mut Graph<'_>, returned: usize, complete: bool) {
+    graph.caveat(format!("{returned} relationships returned"));
+    if !complete {
+        graph.caveat(
+            "The listing stopped at its limit: this is not the complete relationship graph.",
+        );
     }
 }
 
-pub(super) fn imports(edges: &[api::ImportEdge], total: u32) -> Graph<'_> {
+pub(super) fn imports(edges: &[api::ImportEdge], complete: bool) -> Graph<'_> {
     let mut graph = Graph::new("File imports", None);
-    paged(&mut graph, total, edges.len());
+    listed(&mut graph, edges.len(), complete);
     graph.truncated = edges.len() > MAX_EDGES;
     for edge in edges.iter().take(MAX_EDGES) {
         if !graph.text_fits(&[&edge.from, &edge.to, &edge.import_path]) {
@@ -107,9 +107,9 @@ pub(super) fn imports(edges: &[api::ImportEdge], total: u32) -> Graph<'_> {
     graph
 }
 
-pub(super) fn symbol_edges(edges: &[api::SymbolEdge], total: u32) -> Graph<'_> {
+pub(super) fn symbol_edges(edges: &[api::SymbolEdge], complete: bool) -> Graph<'_> {
     let mut graph = Graph::new("Reference bindings", None);
-    paged(&mut graph, total, edges.len());
+    listed(&mut graph, edges.len(), complete);
     graph.truncated = edges.len() > MAX_EDGES;
     for edge in edges.iter().take(MAX_EDGES) {
         if !graph.text_fits(&[&edge.from_file, &edge.to_file, &edge.moniker, &edge.name]) {
@@ -142,9 +142,9 @@ pub(super) fn symbol_edges(edges: &[api::SymbolEdge], total: u32) -> Graph<'_> {
     graph
 }
 
-pub(super) fn external_links(links: &[api::ExternalLink], total: u32) -> Graph<'_> {
+pub(super) fn external_links(links: &[api::ExternalLink], complete: bool) -> Graph<'_> {
     let mut graph = Graph::new("Cross-codebase links", None);
-    paged(&mut graph, total, links.len());
+    listed(&mut graph, links.len(), complete);
     graph.caveat("External targets belong to their reported codebases. These locations are not verified local files.");
     graph.truncated = links.len() > MAX_EDGES;
     for link in links.iter().take(MAX_EDGES) {

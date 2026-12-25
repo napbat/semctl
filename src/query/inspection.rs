@@ -2,6 +2,7 @@
 
 use std::fmt::Write;
 
+use super::listing::{Listing, PAGE_MAX, read_edges, read_pages};
 use super::render::{
     hit_location, markdown_cell, markdown_code, render_fenced, render_files, render_projects,
     render_tree, truncation_note,
@@ -16,23 +17,6 @@ use sync_status::{
     JobPhase, current_sync_line, first_index_line, job_phase, render_job, sync_summary,
 };
 
-pub(super) const FILES_PAGE_MAX: u32 = 1000;
-
-/// The persisted catalog: its file count, its bytes, and the index state of
-/// its files.
-#[derive(Debug)]
-pub(super) struct CatalogTotals {
-    pub(super) files: u32,
-    pub(super) bytes: i64,
-    pub(super) counts: api::CatalogCounts,
-}
-
-/// Safety bound on how many rows the graph-list tools (imports / symbol-edges /
-/// external-links) will accumulate across pages before stopping — keeps a
-/// pathological codebase from streaming an unbounded dump into the agent. The
-/// tool notes when it truncates.
-pub(super) const GRAPH_LIST_CAP: usize = 20_000;
-
 /// Shown when the catalog has zero rows — distinct from "this page is empty"
 /// (scrolled past the end). Legitimately empty only while indexing is in flight
 /// or nothing has been synced.
@@ -42,169 +26,86 @@ const EMPTY_CATALOG: &str = "(no files in the catalog for this codebase — \
     empty while `search_codebase` returns hits — if it does, that's an inconsistency to \
     investigate, not an expected state.)";
 
-/// Fetch one catalog page. `page` is ZERO-based server-side
-/// (`Skip = page * pageSize`), so the first page is 0 — `page=1` would skip the
-/// first `pageSize` rows.
-pub(super) async fn fetch_files_page(
+/// The file counts and the bytes of the catalog of `codebase`.
+pub(super) async fn catalog_stats(
     client: &Client,
-    cb: &str,
-    page: u32,
-    page_size: u32,
-) -> anyhow::Result<api::Page<api::CodebaseFile>> {
-    let path = format!("/v1/codebases/{cb}/files?page={page}&pageSize={page_size}");
-    client.get_page::<api::CodebaseFile>(&path).await
+    codebase: &str,
+) -> anyhow::Result<api::CatalogStats> {
+    client.get(&format!("/v1/codebases/{codebase}/stats")).await
 }
 
 /// The catalogued paths of the bound codebase whose last component is
-/// `file_name`, in path order. Reads at most `max_pages` catalog pages, so a
-/// very large catalog gives a partial answer instead of a long wait.
+/// `file_name`, in path order: at most [`PAGE_MAX`].
 pub(crate) async fn catalog_paths_named(
     client: &Client,
     file_name: &str,
-    max_pages: u32,
 ) -> anyhow::Result<Vec<String>> {
     let codebase = client.codebase()?;
-    let mut paths = Vec::new();
-    for page in 0..max_pages {
-        let rows = fetch_files_page(client, codebase, page, FILES_PAGE_MAX).await?;
-        let read = (page as usize + 1) * FILES_PAGE_MAX as usize;
-        let last = rows.items.is_empty() || read >= rows.total as usize;
-        paths.extend(
-            rows.items
-                .into_iter()
-                .filter(|file| file.path.rsplit('/').next() == Some(file_name))
-                .map(|file| file.path),
-        );
-        if last {
-            break;
-        }
-    }
-    paths.sort_unstable();
-    Ok(paths)
+    let page: api::CursorPage<api::CodebaseFile> = client
+        .get_flat(&format!(
+            "/v1/codebases/{codebase}/files?pageSize={PAGE_MAX}&name={}",
+            urlencode(file_name)
+        ))
+        .await?;
+    Ok(page.rows.into_iter().map(|file| file.path).collect())
 }
 
-/// Walk every page of a flat paginated list endpoint into one `Vec`. The graph
-/// list tools (imports / symbol-edges / external-links) want the whole result,
-/// but the endpoints now page, so fetch `pageSize`-row windows until the total
-/// is covered (or `cap` rows, a safety bound on pathological codebases). Returns
-/// the rows plus the reported `total` so the caller can note truncation.
-pub(super) async fn fetch_all_pages<T: serde::de::DeserializeOwned>(
-    client: &Client,
-    base_path: &str,
-    cap: usize,
-) -> anyhow::Result<(Vec<T>, u32)> {
-    let sep = if base_path.contains('?') { '&' } else { '?' };
-    let mut out: Vec<T> = Vec::new();
-    let mut total = 0u32;
-    for page in 0.. {
-        let path = format!("{base_path}{sep}page={page}&pageSize={FILES_PAGE_MAX}");
-        let p = client.get_page::<T>(&path).await?;
-        total = p.total;
-        let got = p.items.len();
-        out.extend(p.items);
-        if got == 0 || out.len() >= total as usize || out.len() >= cap {
-            break;
-        }
-    }
-    Ok((out, total))
-}
-
-/// Catalog listing. With `filter`, narrows to files whose codebase-relative
-/// path contains it (case-insensitive), searched across the WHOLE catalog (not
-/// just one page). Without a filter, returns one 0-based `page` of `page_size`
-/// rows and tells the caller how to fetch the next — so a large catalog can be
-/// scrolled rather than truncated.
+/// One page of the catalog in path order, after the path `after`. With
+/// `filter`, only files whose codebase-relative path contains it
+/// (case-insensitive). The server applies the filter to the whole catalog. The
+/// footer names the `after` of the next page.
 pub async fn list_files(
     client: &Client,
     filter: Option<&str>,
-    page: Option<u32>,
+    after: Option<&str>,
     page_size: Option<u32>,
 ) -> Result<String, ToolError> {
     let cb = bound_codebase(client, "list_files")?;
-
-    // Filtered: the filter is the narrowing tool, so it spans the whole catalog
-    // — walk every server page (max chunk) and keep the matches. `page` /
-    // `page_size` don't apply here; the filter is what scopes the result.
-    if let Some(raw) = filter {
-        let needle = raw.to_lowercase();
-        let mut matches: Vec<api::CodebaseFile> = Vec::new();
-        // Set from the first fetch; the loop always runs once before any read.
-        let mut total;
-        let mut pg = 0u32;
-        loop {
-            let p = fetch_files_page(client, cb, pg, FILES_PAGE_MAX)
-                .await
-                .map_err(|e| ToolError::from_client("list_files", &e))?;
-            total = p.total as usize;
-            let got = p.items.len();
-            matches.extend(
-                p.items
-                    .into_iter()
-                    .filter(|f| f.path.to_lowercase().contains(&needle)),
-            );
-            // Stop once we've walked past the last row (or the server ran dry).
-            if got == 0 || (pg as usize + 1) * FILES_PAGE_MAX as usize >= total {
-                break;
-            }
-            pg += 1;
+    let filter = filter.filter(|text| !text.is_empty());
+    let after = after.filter(|path| !path.is_empty());
+    let page_size = page_size.unwrap_or(PAGE_MAX).clamp(1, PAGE_MAX);
+    let mut url = format!("/v1/codebases/{cb}/files?pageSize={page_size}");
+    for (key, value) in [("path", filter), ("cursor", after)] {
+        if let Some(value) = value {
+            write!(url, "&{key}={}", urlencode(value)).expect("writing to a String cannot fail");
         }
-        if total == 0 {
-            return Ok(EMPTY_CATALOG.into());
-        }
-        if matches.is_empty() {
-            return Ok(format!(
-                "(no indexed files match {} — searched all {total} catalogued files)",
-                markdown_code(raw)
-            ));
-        }
-        matches.sort_by(|a, b| a.path.cmp(&b.path));
-        let mut out = render_files(&matches);
-        writeln!(
-            out,
-            "\n({} of {total} files match {})",
-            matches.len(),
-            markdown_code(raw)
-        )
-        .expect("writing to a String cannot fail");
-        return Ok(out);
     }
-
-    // Unfiltered: one 0-based page, with a footer that says where we are and how
-    // to scroll. Default page_size is the server max, so a normal repo comes
-    // back in a single call; lower it to page through a very large catalog.
-    let page_size = page_size.unwrap_or(FILES_PAGE_MAX).clamp(1, FILES_PAGE_MAX);
-    let pg = page.unwrap_or(0);
-    let p = fetch_files_page(client, cb, pg, page_size)
+    let page: api::CursorPage<api::CodebaseFile> = client
+        .get_flat(&url)
         .await
         .map_err(|e| ToolError::from_client("list_files", &e))?;
-    let total = p.total as usize;
-    if total == 0 {
+    if page.total == Some(0) {
         return Ok(EMPTY_CATALOG.into());
     }
-    let mut files = p.items;
-    if files.is_empty() {
-        // total > 0 but this page is empty → scrolled past the end.
-        let last = (total - 1) / page_size as usize;
-        return Ok(format!(
-            "(page {pg} is past the end — {total} files span pages 0–{last} at pageSize {page_size})"
-        ));
+
+    let clause = |word: &str, value: Option<&str>| {
+        value.map_or_default(|value| format!(" {word} {}", markdown_code(value)))
+    };
+    let matching = clause("match", filter);
+    let position = clause("after", after);
+    if page.rows.is_empty() {
+        return Ok(format!("(no indexed files{position}{matching})"));
     }
-    files.sort_by(|a, b| a.path.cmp(&b.path));
-    let start = pg as usize * page_size as usize; // 0-based index of the first row
-    let end = start + files.len(); // exclusive
-    let mut out = render_files(&files);
-    write!(out, "\n(rows {}–{end} of {total}", start + 1).expect("writing to a String cannot fail");
-    if end < total {
-        write!(out, "; pass page={} for the next {page_size}", pg + 1)
-            .expect("writing to a String cannot fail");
+    let mut out = render_files(&page.rows);
+    write!(out, "\n({}", page.rows.len()).expect("writing to a String cannot fail");
+    if let Some(total) = page.total {
+        write!(out, " of {total}").expect("writing to a String cannot fail");
+    }
+    write!(out, " files{position}{matching}").expect("writing to a String cannot fail");
+    if let Some(next) = &page.next_cursor {
+        write!(
+            out,
+            "; more follow: pass after={} for the next {page_size}",
+            markdown_code(next)
+        )
+        .expect("writing to a String cannot fail");
     }
     out.push_str(")\n");
     Ok(out)
 }
 
-pub(super) fn human_bytes(bytes: i64) -> String {
+pub(super) fn human_bytes(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
-    let bytes = u64::try_from(bytes).unwrap_or(0);
     let mut unit = 0;
     let mut divisor = 1u64;
     while bytes / divisor >= 1024 && unit + 1 < UNITS.len() {
@@ -251,7 +152,10 @@ pub async fn imports(
 ) -> Result<super::QueryOutput, ToolError> {
     let cb = bound_codebase(client, "imports")?;
     let path = format!("/v1/codebases/{cb}/graph/imports");
-    let (edges, total) = fetch_all_pages::<api::ImportEdge>(client, &path, GRAPH_LIST_CAP)
+    let Listing {
+        rows: edges,
+        complete,
+    } = read_edges::<api::ImportEdge>(client, &path)
         .await
         .map_err(|e| ToolError::from_client("imports", &e))?;
     if edges.is_empty() {
@@ -260,7 +164,7 @@ pub async fn imports(
             "(no import edges)".into(),
             super::display::GraphInput::Imports {
                 edges: &edges,
-                total,
+                complete,
             },
             presentation,
         ));
@@ -276,13 +180,13 @@ pub async fn imports(
         )
         .expect("writing to a String cannot fail");
     }
-    truncation_note(&mut out, edges.len(), total);
+    truncation_note(&mut out, edges.len(), complete);
     Ok(super::graph_output(
         client,
         out,
         super::display::GraphInput::Imports {
             edges: &edges,
-            total,
+            complete,
         },
         presentation,
     ))
@@ -295,7 +199,10 @@ pub async fn symbol_edges(
 ) -> Result<super::QueryOutput, ToolError> {
     let cb = bound_codebase(client, "symbol_edges")?;
     let path = format!("/v1/codebases/{cb}/graph/symbol-edges");
-    let (edges, total) = fetch_all_pages::<api::SymbolEdge>(client, &path, GRAPH_LIST_CAP)
+    let Listing {
+        rows: edges,
+        complete,
+    } = read_edges::<api::SymbolEdge>(client, &path)
         .await
         .map_err(|e| ToolError::from_client("symbol_edges", &e))?;
     if edges.is_empty() {
@@ -304,7 +211,7 @@ pub async fn symbol_edges(
             "(no symbol bindings)".into(),
             super::display::GraphInput::SymbolEdges {
                 edges: &edges,
-                total,
+                complete,
             },
             presentation,
         ));
@@ -321,13 +228,13 @@ pub async fn symbol_edges(
         )
         .expect("writing to a String cannot fail");
     }
-    truncation_note(&mut out, edges.len(), total);
+    truncation_note(&mut out, edges.len(), complete);
     Ok(super::graph_output(
         client,
         out,
         super::display::GraphInput::SymbolEdges {
             edges: &edges,
-            total,
+            complete,
         },
         presentation,
     ))
@@ -341,7 +248,10 @@ pub async fn external_links(
 ) -> Result<super::QueryOutput, ToolError> {
     let cb = bound_codebase(client, "external_links")?;
     let path = format!("/v1/codebases/{cb}/graph/external-links");
-    let (links, total) = fetch_all_pages::<api::ExternalLink>(client, &path, GRAPH_LIST_CAP)
+    let Listing {
+        rows: links,
+        complete,
+    } = read_pages::<api::ExternalLink>(client, &path)
         .await
         .map_err(|e| ToolError::from_client("external_links", &e))?;
     if links.is_empty() {
@@ -350,7 +260,7 @@ pub async fn external_links(
             "(no cross-codebase links)".into(),
             super::display::GraphInput::ExternalLinks {
                 links: &links,
-                total,
+                complete,
             },
             presentation,
         ));
@@ -377,7 +287,7 @@ pub async fn external_links(
         )
         .expect("writing to a String cannot fail");
     }
-    truncation_note(&mut out, links.len(), total);
+    truncation_note(&mut out, links.len(), complete);
     let mut rendered = String::new();
     render_fenced(&mut rendered, &out, None);
     Ok(super::graph_output(
@@ -385,7 +295,7 @@ pub async fn external_links(
         rendered,
         super::display::GraphInput::ExternalLinks {
             links: &links,
-            total,
+            complete,
         },
         presentation,
     ))

@@ -359,7 +359,7 @@ async fn context_with_stats(stats: &str) -> String {
 #[tokio::test]
 async fn context_counts_skipped_files_as_complete() {
     let text = context_with_stats(
-        r#"{"embeddedFiles":7,"skippedFiles":2,"failedFiles":0,"pendingFiles":1}"#,
+        r#"{"embeddedFiles":7,"skippedFiles":2,"failedFiles":0,"pendingFiles":1,"indexedBytes":9}"#,
     )
     .await;
     assert!(
