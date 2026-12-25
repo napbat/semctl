@@ -99,8 +99,8 @@ async fn a_filtered_listing_is_one_request_and_names_the_next_page() {
     );
 }
 
-async fn fresh_session_status(stats: &str) -> String {
-    let stub = Stub::serve(vec![Reply::ok(stats)]).await;
+async fn fresh_session_status(totals: &str) -> String {
+    let stub = Stub::serve(vec![Reply::ok(totals)]).await;
     let client = Client::for_test_server(&stub.url).with_codebase("A".into());
     // A fresh `semctl mcp`: the coordinator has recorded no job yet.
     let status = checkout(None, None);
