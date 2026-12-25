@@ -6,10 +6,18 @@ use super::scope::{SearchScope, search_scope};
 use super::{Steer, availability, debug, env_parse, escalation, message, sniffer, state, trace};
 use crate::cli::Cli;
 
-/// `PreToolUse`: record semctx compliance silently, or emit balanced routing
-/// guidance when broad built-in searching resumes. Single-file and outside-repo
-/// searches stay silent; compliance cools immediate reminders and a bounded
-/// broad-search streak re-arms them. Emissions remain deduped and availability-gated.
+/// Eligible broad searches allowed before the first nudge in a segment.
+const DEFAULT_NUDGE_GRACE: u32 = 2;
+/// Minimum eligible broad searches between consecutive nudges.
+const DEFAULT_NUDGE_COOLDOWN: u32 = 5;
+/// Maximum nudges emitted in one context segment (`0` disables the cap).
+const DEFAULT_NUDGE_MAX: u32 = 2;
+
+/// `PreToolUse`: record semctx compliance silently, or emit gentle routing
+/// guidance when broad built-in searching continues without `code`. Single-file,
+/// narrow multi-file, and outside-repo searches stay silent; using `code`
+/// silences reminders for the rest of the turn. Emissions remain deduped and
+/// availability-gated.
 pub(super) async fn pretooluse_nudge(
     cli: &Cli,
     event: &Event,
@@ -103,7 +111,7 @@ pub(super) async fn pretooluse_nudge(
         tier,
         &event.steer(calls),
         call.kind,
-        call.pattern,
+        call.pattern.as_deref(),
         turn,
         available,
     );
@@ -136,10 +144,10 @@ pub(super) fn compliance_suppresses(
     store: &state::Store,
     session_id: &str,
     prompt_id: &str,
-    rearm_after: u32,
+    rearm: state::ComplianceRearm,
 ) -> bool {
     let mut st = store.load(session_id);
-    match st.compliance_decision(prompt_id, rearm_after) {
+    match st.compliance_decision(prompt_id, rearm) {
         state::ComplianceDecision::Inactive => false,
         state::ComplianceDecision::Suppress => {
             store.save(session_id, &st);
@@ -157,8 +165,11 @@ pub(super) fn compliance_suppresses(
     }
 }
 
-fn load_compliance_rearm() -> u32 {
-    env_parse("SEMCTX_NUDGE_REARM_BROAD").unwrap_or(3)
+fn load_compliance_rearm() -> state::ComplianceRearm {
+    env_parse::<u32>("SEMCTX_NUDGE_REARM_BROAD").map_or(
+        state::ComplianceRearm::NextPrompt,
+        state::ComplianceRearm::AfterBroadSearches,
+    )
 }
 
 /// Finalize a fired decision against the availability verdict. Pure and
@@ -179,8 +190,8 @@ pub(super) fn finalize(
         return (None, st);
     }
     let message = match tier {
-        escalation::Tier::One => message::tier1(steer),
-        escalation::Tier::Two => message::tier2(steer, kind, st.eligible_count, pattern),
+        escalation::Tier::One => message::tier1(steer, kind, pattern),
+        escalation::Tier::Two => message::tier2(steer, kind, pattern),
     };
     st.nudges_fired = st.nudges_fired.saturating_add(1);
     st.last_nudge_at_count = st.eligible_count;
@@ -190,9 +201,9 @@ pub(super) fn finalize(
 
 pub(super) fn load_thresholds() -> escalation::Thresholds {
     escalation::Thresholds {
-        grace: env_parse("SEMCTX_NUDGE_GRACE").unwrap_or(1),
-        cooldown: env_parse("SEMCTX_NUDGE_COOLDOWN").unwrap_or(3),
-        max: env_parse("SEMCTX_NUDGE_MAX").unwrap_or(4),
+        grace: env_parse("SEMCTX_NUDGE_GRACE").unwrap_or(DEFAULT_NUDGE_GRACE),
+        cooldown: env_parse("SEMCTX_NUDGE_COOLDOWN").unwrap_or(DEFAULT_NUDGE_COOLDOWN),
+        max: env_parse("SEMCTX_NUDGE_MAX").unwrap_or(DEFAULT_NUDGE_MAX),
     }
 }
 

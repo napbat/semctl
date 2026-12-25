@@ -1,7 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 
 /** The self-contained TypeScript/JavaScript DSL manual for the native `code` tool. */
-export const CODE_TOOL_DESCRIPTION = `Query this codebase with a short TypeScript or JavaScript REPL program. Each expression statement prints within one budget; batch 3-6 semicolon-separated queries into one call.
+export const CODE_TOOL_DESCRIPTION = `Query this indexed codebase with a short TS/JS REPL program (batch 3-6 queries). Use \`code\` for compiler graph, concepts, or batched reads; local read/grep fits known paths or narrow checks.
 
 // API (call help() for full .d.ts declarations)
 find(...q: (string | RegExp | Places)[]): Places

@@ -37,13 +37,17 @@ fn unindexed_startup_notice_requires_opt_in_and_names_the_tool() {
 
 #[test]
 fn indexed_orientation_keeps_discovery_signal_without_slugs() {
-    let message = indexed_orientation(&message::Steer::full());
+    let message = indexed_orientation(&message::Steer::full(), Some("live-watched and current"));
     assert!(message.starts_with("This repository is indexed by semctl."));
+    assert!(message.contains("live-watched and current"), "{message}");
     assert!(message.contains("`code`"), "{message}");
     assert!(message.contains("Omit `codebase` for this checkout"));
     assert!(message.contains("immutable codebase ID or local directory path"));
     assert!(!message.contains("indexed by semctl as"));
     assert!(!message.contains("slug"));
+
+    let fallback = indexed_orientation(&message::Steer::full(), None);
+    assert!(fallback.contains("synced automatically"), "{fallback}");
 }
 
 #[tokio::test]
@@ -239,9 +243,10 @@ fn compliance_cools_immediate_searches_then_rearms() {
     st.record_semctx_use("p1");
     t.store.save("s1", &st);
 
-    assert!(compliance_suppresses(&t.store, "s1", "p1", 3));
-    assert!(compliance_suppresses(&t.store, "s1", "p1", 3));
-    assert!(!compliance_suppresses(&t.store, "s1", "p1", 3));
+    let streak = state::ComplianceRearm::AfterBroadSearches(3);
+    assert!(compliance_suppresses(&t.store, "s1", "p1", streak));
+    assert!(compliance_suppresses(&t.store, "s1", "p1", streak));
+    assert!(!compliance_suppresses(&t.store, "s1", "p1", streak));
 
     assert!(
         advance(&t.store, "s1", "p1", &T).is_none(),
@@ -259,7 +264,18 @@ fn new_prompt_rearms_compliance_with_normal_grace() {
     st.record_semctx_use("p1");
     t.store.save("s1", &st);
 
-    assert!(!compliance_suppresses(&t.store, "s1", "p2", 3));
+    assert!(compliance_suppresses(
+        &t.store,
+        "s1",
+        "p1",
+        state::ComplianceRearm::NextPrompt
+    ));
+    assert!(!compliance_suppresses(
+        &t.store,
+        "s1",
+        "p2",
+        state::ComplianceRearm::NextPrompt
+    ));
     assert!(advance(&t.store, "s1", "p2", &T).is_none());
     assert_eq!(t.store.load("s1").eligible_count, 1);
 }
@@ -372,10 +388,16 @@ fn scope_fixture() -> ScopeFixture {
         std::fs::create_dir_all(&dir).unwrap();
     }
     let inrepo_file = repo.join("server.rs");
+    let extra_a = cwd.join("a.rs");
+    let extra_b = cwd.join("b.rs");
+    let extra_c = cwd.join("c.rs");
     let outside_file = outside_dir.join("notes.txt");
     for file in [
         cwd.join("lib.rs"),
         inrepo_file.clone(),
+        extra_a,
+        extra_b,
+        extra_c,
         outside_file.clone(),
     ] {
         std::fs::write(file, "needle").unwrap();
@@ -424,6 +446,20 @@ fn search_scope_distinguishes_broad_single_file_and_outside_targets() {
         (names("*.rs"), BroadOrUnknown),
         (shell(format!("rg needle {inside}")), SingleFile),
         (shell(format!("rg -n needle {inside}")), SingleFile),
+        (shell(format!("rg -n -A8 needle {inside}")), SingleFile),
+        (
+            shell("rg -n -B 3 -A 5 needle lib.rs a.rs".into()),
+            SingleFile,
+        ),
+        (
+            shell("rg -ni --no-heading -e needle lib.rs a.rs b.rs".into()),
+            SingleFile,
+        ),
+        (
+            shell("rg -n needle lib.rs a.rs b.rs c.rs".into()),
+            BroadOrUnknown,
+        ),
+        (shell(format!("rg -rn needle {inside}")), BroadOrUnknown),
         (shell(format!("rg needle {outside}")), OutsideRepo),
         (shell(format!("rg --glob '*.rs' {outside}")), BroadOrUnknown),
         (shell(format!("rg needle {inside} | sort")), BroadOrUnknown),

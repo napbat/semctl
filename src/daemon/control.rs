@@ -6,16 +6,20 @@
 //! answer, not a reason to start one.
 
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use tracing::{debug, warn};
 
 use super::VERSION;
 use super::status::{DaemonStatus, StopAck};
+use crate::engine::coordinator::WatcherState;
 use crate::ipc::handshake::{self, Request};
 use crate::ipc::{self, Endpoint, Stream};
 use crate::sync::SyncProgress;
+
+/// Bound for the advisory daemon status probe used by `SessionStart`.
+const CHECKOUT_STATUS_TIMEOUT: Duration = Duration::from_millis(100);
 
 /// The semctl versions whose daemon cannot read the sync owner record (see
 /// [`crate::sync::SyncOwner`]), so it cannot stop its own sync when a newer
@@ -155,6 +159,40 @@ pub(crate) async fn checkout_sync(root: &Path) -> Option<SyncProgress> {
         .into_iter()
         .find(|coordinator| coordinator.root == root)?
         .sync_progress
+}
+
+/// One short status phrase for `root` from the running daemon, for advisory
+/// session orientation. Returns `None` when no daemon answers within
+/// [`CHECKOUT_STATUS_TIMEOUT`] or when the daemon does not hold `root`.
+pub(crate) async fn checkout_status_summary(root: &Path) -> Option<String> {
+    let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let probe = async {
+        let mut stream = open().await.ok()?;
+        let line = exchange(&mut stream, &Request::status(), "status")
+            .await
+            .ok()?;
+        let coordinator = serde_json::from_slice::<DaemonStatus>(&line)
+            .ok()?
+            .coordinators
+            .into_iter()
+            .find(|coordinator| coordinator.root == root)?;
+        let summary = if coordinator.first_index.is_some() {
+            "initial index in progress"
+        } else if coordinator.running || coordinator.sync_progress.is_some() {
+            "syncing local changes"
+        } else if coordinator.last_error.is_some() {
+            "last local sync failed; verify edited files locally"
+        } else if coordinator.watcher == WatcherState::Active {
+            "live-watched and current"
+        } else {
+            "synced automatically"
+        };
+        Some(summary.to_owned())
+    };
+    tokio::time::timeout(CHECKOUT_STATUS_TIMEOUT, probe)
+        .await
+        .ok()
+        .flatten()
 }
 
 /// Connect to this configuration's endpoint, without starting a daemon.
