@@ -43,6 +43,8 @@ export interface HostAdapter {
 	id: "omp" | "claude" | "codex";
 	/** The host id that `semctl hook` records for this host. */
 	hookHost: string;
+	/** The `tool` value recorded by `semctl hook` when the agent calls `code`. */
+	codeComplianceTool: string;
 	wire: WireFormat;
 	defaultCommand: string[];
 	/** One-time host configuration for a suite. */
@@ -53,6 +55,8 @@ export interface HostAdapter {
 	env(context: HostContext): Record<string, string | undefined>;
 	/** The native tool call for an intent, or `undefined` when the host has no such call. */
 	toolCall(intent: SearchIntent): ScriptedToolCall | undefined;
+	/** The tool call that invokes `code` on this host. */
+	codeToolCall(js: string): ScriptedToolCall;
 }
 
 function checked(argv: string[], options: { env: Record<string, string> }): void {
@@ -65,6 +69,7 @@ function checked(argv: string[], options: { env: Record<string, string> }): void
 const omp: HostAdapter = {
 	id: "omp",
 	hookHost: "omp",
+	codeComplianceTool: "mcp__semctx_code",
 	wire: "openai-chat",
 	defaultCommand: ["omp"],
 	setup({ home, model }) {
@@ -124,11 +129,15 @@ const omp: HostAdapter = {
 				return { name: "read", arguments: { path: "src/main.rs" } };
 		}
 	},
+	codeToolCall(js) {
+		return { name: "code", arguments: { js } };
+	},
 };
 
 const claude: HostAdapter = {
 	id: "claude",
 	hookHost: "claude",
+	codeComplianceTool: "mcp__plugin_semctx_semctx__code",
 	wire: "anthropic-messages",
 	defaultCommand: ["claude"],
 	setup() {},
@@ -173,11 +182,15 @@ const claude: HostAdapter = {
 				return undefined;
 		}
 	},
+	codeToolCall(js) {
+		return { name: "mcp__plugin_semctx_semctx__code", arguments: { js } };
+	},
 };
 
 const codex: HostAdapter = {
 	id: "codex",
 	hookHost: "codex",
+	codeComplianceTool: "mcp__semctx__code",
 	wire: "openai-responses",
 	defaultCommand: ["codex"],
 	setup({ command, env, home }) {
@@ -232,6 +245,9 @@ const codex: HostAdapter = {
 			case "internal-url-search":
 				return undefined;
 		}
+	},
+	codeToolCall(js) {
+		return { namespace: "mcp__semctx", name: "code", arguments: { js } };
 	},
 };
 

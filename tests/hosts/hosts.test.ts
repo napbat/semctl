@@ -38,6 +38,37 @@ function toolDecisions(session: HostSession): string[] {
 		.filter(outcome => outcome !== "not_search");
 }
 
+/** Extract the tool result payload returned to the model for `call_semctx_0`. */
+function toolResultText(wire: "openai-chat" | "anthropic-messages" | "openai-responses", rawRequest: string): string {
+	const request = JSON.parse(rawRequest);
+	if (wire === "openai-chat") {
+		const results = (request.messages ?? []).filter(
+			(message: { role?: string; tool_call_id?: string }) =>
+				message.role === "tool" && message.tool_call_id === "call_semctx_0",
+		);
+		return results.map((message: { content: unknown }) => JSON.stringify(message.content)).join("\n");
+	}
+	if (wire === "anthropic-messages") {
+		const blocks: unknown[] = [];
+		for (const message of request.messages ?? []) {
+			if (message.role !== "user" || !Array.isArray(message.content)) continue;
+			for (const block of message.content) {
+				if (block.type === "tool_result" && block.tool_use_id === "call_semctx_0") blocks.push(block.content);
+			}
+		}
+		return blocks.map(content => JSON.stringify(content)).join("\n");
+	}
+	const outputs = (request.input ?? []).filter(
+		(item: { type?: string; call_id?: string }) =>
+			item.type === "function_call_output" && item.call_id === "call_semctx_0",
+	);
+	return outputs
+		.map((item: { output: unknown }) =>
+			typeof item.output === "string" ? item.output : JSON.stringify(item.output ?? ""),
+		)
+		.join("\n");
+}
+
 for (const adapter of HOST_ADAPTERS) {
 	const selected = SELECTED === undefined ? true : SELECTED.includes(adapter.id);
 	const runnable = Bun.which(hostCommand(adapter)[0]) !== null;
@@ -84,58 +115,87 @@ for (const adapter of HOST_ADAPTERS) {
 			SESSION_TEST_TIMEOUT_MS,
 		);
 
-		test.skipIf(adapter.id !== "omp")(
-			"the local package registers code as an essential native tool without duplicating MCP code and returns an error while logged out",
+		test(
+			"exposes the code tool surface without legacy tools and executes code end to end",
 			async () => {
 				const session = await suite.run("find main in this repository", [
-					{
-						toolCall: {
-							name: "code",
-							arguments: { js: "find(\"main\")" },
-						},
-					},
+					{ toolCall: adapter.codeToolCall('find("main")') },
 					{ text: "done" },
 				]);
 				expect(session.exitCode, session.output).toBe(0);
 				expect(session.requests.length, session.output).toBeGreaterThanOrEqual(2);
+
+				// Every host records PreToolUse compliance on its semctx code tool name.
 				const compliance = session.trace.filter(
-					record => record.event === "PreToolUse" && record.tool === "mcp__semctx_code",
+					record => record.event === "PreToolUse" && record.tool === adapter.codeComplianceTool,
 				);
 				expect(compliance, session.output).toHaveLength(1);
 				expect(compliance[0]).toMatchObject({ host: adapter.hookHost, outcome: "semctx_use" });
 
-				// The OMP extension registers `code` directly with loadMode: "essential",
-				// so `code` is in the initial tool list and MCP omits duplicate `code`.
-				const firstRequest = JSON.parse(session.requests[0]);
-				const names: string[] = firstRequest.tools.map((tool: { function: { name: string } }) => tool.function.name);
-				expect(names, session.output).toContain("code");
-				expect(names, session.output).not.toContain("mcp__semctx_code");
-				expect(session.requests[0], session.output).not.toContain("mcp__semctx_code");
-
-				const events = session.stdout
-					.split("\n")
-					.filter(line => line.trim().length > 0)
-					.map(line => JSON.parse(line));
-				const completed = events.filter(event => event.type === "tool_execution_end" && event.toolName === "code");
-				expect(completed, session.output).toHaveLength(1);
-				const [call] = completed;
-				expect(call.isError, session.output).toBeTrue();
-
-				const nextRequest = JSON.parse(session.requests[1]);
-				const results = nextRequest.messages.filter(
-					(message: { role: string; tool_call_id?: string }) =>
-						message.role === "tool" && message.tool_call_id === call.toolCallId,
-				);
-				expect(results, session.output).toHaveLength(1);
-				const errorBlocks = call.result.content as Array<{ type: string; text: string }>;
-				expect(errorBlocks.length, session.output).toBeGreaterThan(0);
-				for (const block of errorBlocks) {
-					expect(block.type).toBe("text");
-					expect(block.text.trim().length).toBeGreaterThan(0);
-					expect(JSON.stringify(results[0].content), session.output).toContain(
-						JSON.stringify(block.text).slice(1, -1),
-					);
+				// No legacy MCP tool names may leak into any host's first request.
+				for (const legacy of ["search_code", "find_symbol", "find_references", "get_file"]) {
+					expect(session.requests[0], session.output).not.toContain(legacy);
 				}
+
+				const firstRequest = JSON.parse(session.requests[0]);
+				if (adapter.id === "omp") {
+					// The OMP extension registers `code` directly with loadMode: "essential",
+					// so `code` is in the initial tool list and MCP omits duplicate `code`.
+					const names: string[] = firstRequest.tools.map((tool: { function: { name: string } }) => tool.function.name);
+					expect(names, session.output).toContain("code");
+					expect(names, session.output).not.toContain("mcp__semctx_code");
+					expect(session.requests[0], session.output).not.toContain("mcp__semctx_code");
+
+					const events = session.stdout
+						.split("\n")
+						.filter(line => line.trim().length > 0)
+						.map(line => JSON.parse(line));
+					const completed = events.filter(event => event.type === "tool_execution_end" && event.toolName === "code");
+					expect(completed, session.output).toHaveLength(1);
+					const [call] = completed;
+					expect(call.isError, session.output).toBeTrue();
+					const errorBlocks = call.result.content as Array<{ type: string; text: string }>;
+					expect(errorBlocks.length, session.output).toBeGreaterThan(0);
+					const nextResult = toolResultText(adapter.wire, session.requests[1]);
+					for (const block of errorBlocks) {
+						expect(block.type).toBe("text");
+						expect(block.text.trim().length).toBeGreaterThan(0);
+						expect(nextResult, session.output).toContain(JSON.stringify(block.text).slice(1, -1));
+					}
+				} else if (adapter.id === "claude") {
+					// On an unindexed offline checkout, Claude keeps MCP schemas deferred
+					// until ToolSearch (saving context) and registers exactly `code` and
+					// `index_codebase` in its `init` event tools list.
+					const events = session.stdout
+						.split("\n")
+						.filter(line => line.trim().length > 0)
+						.map(line => JSON.parse(line) as { type?: string; subtype?: string; tools?: string[] });
+					const init = events.find(event => event.type === "system" && event.subtype === "init");
+					expect(init, session.output).toBeDefined();
+					const semctxTools = (init?.tools ?? [])
+						.filter(name => name.startsWith("mcp__plugin_semctx_semctx__"))
+						.sort();
+					expect(semctxTools, session.output).toEqual([
+						"mcp__plugin_semctx_semctx__code",
+						"mcp__plugin_semctx_semctx__index_codebase",
+					]);
+				} else if (adapter.id === "codex") {
+					// Codex exposes MCP tools under a `type: "namespace"` container (`mcp__semctx`).
+					const ns = firstRequest.tools.find(
+						(tool: { type?: string; name?: string }) => tool.type === "namespace" && tool.name === "mcp__semctx",
+					);
+					expect(ns, session.output).toBeDefined();
+					const nsNames = ns.tools.map((tool: { name: string }) => tool.name).sort();
+					expect(nsNames, session.output).toEqual(["code", "index_codebase"]);
+					const codeTool = ns.tools.find((tool: { name: string }) => tool.name === "code");
+					expect(codeTool.description, session.output).toContain("find(...q:");
+					expect(codeTool.parameters.properties.js, session.output).toBeDefined();
+				}
+
+				// The temporary workspace is unindexed (and offline on omp/claude), so
+				// real `semctl` executes and returns a structured `code failed:` result.
+				const resultText = toolResultText(adapter.wire, session.requests[1]);
+				expect(resultText, session.output).toContain("code failed:");
 			},
 			SESSION_TEST_TIMEOUT_MS,
 		);
