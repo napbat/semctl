@@ -164,8 +164,8 @@ for (const adapter of HOST_ADAPTERS) {
 					}
 				} else if (adapter.id === "claude") {
 					// On an unindexed offline checkout, Claude keeps MCP schemas deferred
-					// until ToolSearch (saving context) and registers exactly `code` and
-					// `index_codebase` in its `init` event tools list.
+					// until ToolSearch (saving context) and registers exactly the tools of
+					// the server in its `init` event tools list.
 					const events = session.stdout
 						.split("\n")
 						.filter(line => line.trim().length > 0)
@@ -178,6 +178,7 @@ for (const adapter of HOST_ADAPTERS) {
 					expect(semctxTools, session.output).toEqual([
 						"mcp__plugin_semctx_semctx__code",
 						"mcp__plugin_semctx_semctx__index_codebase",
+						"mcp__plugin_semctx_semctx__refactor",
 					]);
 				} else if (adapter.id === "codex") {
 					// Codex exposes MCP tools under a `type: "namespace"` container (`mcp__semctx`).
@@ -186,7 +187,7 @@ for (const adapter of HOST_ADAPTERS) {
 					);
 					expect(ns, session.output).toBeDefined();
 					const nsNames = ns.tools.map((tool: { name: string }) => tool.name).sort();
-					expect(nsNames, session.output).toEqual(["code", "index_codebase"]);
+					expect(nsNames, session.output).toEqual(["code", "index_codebase", "refactor"]);
 					const codeTool = ns.tools.find((tool: { name: string }) => tool.name === "code");
 					expect(codeTool.description, session.output).toContain("find(...q:");
 					expect(codeTool.parameters.properties.js, session.output).toBeDefined();

@@ -89,7 +89,7 @@ async fn mcp_discovers_search_and_reports_invalid_source_ranges_as_tool_errors()
     let listed = receive(&mut stdout).await;
     assert_eq!(listed["id"], 2);
     let tools = listed["result"]["tools"].as_array().expect("tool list");
-    assert_eq!(tools.len(), 2, "only code and index_codebase are exposed");
+    assert_eq!(tools.len(), 3, "code, refactor, and index_codebase");
     let code = tools
         .iter()
         .find(|tool| tool["name"] == "code")

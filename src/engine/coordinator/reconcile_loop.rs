@@ -132,9 +132,11 @@ impl ReconcileLoop {
             let Some(coordinator) = self.coordinator.upgrade() else {
                 return;
             };
+            let covered = coordinator.tickets.starting();
             let result = coordinator
                 .run_once(trigger, &self.reconciler, &self.scan_permits, &self.limits)
                 .await;
+            coordinator.tickets.finished(covered);
             refusal_check = matches!(
                 result,
                 RunResult::Refused | RunResult::Skipped | RunResult::Paused

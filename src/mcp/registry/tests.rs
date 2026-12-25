@@ -23,7 +23,7 @@ fn the_registry_and_the_router_hold_the_same_tools() {
     assert_eq!(routed, registered);
     assert_eq!(
         registered,
-        BTreeSet::from(["code".into(), "index_codebase".into()])
+        BTreeSet::from(["code".into(), "index_codebase".into(), "refactor".into()])
     );
 }
 
@@ -69,6 +69,10 @@ fn only_code_is_preloaded_and_read_only() {
     assert_eq!(
         spec("index_codebase").expect("index_codebase").effect,
         ToolEffect::Index
+    );
+    assert_eq!(
+        spec("refactor").expect("refactor").effect,
+        ToolEffect::Write
     );
     assert!(spec("no_such_tool").is_none());
 }

@@ -21,7 +21,7 @@ pub(crate) struct Presentation {
     pub(crate) sync_events: bool,
     /// Whether the host plugin registers a native `code` tool directly. When
     /// true, the MCP server omits `code` from its tool list so the model does
-    /// not see duplicate `code` tools, while keeping `index_codebase`, the
+    /// not see duplicate `code` tools, while keeping the other tools, the
     /// shared daemon, and sync notifications.
     pub(crate) native_code_tool: bool,
     /// Whether the host shows MCP tool schemas to the model directly or hides

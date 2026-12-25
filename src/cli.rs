@@ -112,7 +112,7 @@ pub enum Command {
     /// the installed binary. Add `--purge` to also delete config + credentials.
     Uninstall(commands::install::UninstallArgs),
 
-    /// Run as an MCP stdio server — exposes the `code` and `index_codebase`
+    /// Run as an MCP stdio server — exposes the `code`, `refactor`, and `index_codebase`
     /// tools to an editor / agent. Launched by the host, not run interactively;
     /// reads auth from the credentials file (`semctl auth login` first). Speaks
     /// JSON-RPC over stdin/stdout — don't redirect them.

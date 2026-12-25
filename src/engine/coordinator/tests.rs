@@ -241,6 +241,26 @@ async fn a_burst_of_triggers_becomes_one_reconcile() {
     assert_eq!(reconciler.count(), 1);
 }
 
+/// The run in progress already scanned, so it proves nothing for the caller.
+#[tokio::test]
+async fn settle_waits_for_a_later_run_and_for_its_job() {
+    let (reconciler, mut runs) = CountingReconciler::new();
+    reconciler.changed.store(true, Ordering::Release);
+    let (coordinator, task) = coordinator(reconciler).await;
+    task.spawn();
+    coordinator.trigger(Trigger::Explicit);
+    runs.next_start().await;
+    let mut settled = tokio::spawn(async move { coordinator.settle().await });
+    tokio::task::yield_now().await;
+    runs.release(1);
+    runs.next_start().await;
+    runs.release(1);
+    let early = tokio::time::timeout(Duration::from_millis(80), &mut settled).await;
+    assert!(early.is_err(), "the job of the run still runs");
+    runs.release_polls(2);
+    settled.await.unwrap();
+}
+
 /// A trigger that arrives while a reconcile runs cannot be folded into it: the
 /// scan already read the tree. It must produce exactly one follow-up.
 #[tokio::test]

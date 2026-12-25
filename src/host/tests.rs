@@ -117,8 +117,12 @@ async fn a_host_that_passes_its_shell_directory_gets_every_checkout_parameter_ma
                 .filter(|tool| tool["inputSchema"]["properties"][parameter]["x-omp-path"] == "cwd"),
         )
     };
-    assert_eq!(names(&listed), BTreeSet::from(["index_codebase"]));
+    assert_eq!(
+        names(&listed),
+        BTreeSet::from(["index_codebase", "refactor"])
+    );
     assert_eq!(marked("path"), BTreeSet::from(["index_codebase"]));
+    assert_eq!(marked("codebase"), BTreeSet::from(["refactor"]));
 }
 
 /// A host can refuse a key that it does not know, so another host gets none.
@@ -131,7 +135,10 @@ async fn a_host_gets_no_key_of_another_host() {
         let text = serde_json::to_string(&listed).expect("the tools serialize");
         assert!(!text.contains("x-omp-path"), "{name}");
         assert!(!text.contains("alwaysLoad"), "{name}");
-        assert_eq!(names(&listed), BTreeSet::from(["code", "index_codebase"]));
+        assert_eq!(
+            names(&listed),
+            BTreeSet::from(["code", "index_codebase", "refactor"])
+        );
     }
 }
 

@@ -6,7 +6,7 @@ use tokio::process::{Child, ChildStdin, ChildStdout};
 
 use super::{Checkout, Request, Server, mcp};
 
-struct Session {
+pub(super) struct Session {
     child: Child,
     stdin: ChildStdin,
     stdout: Lines<BufReader<ChildStdout>>,
@@ -17,8 +17,14 @@ impl Session {
     async fn start(checkout: &Checkout, server: &Server) -> Self {
         // Query-only sessions must not opt into a background checkout reconcile.
         std::fs::write(checkout.config.join("semctl/config.toml"), "").unwrap();
+        Self::open(checkout, server, &["--codebase", "A", "mcp"]).await
+    }
+
+    /// Start `semctl` with `arguments` in the checkout and complete the MCP
+    /// handshake.
+    pub(super) async fn open(checkout: &Checkout, server: &Server, arguments: &[&str]) -> Self {
         let mut child = checkout
-            .command(server, &checkout.root, &["--codebase", "A", "mcp"])
+            .command(server, &checkout.root, arguments)
             .env("SEMCTX_MCP_UPDATE_CHECK", "0")
             .stdin(Stdio::piped())
             .spawn()
@@ -65,7 +71,7 @@ impl Session {
         .1
     }
 
-    async fn call(&mut self, tool: &str, arguments: Value) -> Value {
+    pub(super) async fn call(&mut self, tool: &str, arguments: Value) -> Value {
         let id = self.next_id;
         self.next_id += 1;
         self.send(json!({
@@ -78,7 +84,7 @@ impl Session {
         response["result"].clone()
     }
 
-    async fn finish(mut self) {
+    pub(super) async fn finish(mut self) {
         drop(self.stdin);
         let status = tokio::time::timeout(Duration::from_secs(10), self.child.wait())
             .await
