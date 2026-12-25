@@ -13,7 +13,7 @@ use tokio::sync::Semaphore;
 
 use crate::client::{Client, api};
 use crate::code::kinds::{is_doc_or_attr_line, normalize_kind, owner_from_qual};
-use crate::code::local::is_test_path;
+use crate::code::local::is_test_symbol;
 use crate::code::model::{
     BatchQuery, BatchResponse, CallGraphData, CallersAnswer, CatalogFilesPageData, ClusterData,
     CodebaseInfoData, DomainInfoData, ExternalLinkData, FileImportsAnswer, IncomingRefs, LookupKey,
@@ -663,17 +663,18 @@ fn symbol_from_hit(hit: &api::SearchHit) -> Option<Symbol> {
         .enclosing_symbol
         .clone()
         .filter(|enc| enc != &name && enc != &qual);
+    let is_test = is_test_symbol(&path, &qual);
     Some(Symbol {
         id: qual.clone(),
         name,
         owner,
         qual,
         kind,
-        path: path.clone(),
+        path,
         line,
         end,
         sig,
-        is_test: is_test_path(&path),
+        is_test,
         parent_id,
         impl_ids: Vec::new(),
         children_ids: Vec::new(),
@@ -802,6 +803,7 @@ fn infer_kind_from_sig(sig: &str) -> Option<String> {
 
 fn symbol_from_search_hit(hit: &api::SymbolSearchHit) -> Symbol {
     let owner = owner_from_qual(&hit.qualified_name);
+    let is_test = is_test_symbol(&hit.path, &hit.qualified_name);
     Symbol {
         id: hit.qualified_name.clone(),
         name: hit.name.clone(),
@@ -812,7 +814,7 @@ fn symbol_from_search_hit(hit: &api::SymbolSearchHit) -> Symbol {
         line: hit.range.start.line as usize,
         end: hit.range.last_line() as usize,
         sig: String::new(),
-        is_test: is_test_path(&hit.path),
+        is_test,
         parent_id: None,
         impl_ids: Vec::new(),
         children_ids: Vec::new(),
@@ -834,6 +836,7 @@ fn symbol_from_outline(rel_path: &str, entry: &api::FileOutlineEntry) -> Option<
         Some(body) if !body.trim().is_empty() => extract_sig_and_kind(body, kind_raw),
         _ => (String::new(), normalize_kind(kind_raw)),
     };
+    let is_test = is_test_symbol(rel_path, &qual);
     Some(Symbol {
         id: qual.clone(),
         name,
@@ -844,7 +847,7 @@ fn symbol_from_outline(rel_path: &str, entry: &api::FileOutlineEntry) -> Option<
         line: entry.range.start.line as usize,
         end: entry.range.last_line() as usize,
         sig,
-        is_test: is_test_path(rel_path),
+        is_test,
         parent_id: None,
         impl_ids: Vec::new(),
         children_ids: Vec::new(),

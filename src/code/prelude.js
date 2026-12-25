@@ -365,8 +365,17 @@ function makePlaceFromSym(s, sites = []) {
 }
 
 function isTestAt(file, line) {
-  const s = symAt(file, line);
-  return s ? Boolean(s.is_test) : isTestPath(file);
+  const cached = byFileCache.get(file);
+  if (cached) {
+    let best = null;
+    for (const s of cached) {
+      if (s.line <= line && s.end >= line) {
+        if (!best || (s.end - s.line) < (best.end - best.line)) best = s;
+      }
+    }
+    if (best) return Boolean(best.is_test);
+  }
+  return isTestPath(file);
 }
 
 class LinePlace {
@@ -584,6 +593,7 @@ function insideSyms(s, depth = 0) {
 }
 
 function callersOf(s, unresolvedAcc) {
+  if (s.kind === "section" || s.kind === "doc") return [];
   const steps = [];
   const targets = [s, ...declaredTraitMethods(s)];
   for (const d of targets) {
@@ -628,9 +638,17 @@ function calleesOf(s) {
       if (!to || to.id === s.id || !callable(to)) continue;
       const site = { path: r.path, line: r.line };
       steps.push({ to, site, note: undefined });
-      for (const imp of getImplementors(to.id)) {
-        if (imp.id !== s.id) {
-          steps.push({ to: imp, site, note: `through the trait: ${to.qual}` });
+      const parent = to.parent_id ? symByIdCache.get(to.parent_id) : null;
+      const mayDispatch =
+        to.kind === "trait" ||
+        to.kind === "interface" ||
+        (parent && (parent.kind === "trait" || parent.kind === "interface")) ||
+        Boolean(to.owner && /^I[A-Z]/.test(to.owner));
+      if (mayDispatch) {
+        for (const imp of getImplementors(to.id)) {
+          if (imp.id !== s.id) {
+            steps.push({ to: imp, site, note: `through the trait: ${to.qual}` });
+          }
         }
       }
     }
@@ -639,7 +657,13 @@ function calleesOf(s) {
 }
 
 function implsOf(s) {
+  const directSyms = getImplementors(s.id);
   const inc = getRefsTo(s.id);
+  const directByName = new Map();
+  for (const to of directSyms) {
+    if (!directByName.has(to.name)) directByName.set(to.name, []);
+    directByName.get(to.name).push(to);
+  }
   const blocks = [];
   const blockById = new Map();
   const escaped = s.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -649,17 +673,19 @@ function implsOf(s) {
     const m = /^\s*(?:unsafe )?impl\b.*?\bfor\s+(?:&?(?:mut )?|Box<dyn )?([\w:]+)/.exec(snippet);
     if (!m || !traitForRe.test(snippet)) continue;
     const typeName = m[1].split("::").at(-1);
-    const lookup = getByName(typeName);
-    const candidates = lookup.syms
-      .filter((x) => isTypeKind(x.kind))
-      .sort((a, b) => Number(b.path === r.path) - Number(a.path === r.path));
+    const localMatch = directByName.get(typeName);
+    let candidates = localMatch ? localMatch.filter((x) => isTypeKind(x.kind)) : [];
+    if (candidates.length === 0 && directSyms.length === 0) {
+      candidates = getByName(typeName).syms.filter((x) => isTypeKind(x.kind));
+    }
+    candidates = [...candidates].sort((a, b) => Number(b.path === r.path) - Number(a.path === r.path));
     if (candidates[0]) {
       const entry = { to: candidates[0], site: { path: r.path, line: r.line }, note: undefined };
       blocks.push(entry);
       if (!blockById.has(candidates[0].id)) blockById.set(candidates[0].id, entry);
     }
   }
-  const direct = getImplementors(s.id).map((to) => {
+  const direct = directSyms.map((to) => {
     const matched = blockById.get(to.id);
     return {
       to,
@@ -742,8 +768,8 @@ const METHODS = {
         for (const r of inc.refs) {
           const p = linePlace(r.path, r.line);
           if (r.from_id) {
-            const from = getSymById(r.from_id);
-            if (from && from.path === r.path) p.owner = from.qual;
+            const cached = symByIdCache.get(r.from_id);
+            p.owner = cached && cached.path === r.path ? cached.qual : r.from_id;
           }
           out.push(p);
         }
@@ -1191,8 +1217,14 @@ function lookupString(raw) {
       if (r.found.length > 0 && !r.ranked) return r;
     }
     const hits = getByMeaning(q).map((h) => {
-      const s = outerSym(symAt(h.path, h.line));
-      if (s && s.kind !== "mod") return makePlaceFromSym(s);
+      if (h.sym) {
+        indexSyms([h.sym]);
+        if (h.sym.kind !== "mod") return makePlaceFromSym(h.sym);
+      }
+      if (byFileCache.has(h.path)) {
+        const s = outerSym(symAt(h.path, h.line));
+        if (s && s.kind !== "mod") return makePlaceFromSym(s);
+      }
       const endLine = h.end ? Math.min(h.end, h.line + 40) : h.line + 8;
       return linePlace(h.path, h.line, endLine);
     });
