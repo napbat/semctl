@@ -639,13 +639,9 @@ function calleesOf(s) {
 }
 
 function implsOf(s) {
-  const direct = getImplementors(s.id).map((to) => ({
-    to,
-    site: { path: to.path, line: to.line },
-    note: undefined,
-  }));
   const inc = getRefsTo(s.id);
   const blocks = [];
+  const blockById = new Map();
   const escaped = s.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const traitForRe = new RegExp(`\\b${escaped}\\b.*\\bfor\\b`);
   for (const r of inc.refs) {
@@ -658,9 +654,19 @@ function implsOf(s) {
       .filter((x) => isTypeKind(x.kind))
       .sort((a, b) => Number(b.path === r.path) - Number(a.path === r.path));
     if (candidates[0]) {
-      blocks.push({ to: candidates[0], site: { path: r.path, line: r.line }, note: undefined });
+      const entry = { to: candidates[0], site: { path: r.path, line: r.line }, note: undefined };
+      blocks.push(entry);
+      if (!blockById.has(candidates[0].id)) blockById.set(candidates[0].id, entry);
     }
   }
+  const direct = getImplementors(s.id).map((to) => {
+    const matched = blockById.get(to.id);
+    return {
+      to,
+      site: matched ? matched.site : null,
+      note: undefined,
+    };
+  });
   return [...direct, ...blocks];
 }
 
@@ -676,13 +682,13 @@ function stepGraph(set, how, depth, nextFn, trackUnresolved = false) {
       for (const { to, site, note } of nextFn(s, unresolvedAcc)) {
         const had = out.get(to.id);
         if (had) {
-          if (!had.sites.some((x) => x.path === site.path && x.line === site.line)) {
+          if (site && !had.sites.some((x) => x.path === site.path && x.line === site.line)) {
             had.sites.push(site);
           }
           continue;
         }
         if (startIds.has(to.id) && d > 1) continue;
-        const p = makePlaceFromSym(to, [site]);
+        const p = makePlaceFromSym(to, site ? [site] : []);
         const levelNote = depth > 1 ? (d === 1 ? "level 1" : `level ${d}, via ${s.qual}`) : "";
         p.note = [levelNote, note || ""].filter(Boolean).join(", ") || undefined;
         out.set(to.id, p);
@@ -1840,6 +1846,40 @@ function formatTree(nodes) {
   return lines.join("\n");
 }
 
+function isServerFilesPage(x) {
+  return (
+    Boolean(x) &&
+    typeof x === "object" &&
+    !Array.isArray(x) &&
+    typeof x.total === "number" &&
+    typeof x.page === "number" &&
+    Array.isArray(x.files) &&
+    x.files.every((item) => item && typeof item === "object" && typeof item.path === "string")
+  );
+}
+
+function formatServerFiles(page) {
+  const items = page.files;
+  if (items.length === 0) {
+    return `// 0 files (total ${page.total})`;
+  }
+  const lines = [`// ${items.length} of ${page.total} files (page ${page.page})`];
+  for (const item of items) {
+    const meta = [];
+    const sz = formatByteSize(item.size);
+    if (sz) meta.push(sz);
+    const unusualStatus =
+      item.status && item.status !== "ready" && item.status !== "embedded";
+    if (item.skip_note) {
+      meta.push(`[${item.status || "skipped"}: ${item.skip_note}]`);
+    } else if (unusualStatus) {
+      meta.push(`[${item.status}]`);
+    }
+    lines.push(`${item.path}${meta.length > 0 ? "  " + meta.join("  ") : ""}`);
+  }
+  return lines.join("\n");
+}
+
 function formatPlain(v) {
   if (typeof v === "string") return v || '""';
   if (Array.isArray(v) && v.length === 0) return "[] (empty)";
@@ -1851,6 +1891,9 @@ function formatPlain(v) {
   }
   if (isTreeNode(v)) {
     return formatTree([v]);
+  }
+  if (isServerFilesPage(v)) {
+    return formatServerFiles(v);
   }
   try {
     const out = __jsonStringify(

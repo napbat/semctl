@@ -14,14 +14,16 @@
 //! a quoted string are out of scope (and may false-positive on the last). Those
 //! misses are asserted in the tests so the boundary is explicit, not silent.
 
+use std::borrow::Cow;
+
 use super::event::{SearchKind, Shell, ToolUse, names_semctx_tool};
 use crate::host::mcp_config::SERVER_NAME;
 
 /// An eligible built-in search, with its kind and a best-effort pattern for
-/// message tailoring. A shell command gives no pattern.
+/// message tailoring.
 pub struct SearchCall<'a> {
     pub kind: SearchKind,
-    pub pattern: Option<&'a str>,
+    pub pattern: Option<Cow<'a, str>>,
 }
 
 /// `Some` when `tool` is a search we should consider nudging on. Pure and
@@ -31,7 +33,7 @@ pub fn eligible_search(tool: &ToolUse) -> Option<SearchCall<'_>> {
     match tool {
         ToolUse::Search(search) => Some(SearchCall {
             kind: search.kind,
-            pattern: Some(&search.pattern),
+            pattern: Some(Cow::Borrowed(&search.pattern)),
         }),
         ToolUse::Shell { command, shell } => {
             // The platform shell is PowerShell on Windows, so a PowerShell-idiom
@@ -46,7 +48,9 @@ pub fn eligible_search(tool: &ToolUse) -> Option<SearchCall<'_>> {
             };
             kind.map(|kind| SearchCall {
                 kind,
-                pattern: None,
+                pattern: (kind == SearchKind::Content)
+                    .then(|| extract_shell_pattern(command).map(Cow::Owned))
+                    .flatten(),
             })
         }
         _ => None,
@@ -199,6 +203,151 @@ fn basename(tok: &str) -> &str {
     }
 }
 
+/// Best-effort extraction of the searched pattern from a shell `rg`/`grep`/
+/// `git grep`/`ag`/`ack` command, preserving quoted alternations such as
+/// `rg -n "Foo|Bar" src`.
+fn extract_shell_pattern(command: &str) -> Option<String> {
+    for words in split_shell_segments(command) {
+        let Some(args) = content_search_args(&words) else {
+            continue;
+        };
+        if let Some(pattern) = first_search_pattern(args) {
+            return Some(pattern);
+        }
+    }
+    None
+}
+
+/// Split `command` on unquoted pipeline/sequence separators (`|`, `&`, `;`) into
+/// per-segment word vectors, stripping outer quotes while keeping quoted `|`.
+fn split_shell_segments(command: &str) -> Vec<Vec<String>> {
+    let mut segments = Vec::new();
+    let mut words = Vec::new();
+    let mut word: Option<String> = None;
+    let mut quote = None;
+    for ch in command.chars() {
+        match (quote, ch) {
+            (Some(open), _) if ch == open => quote = None,
+            (None, '\'' | '"') => {
+                quote = Some(ch);
+                word.get_or_insert_default();
+            }
+            (None, '|' | '&' | ';') => {
+                words.extend(word.take());
+                if !words.is_empty() {
+                    segments.push(std::mem::take(&mut words));
+                }
+            }
+            (None, _) if ch.is_whitespace() => words.extend(word.take()),
+            _ => word.get_or_insert_default().push(ch),
+        }
+    }
+    words.extend(word);
+    if !words.is_empty() {
+        segments.push(words);
+    }
+    segments
+}
+
+/// Return the argument slice after a content-search binary (`rg`, `grep`,
+/// `git grep`, `ag`, `ack`) in one shell segment.
+fn content_search_args(words: &[String]) -> Option<&[String]> {
+    let mut index = 0;
+    while let Some(tok) = words.get(index) {
+        if tok == "env" || is_env_assignment(tok) {
+            index += 1;
+        } else {
+            break;
+        }
+    }
+    while let Some(tok) = words.get(index).map(String::as_str) {
+        if matches!(
+            tok,
+            "sudo" | "command" | "nice" | "nohup" | "time" | "stdbuf" | "setsid"
+        ) {
+            index += 1;
+        } else {
+            break;
+        }
+    }
+    let head = words.get(index).map(|tok| basename(tok))?;
+    if head == "git" {
+        index += 1;
+        while let Some(tok) = words.get(index).map(String::as_str) {
+            if tok == "-C" || tok == "-c" {
+                index += 2;
+            } else if tok.starts_with('-') {
+                index += 1;
+            } else {
+                break;
+            }
+        }
+        let sub = words.get(index).map(|tok| basename(tok))?;
+        return CONTENT_BINS.contains(&sub).then(|| &words[index + 1..]);
+    }
+    let lowered = head.to_ascii_lowercase();
+    CONTENT_BINS
+        .contains(&lowered.as_str())
+        .then(|| &words[index + 1..])
+}
+
+/// Extract `-e PATTERN` or the first positional pattern token from `args`.
+fn first_search_pattern(args: &[String]) -> Option<String> {
+    let mut index = 0;
+    let mut after_double_dash = false;
+    while let Some(arg) = args.get(index).map(String::as_str) {
+        if after_double_dash {
+            return (!arg.trim().is_empty()).then(|| arg.to_owned());
+        }
+        if arg == "--" {
+            after_double_dash = true;
+            index += 1;
+            continue;
+        }
+        if matches!(arg, "-e" | "--regexp") {
+            return args
+                .get(index + 1)
+                .filter(|pat| !pat.trim().is_empty())
+                .cloned();
+        }
+        if let Some(pat) = arg.strip_prefix("--regexp=") {
+            return (!pat.trim().is_empty()).then(|| pat.to_owned());
+        }
+        if matches!(
+            arg,
+            "-A" | "--after-context"
+                | "-B"
+                | "--before-context"
+                | "-C"
+                | "--context"
+                | "-m"
+                | "--max-count"
+                | "-g"
+                | "--glob"
+                | "--iglob"
+                | "-t"
+                | "--type"
+                | "-T"
+                | "--type-not"
+                | "-f"
+                | "--file"
+                | "--include"
+                | "--exclude"
+                | "--exclude-dir"
+                | "--color"
+        ) {
+            index += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            index += 1;
+            continue;
+        }
+        return (!arg.trim().is_empty()).then(|| arg.to_owned());
+    }
+    None
+}
+
 /// Split on the pipeline / sequence operators `| || && ;`. Naive char split —
 /// quoting is not honored (an accepted v1 limitation).
 fn split_pipeline(command: &str) -> Vec<&str> {
@@ -265,7 +414,7 @@ mod tests {
         });
         let call = eligible_search(&search).expect("a search");
         assert_eq!(
-            (call.kind, call.pattern),
+            (call.kind, call.pattern.as_deref()),
             (SearchKind::Filename, Some("*.rs"))
         );
         for tool in [
@@ -276,6 +425,34 @@ mod tests {
         ] {
             assert!(eligible_search(&tool).is_none(), "{tool:?}");
         }
+    }
+
+    #[test]
+    fn shell_content_search_extracts_quoted_and_flag_preceded_patterns() {
+        let pattern_of = |command: &str| {
+            let tool = ToolUse::Shell {
+                command: command.into(),
+                shell: Shell::Platform,
+            };
+            eligible_search(&tool).and_then(|call| call.pattern.map(Cow::into_owned))
+        };
+        assert_eq!(
+            pattern_of(r#"rg -n "TransformPass<|ModulePass<" crates/"#).as_deref(),
+            Some("TransformPass<|ModulePass<")
+        );
+        assert_eq!(
+            pattern_of("cd crates/reify-transform/src; rg -n -A8 'const PARTS' .").as_deref(),
+            Some("const PARTS")
+        );
+        assert_eq!(
+            pattern_of("grep -rn -e parse_config src").as_deref(),
+            Some("parse_config")
+        );
+        assert_eq!(
+            pattern_of("git -C repo grep --type rust SimplifyCfg").as_deref(),
+            Some("SimplifyCfg")
+        );
+        assert_eq!(pattern_of("find . -name '*.rs'"), None);
     }
 
     #[test]

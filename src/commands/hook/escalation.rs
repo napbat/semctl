@@ -2,10 +2,10 @@
 //! this eligible search should fire a nudge and at which tier. Pure — no IO,
 //! no clock — so it is exhaustively unit-testable.
 //!
-//! With defaults (`grace 1`, `cooldown 3`, `max 4`) nudges land at eligible-search
-//! `n = 2` (Tier 1), then `n = 5, 8, 11` (Tier 2), and stop until the segment
-//! resets. The cooldown is the steady-state anti-spam guarantee; `max = 0` means
-//! unlimited (cooldown-only).
+//! With the production defaults (`grace 2`, `cooldown 5`, `max 2`) nudges land
+//! at eligible-search `n = 3` (Tier 1) and `n = 8` (Tier 2), then stop until
+//! the segment resets. The cooldown is the steady-state anti-spam guarantee;
+//! `max = 0` means unlimited (cooldown-only).
 
 /// Eligible-search count at which tailored Tier 2 guidance begins.
 const TIER2_AT: u32 = 5;
@@ -125,6 +125,26 @@ mod tests {
             .map(|(c, _)| c)
             .collect();
         assert_eq!(fires, vec![2, 5, 8, 11]);
+    }
+
+    #[test]
+    fn production_defaults_fire_at_3_and_8_only() {
+        let prod = Thresholds {
+            grace: 2,
+            cooldown: 5,
+            max: 2,
+        };
+        let fires: Vec<(u32, Decision)> = replay(30, &prod)
+            .into_iter()
+            .filter(|(_, d)| matches!(d, Decision::Fire(_)))
+            .collect();
+        assert_eq!(
+            fires,
+            vec![
+                (3, Decision::Fire(Tier::One)),
+                (8, Decision::Fire(Tier::Two))
+            ]
+        );
     }
 
     #[test]

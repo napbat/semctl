@@ -564,12 +564,13 @@ for the indexed files of the checkout, and reads the server's file catalog
 only when no daemon keeps it. A caller notice after an edit asks the server
 for the outline and the callers, and caches the counts for the session.
 
-Observed semctx use cools further reminders for the active prompt. A new prompt
-or context reset re-arms guidance immediately; within one prompt, three
-consecutive broad built-in searches re-arm it by default. Tune that streak with
-`SEMCTX_NUDGE_REARM_BROAD`, and tune the existing escalation ladder with
-`SEMCTX_NUDGE_GRACE`, `SEMCTX_NUDGE_COOLDOWN`, and `SEMCTX_NUDGE_MAX` (default
-cap: four successful nudges per clear/compact segment).
+Observed semctx use silences further reminders for the rest of the active
+prompt, and a new prompt or context reset re-arms guidance automatically. Set
+`SEMCTX_NUDGE_REARM_BROAD=<N>` to re-arm within one prompt after `N`
+consecutive broad built-in searches (`0` disables turn cooling). Tune the
+escalation ladder with `SEMCTX_NUDGE_GRACE` (default `2`),
+`SEMCTX_NUDGE_COOLDOWN` (default `5`), and `SEMCTX_NUDGE_MAX` (default `2`
+nudges per clear/compact segment).
 
 ## Development
 

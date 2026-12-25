@@ -1,4 +1,4 @@
-Query this codebase with a short TypeScript or JavaScript REPL program. Each expression statement prints within one budget; batch 3-6 semicolon-separated queries into one call.
+Query this indexed codebase with a short TS/JS REPL program instead of chained text searches and file reads. Batch 3-6 queries or JS filters/aggregations into one call.
 
 // API (call help() for full .d.ts declarations)
 find(...q: (string | RegExp | Places)[]): Places
@@ -18,8 +18,8 @@ repo.{unused,cycles,duplicates,imports,externalLinks,symbolEdges,projects,domain
 .callers(d?) .callees(d?) .refs(ns?) .impls() .members() .parent() .importers() .imports() .tests(d?) .supertypes(d?) .subtypes(d?) .hierarchy(dir?, d?) .callGraph(dir?, d?) .pathTo(target)
 .in(...) .not("tests") .kind("fn") .filter(p => ...) .and(x) .minus(x) .or(x) .first(n) .lines() .sigs() .body() .around(n)
 
-// Batch examples:
+// Batch & JS aggregation examples:
 find("Client::send"); find("Client::send").callers().not("tests")
-symbols("Budget", { mode: "fuzzy" }).sigs(); find(/Result-Truncated/).in("src/")
+find("Handler").impls().not("tests").filter(p => p.text.includes("retry")).sigs()
 
-Results come from the compiler. "complete" means all of them; "none" means none.
+Names and relations come from the compiler. "complete" means all of them — no text re-check needed; "none" means none.

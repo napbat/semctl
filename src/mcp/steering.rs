@@ -9,23 +9,6 @@ use super::registry::TOOLS;
 /// The usage manual delivered to hosts without server instructions.
 const FULL_MANUAL: &str = include_str!("docs/instructions/server.md");
 
-/// One kind of repository question and the tool that answers it.
-pub(crate) struct Route {
-    /// The question, in a few words.
-    pub(crate) need: &'static str,
-    /// The tool that answers it.
-    pub(crate) tool: &'static str,
-    /// What one call returns.
-    returns: &'static str,
-}
-
-/// The single retrieval route for `semctl mcp`.
-pub(crate) const ROUTES: &[Route] = &[Route {
-    need: "declarations, callers, callees, references, implementations, call chains, outlines, or concept search",
-    tool: "code",
-    returns: "source code and compiler graph relations from one short JavaScript program within a token budget",
-}];
-
 /// `a`, `a and b`, or `a, b, and c`.
 pub(crate) fn join_clauses(parts: &[String]) -> Option<String> {
     match parts {
@@ -39,17 +22,10 @@ pub(crate) fn join_clauses(parts: &[String]) -> Option<String> {
 /// The server instructions of a session in an indexed checkout.
 pub(crate) fn instructions(preload: Option<Preload>) -> String {
     let mut out = String::from(
-        "semctx has indexed this repository. Results name each file by its path relative to \
-         the repository root.\n\n",
+        "semctx indexes this repository (repository-relative paths). `code` returns \
+         compiler-resolved declarations, callers, impls, references, call paths, outlines, \
+         and semantic search from one batched TypeScript/JavaScript program.",
     );
-    for route in ROUTES {
-        writeln!(
-            out,
-            "- {}: `{}` returns {}.",
-            route.need, route.tool, route.returns
-        )
-        .expect("writing to a String cannot fail");
-    }
     let preloaded: Vec<String> = TOOLS
         .iter()
         .filter(|spec| spec.preload)

@@ -1,14 +1,5 @@
-Code intelligence over semctx-indexed repositories through two tools: `code` and `index_codebase`.
+Code intelligence over semctx-indexed repositories through `code` and `index_codebase`.
 
-## Tools
-
-- `code` — run a short read-only TypeScript or JavaScript REPL program over the local working tree and compiler code graph. Batch multiple questions into one call: exact declarations, fuzzy symbol search, callers, callees, references, implementations, type hierarchies, call chains, file outlines, regexes, Git diffs, and semantic search. Each expression prints source code directly within one token budget, and marks completeness explicitly.
-- `index_codebase` — explicit opt-in indexing for a directory that has never been indexed. Ask the user for permission first.
-
-## Scope and indexing
-
-Omit `codebase` to query the launch repository. Pass an immutable codebase id or an indexed local directory path to query another repository.
-
-A previously indexed local repository already has consent for retrieval and background watching, so query it without asking again. A linked Git worktree of an indexed repository carries the same consent: pass its path, and the first use indexes it in the background while reading from the canonical copy until ready.
-
-A first-ever `index_codebase` call starts indexing in the background and returns at once. `code` never serves a partial first index: it waits at most 5 seconds, then reports that the first index is still running. Use local file tools until indexing completes, or call `index_codebase` again if it failed. Later re-syncs keep serving the last complete snapshot with freshness notes.
+- `code`: run a short read-only TypeScript or JavaScript REPL program over the compiler graph and local working tree. Batch symbol definitions, callers, impls, references, call paths, and concept search into one call instead of chaining grep and file reads. Use local read/grep directly for known paths, current working-tree bytes, or narrow checks.
+- `index_codebase`: opt-in indexing for a directory that has never been indexed; ask the user first. A previously indexed repository or linked Git worktree already has consent, so query it without asking again by omitting `codebase` (current checkout) or passing its immutable codebase id or local path.
+- A first-ever `index_codebase` call indexes in the background and returns at once; `code` waits at most 5 seconds before reporting that the first index is still running.

@@ -801,15 +801,30 @@ fn phantom_guard_understands_host_mcp_prefixes() {
 fn nudge_copy_names_no_phantom_tools() {
     use crate::commands::hook::event::SearchKind;
     use crate::commands::hook::message::{self, Steer};
-    // Exercise EVERY message branch — tier1 plus all four tier2 tails (symbol,
-    // concept, literal, filename).
+    // Exercise EVERY message branch — tier1 and tier2 across symbol,
+    // multi-symbol, concept, literal, unknown, and filename queries.
     let steer = Steer::full();
     let copy = [
-        message::tier1(&steer),
-        message::tier2(&steer, SearchKind::Content, 5, Some("symbol")),
-        message::tier2(&steer, SearchKind::Content, 5, Some("how retry works")),
-        message::tier2(&steer, SearchKind::Content, 5, Some("foo|bar")),
-        message::tier2(&steer, SearchKind::Filename, 5, None),
+        message::tier1(&steer, SearchKind::Content, Some("symbol")),
+        message::tier1(
+            &steer,
+            SearchKind::Content,
+            Some("TransformPass|ModulePass"),
+        ),
+        message::tier1(&steer, SearchKind::Content, Some("how retry works")),
+        message::tier1(&steer, SearchKind::Content, Some("foo|bar")),
+        message::tier1(&steer, SearchKind::Content, None),
+        message::tier1(&steer, SearchKind::Filename, None),
+        message::tier2(&steer, SearchKind::Content, Some("symbol")),
+        message::tier2(
+            &steer,
+            SearchKind::Content,
+            Some("TransformPass|ModulePass"),
+        ),
+        message::tier2(&steer, SearchKind::Content, Some("how retry works")),
+        message::tier2(&steer, SearchKind::Content, Some("foo|bar")),
+        message::tier2(&steer, SearchKind::Content, None),
+        message::tier2(&steer, SearchKind::Filename, None),
     ]
     .join(" ");
     let phantoms = phantom_tools(&copy, &registered_tools());

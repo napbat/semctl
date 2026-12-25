@@ -200,7 +200,9 @@ fn prompt_top_k(configured: Option<usize>) -> Option<u32> {
         .filter(|top_k| crate::query::RESULT_LIMIT.contains(top_k))
 }
 
-const HOOK_SEARCH_TIMEOUT_SECS: u64 = 6;
+/// Bound on the `UserPromptSubmit` semantic candidate lookup so turn 1 never
+/// visibly stalls on a slow network.
+const HOOK_SEARCH_TIMEOUT_SECS: u64 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PromptRoute {
@@ -324,30 +326,34 @@ async fn session_start_context(cli: &Cli, event: &Event, store: &state::Store) -
     combine_context(orientation, update)
 }
 
-/// One-shot orientation: advertise semctx's discovery domain and the accepted
-/// current/alternate checkout selectors, or require opt-in for an unindexed repo.
+/// One-shot orientation: advertise that this checkout is indexed (with live
+/// daemon sync status when available) and the accepted checkout selectors, or
+/// require opt-in for an unindexed repo.
 async fn session_orientation_context(cli: &Cli, cwd: &str, steer: &Steer) -> Option<String> {
     match resolve_connection(cli, cwd).await? {
-        HookConnection::Indexed(_, _) => Some(indexed_orientation(steer)),
+        HookConnection::Indexed(client, _) => {
+            let sync_status = match client.local_root() {
+                Some(root) => crate::daemon::control::checkout_status_summary(root).await,
+                None => None,
+            };
+            Some(indexed_orientation(steer, sync_status.as_deref()))
+        }
         HookConnection::Unindexed(dir) => Some(unindexed_notice(&dir)),
     }
 }
 
-/// The orientation of an indexed checkout: the routes of
-/// [`crate::mcp::steering::ROUTES`] by tool name.
-fn indexed_orientation(steer: &Steer) -> String {
-    let routes: Vec<String> = crate::mcp::steering::ROUTES
-        .iter()
-        .map(|route| format!("{} → {}", route.need, steer.bare(route.tool)))
-        .collect();
+/// Compact orientation for an indexed checkout. `server.md` already supplies
+/// the tool summary and worktree policy, so this notice states only the live
+/// checkout facts and routing contrast.
+fn indexed_orientation(steer: &Steer, sync_status: Option<&str>) -> String {
+    let status = sync_status.unwrap_or("synced automatically");
+    let code = steer.bare("code");
+    let shell = steer.shell_note();
     format!(
-        "This repository is indexed by semctl. Results name files relative to the repository \
-         root. For repository evidence that the conversation does not hold, one call answers \
-         each question: {}. Local Read and Grep show the current bytes of a known path. Omit \
-         `codebase` for this checkout; for another, pass its immutable codebase ID or local \
-         directory path. {} See the codebase-retrieval skill.",
-        routes.join("; "),
-        steer.call_note()
+        "This repository is indexed by semctl. Index status: {status}. Results use \
+         repository-relative paths; start repository discovery with one batched {code} call \
+         (compiler graph, symbols, concepts, and JS filtering). Omit `codebase` for this \
+         checkout; for another, pass its immutable codebase ID or local directory path.{shell}"
     )
 }
 

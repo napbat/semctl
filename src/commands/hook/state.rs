@@ -138,6 +138,18 @@ pub enum ComplianceDecision {
     Rearmed,
 }
 
+/// When broad built-in searches re-arm reminders after a `code` call in the
+/// same turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComplianceRearm {
+    /// Stay silent for the rest of the current turn once `code` has been used,
+    /// and re-arm automatically on the next user prompt.
+    NextPrompt,
+    /// Re-arm within the same turn after this many consecutive broad searches
+    /// (`0` re-arms immediately).
+    AfterBroadSearches(u32),
+}
+
 impl NudgeState {
     /// Clear context-local guidance state while retaining the session update cache.
     pub fn reset_segment(&mut self) {
@@ -184,11 +196,15 @@ impl NudgeState {
         changed
     }
 
-    /// Cool immediate broad-search reminders after semctx use, then re-arm on a
-    /// new prompt or after `rearm_after` consecutive broad searches. Re-arming
-    /// forgets this prompt's prior nudge so a later sequential reminder is
-    /// possible; parallel calls remain protected until the streak is reached.
-    pub fn compliance_decision(&mut self, prompt_id: &str, rearm_after: u32) -> ComplianceDecision {
+    /// Cool broad-search reminders after semctx use, then re-arm on a new
+    /// prompt (or after an explicit broad-search streak when configured).
+    /// Re-arming forgets this prompt's prior nudge so a later sequential
+    /// reminder is possible; parallel calls remain protected until re-arm.
+    pub fn compliance_decision(
+        &mut self,
+        prompt_id: &str,
+        rearm: ComplianceRearm,
+    ) -> ComplianceDecision {
         if self.semctx_prompt_id.is_empty() {
             return ComplianceDecision::Inactive;
         }
@@ -199,8 +215,14 @@ impl NudgeState {
         }
 
         self.broad_searches_after_semctx = self.broad_searches_after_semctx.saturating_add(1);
-        if rearm_after != 0 && self.broad_searches_after_semctx < rearm_after {
-            return ComplianceDecision::Suppress;
+        match rearm {
+            ComplianceRearm::NextPrompt => return ComplianceDecision::Suppress,
+            ComplianceRearm::AfterBroadSearches(limit)
+                if limit != 0 && self.broad_searches_after_semctx < limit =>
+            {
+                return ComplianceDecision::Suppress;
+            }
+            ComplianceRearm::AfterBroadSearches(_) => {}
         }
 
         self.semctx_prompt_id.clear();
@@ -617,14 +639,17 @@ mod tests {
         );
 
         assert_eq!(
-            st.compliance_decision("p1", 3),
+            st.compliance_decision("p1", ComplianceRearm::AfterBroadSearches(3)),
             ComplianceDecision::Suppress
         );
         assert_eq!(
-            st.compliance_decision("p1", 3),
+            st.compliance_decision("p1", ComplianceRearm::AfterBroadSearches(3)),
             ComplianceDecision::Suppress
         );
-        assert_eq!(st.compliance_decision("p1", 3), ComplianceDecision::Rearmed);
+        assert_eq!(
+            st.compliance_decision("p1", ComplianceRearm::AfterBroadSearches(3)),
+            ComplianceDecision::Rearmed
+        );
         assert_eq!(st.semctx_prompt_id, "");
         assert_eq!(st.broad_searches_after_semctx, 0);
         assert!(
@@ -632,8 +657,24 @@ mod tests {
             "sequential re-arm permits a later nudge"
         );
         assert_eq!(
-            st.compliance_decision("p1", 3),
+            st.compliance_decision("p1", ComplianceRearm::AfterBroadSearches(3)),
             ComplianceDecision::Inactive
+        );
+    }
+
+    #[test]
+    fn next_prompt_cooling_stays_silent_for_the_turn_and_rearms_on_next_prompt() {
+        let mut st = NudgeState::default();
+        st.record_semctx_use("p1");
+        for _ in 0..5 {
+            assert_eq!(
+                st.compliance_decision("p1", ComplianceRearm::NextPrompt),
+                ComplianceDecision::Suppress
+            );
+        }
+        assert_eq!(
+            st.compliance_decision("p2", ComplianceRearm::NextPrompt),
+            ComplianceDecision::Rearmed
         );
     }
 
@@ -642,14 +683,14 @@ mod tests {
         let mut next_prompt = NudgeState::default();
         next_prompt.record_semctx_use("p1");
         assert_eq!(
-            next_prompt.compliance_decision("p2", 3),
+            next_prompt.compliance_decision("p2", ComplianceRearm::AfterBroadSearches(3)),
             ComplianceDecision::Rearmed
         );
 
         let mut no_cooling = NudgeState::default();
         no_cooling.record_semctx_use("p1");
         assert_eq!(
-            no_cooling.compliance_decision("p1", 0),
+            no_cooling.compliance_decision("p1", ComplianceRearm::AfterBroadSearches(0)),
             ComplianceDecision::Rearmed
         );
     }
