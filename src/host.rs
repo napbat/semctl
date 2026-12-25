@@ -16,8 +16,10 @@
 
 use anyhow::Result;
 
+use crate::commands::hook::event::HookProtocol;
 use crate::mcp::presentation::Presentation;
 
+mod agy;
 mod claude;
 mod codex;
 mod config_file;
@@ -41,10 +43,11 @@ const PLUGIN: &str = "semctx@semctx";
 
 /// Every host that semctl knows, in the order that `semctl install` shows them.
 /// A name can match more than one host. The first match wins.
-pub(crate) static HOSTS: [&Host; 7] = [
+pub(crate) static HOSTS: [&Host; 8] = [
     &claude::HOST,
     &codex::HOST,
     &omp::HOST,
+    &agy::HOST,
     &cursor::HOST,
     &vscode::HOST,
     &opencode::HOST,
@@ -66,6 +69,8 @@ pub(crate) struct Host {
     /// How the environment of a hook process identifies this host. `None` for a
     /// host that runs no hooks of semctl, or that names itself in the payload.
     hook_environment: Option<HookEnvironment>,
+    /// The stdout JSON envelope that the host's hook runner accepts.
+    hook_protocol: HookProtocol,
     /// The driver that wires semctl into this host.
     integration: fn() -> Box<dyn Integration>,
 }

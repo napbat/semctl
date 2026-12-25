@@ -68,9 +68,25 @@ pub(crate) fn instructions(preload: Option<Preload>) -> String {
     out
 }
 
-/// The usage manual of a session.
-pub(crate) fn manual() -> String {
-    FULL_MANUAL.to_owned()
+/// The usage manual of a session. When `include_tool_schemas` is true, appends
+/// the tool argument shapes and the `code` API reference for hosts that hide
+/// MCP tool schemas behind a generic wrapper tool.
+pub(crate) fn manual(include_tool_schemas: bool) -> String {
+    if !include_tool_schemas {
+        return FULL_MANUAL.to_owned();
+    }
+    let mut out = FULL_MANUAL.trim_end().to_owned();
+    out.push_str(
+        "\n\n## Tool arguments\n\n\
+         - `code` arguments: `{\"js\": \"<program>\", \"budget\"?: number, \"codebase\"?: string}` (the required key is `js`).\n\
+         - `index_codebase` arguments: `{\"path\"?: string}`.\n",
+    );
+    if let Some(code) = super::registry::spec("code") {
+        out.push_str("\n## `code` API\n\n");
+        out.push_str(code.doc.trim());
+        out.push('\n');
+    }
+    out
 }
 
 #[cfg(test)]
@@ -95,8 +111,14 @@ mod tests {
 
     #[test]
     fn manual_covers_code_and_index_codebase() {
-        let text = manual();
-        assert!(text.contains("`code`"), "{text}");
-        assert!(text.contains("`index_codebase`"), "{text}");
+        let plain = manual(false);
+        assert!(plain.contains("`code`"), "{plain}");
+        assert!(plain.contains("`index_codebase`"), "{plain}");
+        assert!(!plain.contains("## Tool arguments"), "{plain}");
+
+        let expanded = manual(true);
+        assert!(expanded.contains("## Tool arguments"), "{expanded}");
+        assert!(expanded.contains(r#"{"js": "<program>""#), "{expanded}");
+        assert!(expanded.contains("find(...q:"), "{expanded}");
     }
 }

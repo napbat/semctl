@@ -79,7 +79,7 @@ SHARED_TEXTS = ("plugins/semctx/skills/codebase-retrieval/SKILL.md",)
 # agents read.
 HOST_NAME = re.compile(
     r"claude(?!\.md)|codex|opencode|copilot|oh[ -]?my[ -]?pi|vs ?code|visual studio code"
-    r"|(?<![a-z])omp(?![a-z])",
+    r"|antigravity|(?<![a-z])omp(?![a-z])|(?<![a-z])agy(?![a-z])",
     re.IGNORECASE,
 )
 # The types that make a `static` hold mutable or lazily filled state (rule 6).
@@ -410,12 +410,15 @@ def self_test() -> int:
     if state != ["static OnceLock", "static mut", "thread_local!", "static RefCell"]:
         failures.append(f"the state check reported {state}")
     hosts = Report()
-    planted = "// Claude Code\nlet omp_tools = 1;\nVsCode\n// compute, CLAUDE.md, a cursor\n"
+    planted = (
+        "// Claude Code\nlet omp_tools = 1;\nVsCode\n// Antigravity\nlet agy_hook = 1;\n"
+        "// compute, strategy, CLAUDE.md, a cursor\n"
+    )
     check_host_names("src/planted.rs", planted, hosts)
     check_host_names("src/host/planted.rs", planted, hosts)
     check_host_names("README.md", planted, hosts)
     if [text.split(": ")[0] for text in hosts.violations] != [
-            f"src/planted.rs:{line}" for line in (1, 2, 3)]:
+            f"src/planted.rs:{line}" for line in (1, 2, 3, 4, 5)]:
         failures.append(f"the host name check reported {hosts.violations}")
     sizes = Report()
     long_text = "x\n" * (MAX_LINES + 2)

@@ -7,6 +7,7 @@ use anyhow::Result;
 use super::mcp_config::ConfigShape;
 use super::plugin_cli::{CliStdio, HostCli};
 use super::{Host, HostStatus, Integration, MARKETPLACE_NAME, PLUGIN};
+use crate::commands::hook::event::HookProtocol;
 use crate::mcp::presentation::{DirectoryMark, Presentation};
 
 pub(super) static HOST: Host = Host {
@@ -30,6 +31,7 @@ pub(super) static HOST: Host = Host {
     tool_prefix: "",
     // The extension names its host in the payload.
     hook_environment: None,
+    hook_protocol: HookProtocol::HookSpecificOutput,
     integration: || Box::new(Omp),
 };
 

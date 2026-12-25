@@ -111,10 +111,8 @@ pub(super) async fn run(cli: &Cli, host: Option<&str>) {
         instructions::context(&event).await
     };
     let text = combine_context(shared, handled.context);
-    if let Some(text) = &text {
-        emit(name, text);
-    }
-    trace::record(&event, handled.outcome, handled.paths, text.is_some());
+    let emitted = text.as_deref().is_some_and(|text| emit(&event, text));
+    trace::record(&event, handled.outcome, handled.paths, emitted);
 }
 
 /// Whether `SEMCTX_HOOK_DISABLE_EVENTS` (`list`) names `event`.
@@ -178,14 +176,16 @@ fn read_event(host: Option<&str>) -> Option<Event> {
     lifecycle::read(&payload, host, &is_set)
 }
 
-fn emit(name: &str, context: &str) {
+fn emit(event: &Event, context: &str) -> bool {
     use std::io::Write;
-    if let Some(s) = lifecycle::reply(name, context) {
-        // Ignore a broken pipe (the host closing the hook's stdout early): a
-        // `println!` would panic and exit nonzero, breaking the never-break
-        // contract. A failed write just means no context this call.
-        let _ = writeln!(std::io::stdout().lock(), "{s}");
-    }
+    let Some(s) = lifecycle::reply(event, context) else {
+        return false;
+    };
+    // Ignore a broken pipe (the host closing the hook's stdout early): a
+    // `println!` would panic and exit nonzero, breaking the never-break
+    // contract. A failed write just means no context this call.
+    let _ = writeln!(std::io::stdout().lock(), "{s}");
+    true
 }
 
 #[cfg(test)]

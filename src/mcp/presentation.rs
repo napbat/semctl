@@ -24,6 +24,19 @@ pub(crate) struct Presentation {
     /// not see duplicate `code` tools, while keeping `index_codebase`, the
     /// shared daemon, and sync notifications.
     pub(crate) native_code_tool: bool,
+    /// Whether the host shows MCP tool schemas to the model directly or hides
+    /// them behind a generic wrapper tool.
+    pub(crate) tool_schemas: ToolSchemas,
+}
+
+/// How a host exposes MCP tool descriptions and input schemas to the model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToolSchemas {
+    /// The host passes MCP tool descriptions and input schemas directly.
+    Visible,
+    /// The host hides MCP tool schemas behind a generic wrapper tool, so the
+    /// session manual appends tool argument shapes and the `code` API.
+    Hidden,
 }
 
 /// How a host that defers tool schemas loads one of them with the session.
@@ -55,5 +68,6 @@ impl Presentation {
         directory_mark: None,
         sync_events: false,
         native_code_tool: false,
+        tool_schemas: ToolSchemas::Visible,
     };
 }

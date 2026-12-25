@@ -8,7 +8,7 @@
 //! through `code`.
 
 use super::event::{SearchKind, ToolCalls};
-use crate::mcp::presentation::Presentation;
+use crate::mcp::presentation::{Presentation, ToolSchemas};
 use crate::mcp::steering::manual;
 
 /// How the copy speaks to the agent of one session: how it calls a semctx tool,
@@ -18,6 +18,8 @@ pub struct Steer {
     calls: ToolCalls,
     /// Whether a call answers for the directory that the agent works in.
     follows_directory: bool,
+    /// Whether the host exposes or hides MCP tool schemas.
+    tool_schemas: ToolSchemas,
 }
 
 impl Steer {
@@ -25,6 +27,7 @@ impl Steer {
         Self {
             calls,
             follows_directory: presentation.directory_mark.is_some(),
+            tool_schemas: presentation.tool_schemas,
         }
     }
 
@@ -56,8 +59,7 @@ impl Steer {
 
     /// The usage manual of the session.
     pub(super) fn manual(&self) -> String {
-        let _ = self;
-        manual()
+        manual(self.tool_schemas == ToolSchemas::Hidden)
     }
 
     /// The tool `tool`, as the agent calls it: `` `<prefix><tool>` ``.
@@ -294,5 +296,20 @@ mod tests {
             shell.contains("in the directory of the worktree"),
             "{shell}"
         );
+    }
+
+    #[test]
+    fn manual_includes_tool_schemas_only_for_hosts_that_hide_them() {
+        let plain = Steer::new(ToolCalls::new(""), &Presentation::UNKNOWN).manual();
+        assert!(!plain.contains("## Tool arguments"), "{plain}");
+
+        let hidden = Presentation {
+            tool_schemas: ToolSchemas::Hidden,
+            ..Presentation::UNKNOWN
+        };
+        let expanded = Steer::new(ToolCalls::new(""), &hidden).manual();
+        assert!(expanded.contains("## Tool arguments"), "{expanded}");
+        assert!(expanded.contains(r#"{"js": "<program>""#), "{expanded}");
+        assert!(expanded.contains("find(...q:"), "{expanded}");
     }
 }

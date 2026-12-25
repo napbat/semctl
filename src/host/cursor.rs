@@ -3,6 +3,7 @@
 use super::config_file::ConfigFileHost;
 use super::mcp_config::ConfigShape;
 use super::{Host, Integration};
+use crate::commands::hook::event::HookProtocol;
 use crate::mcp::presentation::Presentation;
 
 pub(super) static HOST: Host = Host {
@@ -14,6 +15,7 @@ pub(super) static HOST: Host = Host {
     },
     tool_prefix: "",
     hook_environment: None,
+    hook_protocol: HookProtocol::HookSpecificOutput,
     integration,
 };
 

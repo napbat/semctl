@@ -3,8 +3,8 @@
 `semctl` is the command-line client for the **semctx** code-intelligence server —
 semantic + exact code search and a precise symbol/call/value-flow graph over your
 repositories, exposed both as a CLI and as an [MCP](https://modelcontextprotocol.io)
-stdio server for AI coding tools (Claude Code, Codex, Oh My Pi, Cursor, VS Code,
-OpenCode, GitHub Copilot CLI).
+stdio server for AI coding tools (Claude Code, Codex, Oh My Pi, Antigravity,
+Cursor, VS Code, OpenCode, GitHub Copilot CLI).
 
 It's a thin HTTP+JSON client: all indexing and retrieval happen server-side, so
 `semctl` links no engine code and has an entirely public dependency graph.
@@ -610,14 +610,17 @@ and host ownership. Do not copy or symlink shared skills.
 The deterministic hook and OMP-extension cases run under the normal Rust and Bun
 test commands.
 
-`tests/hosts/` runs each supported coding agent (OMP, Claude Code, and Codex)
-with the plugin from this checkout and the `semctl` that Cargo builds from it.
-Each host talks to a local scripted model, so a session is deterministic and
-offline. `semctl` runs logged out against an unreachable server. The tests read
-its decisions from the `SEMCTX_HOOK_TRACE` file. One scenario list runs on every
-host. Each host adapter in `tests/hosts/hosts.ts` maps the scenarios to that
-host's native tool calls. These tests are slow, so CI does not run them. Run
-them locally:
+`tests/hosts/` runs each supported coding agent (OMP, Claude Code, Codex, and
+Antigravity) with the plugin from this checkout and the `semctl` that Cargo
+builds from it. OMP, Claude Code, and Codex talk to a local scripted model, so
+those sessions are deterministic and offline. Antigravity verifies plugin
+conversion and validation, camelCase protojson hook behavior, and a live
+end-to-end `code` call against a local graph fixture over the shared daemon.
+The scripted hosts run `semctl` logged out against an unreachable server. The
+tests read hook decisions from the `SEMCTX_HOOK_TRACE` file. One scenario list
+runs on every scripted host. Each host adapter in `tests/hosts/hosts.ts` maps
+the scenarios to that host's native tool calls. These tests are slow, so CI
+does not run them. Run them locally:
 
 ```sh
 SEMCTX_HOST_INTEGRATION=1 mise exec -c "bun test tests/hosts"

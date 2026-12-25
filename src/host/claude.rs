@@ -8,6 +8,7 @@ use super::plugin_cli::{CliStdio, HostCli};
 use super::{
     HookEnvironment, Host, HostStatus, Integration, MARKETPLACE_NAME, MARKETPLACE_SLUG, PLUGIN,
 };
+use crate::commands::hook::event::HookProtocol;
 use crate::mcp::presentation::{Preload, Presentation};
 
 pub(super) static HOST: Host = Host {
@@ -31,6 +32,7 @@ pub(super) static HOST: Host = Host {
         set: "CLAUDE_PLUGIN_ROOT",
         unset: Some("PLUGIN_ROOT"),
     }),
+    hook_protocol: HookProtocol::HookSpecificOutput,
     integration: || Box::new(ClaudeCode),
 };
 

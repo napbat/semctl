@@ -9,6 +9,18 @@ use super::message::Steer;
 use crate::mcp::presentation::Presentation;
 use crate::mcp::registry::TOOLS;
 
+/// The stdout JSON envelope that a host accepts from a lifecycle hook.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum HookProtocol {
+    /// `{"hookSpecificOutput": {"hookEventName": ..., "additionalContext": ...}}`.
+    #[default]
+    HookSpecificOutput,
+    /// Strict protojson step injection: `{"injectSteps": [{"systemMessage":
+    /// {"systemMessage": ...}}]}` on session start and prompt events, and no
+    /// stdout output on tool events.
+    ProtoJsonSteps,
+}
+
 /// One event, and the session that it comes from.
 #[derive(Debug, Clone)]
 pub(crate) struct Event {
@@ -27,6 +39,8 @@ pub(crate) struct Event {
     pub(crate) tool: String,
     /// The facts of the MCP session of the same host.
     pub(crate) presentation: Presentation,
+    /// The stdout JSON envelope that this host accepts.
+    pub(crate) hook_protocol: HookProtocol,
     /// How the agent calls a semctx tool. `None` when the session has none.
     pub(crate) calls: Option<ToolCalls>,
 }
@@ -181,6 +195,7 @@ impl Event {
             host: "",
             tool: String::new(),
             presentation: Presentation::UNKNOWN,
+            hook_protocol: HookProtocol::HookSpecificOutput,
             calls: Some(ToolCalls::new("")),
         }
     }

@@ -43,6 +43,7 @@ fn clients_are_identified_by_their_initialize_names() {
         ("claude-code", "claude"),
         ("codex-mcp-client", "codex"),
         ("omp-coding-agent", "omp"),
+        ("antigravity-client", "agy"),
         ("cursor-vscode", "cursor"),
         ("Visual Studio Code", "vscode"),
         ("Visual Studio Code - Insiders", "vscode"),
@@ -123,7 +124,7 @@ async fn a_host_that_passes_its_shell_directory_gets_every_checkout_parameter_ma
 /// A host can refuse a key that it does not know, so another host gets none.
 #[tokio::test]
 async fn a_host_gets_no_key_of_another_host() {
-    for name in ["codex-mcp-client", "some-new-host"] {
+    for name in ["codex-mcp-client", "antigravity-client", "some-new-host"] {
         let mut host = session(name).await;
         assert_eq!(host.info.get("instructions"), None, "{name}");
         let listed = tools(&mut host).await;
@@ -146,7 +147,7 @@ fn each_host_prints_its_own_server_entry() {
         parsed[key]["semctx"].clone()
     };
     let common = json!({"type": "stdio", "command": "semctl", "args": ["mcp"]});
-    for id in ["claude", "omp", "cursor"] {
+    for id in ["claude", "omp", "agy", "cursor"] {
         assert_eq!(entry(id, "mcpServers"), common, "{id}");
     }
     assert_eq!(entry("vscode", "servers"), common);
