@@ -100,7 +100,7 @@ does not send it to `semctl hook`.
 The OMP adapter registers `code` directly as an essential native tool and reads
 the live tool registry to state how the session calls semctx tools. `semctl mcp`
 omits `code` for OMP so the model sees no duplicate tool, while keeping
-`index_codebase` and `notifications/semctl/sync_status`. When neither the
+`refactor`, `index_codebase`, and `notifications/semctl/sync_status`. When neither the
 native `code` tool nor the MCP server is mounted, hooks suppress semctx advice
 but retain clear/compact resets, so guidance can recover after reconnects.
 
@@ -686,8 +686,7 @@ field to every tool description. Claude Code shows the field once per session,
 up to 2 KB. When the launch checkout has a known index (a pinned codebase or a
 `semctl index` cache entry), a Claude Code session gets:
 
-- short instructions from `src/mcp/steering.rs`: when to use `code` and
-  `index_codebase`;
+- short instructions from `src/mcp/steering.rs`: when to use each tool;
 - the `anthropic/alwaysLoad` tool metadata on `code`, so Claude Code sends its
   schema with the session instead of deferring it behind ToolSearch.
 

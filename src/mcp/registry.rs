@@ -1,9 +1,9 @@
 //! The registry of MCP tools: one row for each tool.
 //!
-//! `semctl mcp` exposes exactly two tools: `code` (read-only programmable code
-//! intelligence) and `index_codebase` (explicit opt-in indexing). `list_tools`,
-//! `get_tool`, `call_tool`, the call budget, and `semctl doctor` read this
-//! single table.
+//! `semctl mcp` exposes `code` (read-only programmable code intelligence),
+//! `refactor` (the only tool that writes files), and `index_codebase` (explicit
+//! opt-in indexing). `list_tools`, `get_tool`, `call_tool`, the call budget, and
+//! `semctl doctor` read this single table.
 
 use rmcp::model::{Meta, Tool, ToolAnnotations};
 
@@ -14,6 +14,8 @@ use super::presentation::{DirectoryMark, Preload, Presentation};
 pub(crate) enum ToolEffect {
     /// The tool only reads.
     ReadOnly,
+    /// The tool changes source files of the checkout.
+    Write,
     /// The tool registers and syncs a local checkout. A repeat is harmless.
     Index,
 }
@@ -39,6 +41,10 @@ impl ToolSpec {
         tool.title = Some(self.title.into());
         let annotations = match self.effect {
             ToolEffect::ReadOnly => ToolAnnotations::new().read_only(true),
+            ToolEffect::Write => ToolAnnotations::new()
+                .read_only(false)
+                .destructive(true)
+                .idempotent(false),
             ToolEffect::Index => ToolAnnotations::new()
                 .read_only(false)
                 .destructive(false)
@@ -91,6 +97,13 @@ pub(crate) static TOOLS: &[ToolSpec] = &[
         title: "Query code",
         effect: ToolEffect::ReadOnly,
         preload: true,
+    },
+    ToolSpec {
+        name: "refactor",
+        doc: include_str!("docs/tools/refactor.md"),
+        title: "Refactor code",
+        effect: ToolEffect::Write,
+        preload: false,
     },
     ToolSpec {
         name: "index_codebase",

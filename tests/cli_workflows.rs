@@ -25,6 +25,9 @@ mod search;
 #[path = "cli_workflows/lookups.rs"]
 mod lookups;
 
+#[path = "cli_workflows/refactor.rs"]
+mod refactor;
+
 const PREIMAGE: &str = "fn old_name() {}\n";
 const POSTIMAGE: &str = "fn new_name() {}\n";
 const PLAN_ID: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -260,7 +263,11 @@ fn plan(codebase: &str, source: &str) -> Value {
         "unresolvedSites": [],
         "uncertainSites": [],
         "formatter": null,
-        "renderedDiff": ""
+        "renderedDiff": "",
+        "nativePlan": {"sources": [{
+            "path": "src/lib.rs",
+            "sourceHash": blake3::hash(PREIMAGE.as_bytes()).to_hex().to_string()
+        }]}
     })
 }
 

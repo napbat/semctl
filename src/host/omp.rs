@@ -23,7 +23,7 @@ pub(super) static HOST: Host = Host {
         }),
         sync_events: true,
         // The Oh My Pi extension registers `code` directly as an essential
-        // native tool, so the MCP server omits `code` and keeps `index_codebase`
+        // native tool, so the MCP server omits `code` and keeps the other tools
         // plus sync notifications.
         native_code_tool: true,
         ..Presentation::UNKNOWN

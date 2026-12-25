@@ -14,6 +14,7 @@ use crate::client::{Client, api};
 
 mod advanced;
 mod affinity;
+mod change;
 pub(crate) mod choices;
 mod completeness;
 mod display;
@@ -21,11 +22,13 @@ mod error;
 mod inspection;
 pub(crate) mod listing;
 mod overview;
+mod plan_diff;
 mod render;
 mod search;
 mod source;
 
 pub use affinity::affinity;
+pub use change::{DeleteChange, RenameChange, SymbolChange, plan_change};
 pub use display::{QueryOutput, QueryPresentation};
 pub(crate) use error::ToolErrorWire;
 pub use error::{FailureKind, ToolError};

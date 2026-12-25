@@ -7,9 +7,10 @@
 mod graph;
 mod repo;
 
+use std::pin::Pin;
 use std::sync::Arc;
 
-use tokio::sync::Semaphore;
+use tokio::sync::{Mutex, Semaphore};
 
 use crate::client::{Client, api};
 use crate::code::kinds::{is_doc_or_attr_line, normalize_kind, owner_from_qual};
@@ -17,11 +18,12 @@ use crate::code::local::is_test_symbol;
 use crate::code::model::{
     BatchQuery, BatchResponse, CallGraphData, CallersAnswer, CatalogFilesPageData, ClusterData,
     CodebaseInfoData, DomainInfoData, ExternalLinkData, FileImportsAnswer, IncomingRefs, LookupKey,
-    MeaningHit, NameLookup, ProjectGraphData, Reference, RepoStatusData, SearchResultHit,
+    MeaningHit, NameLookup, PlanData, ProjectGraphData, Reference, RepoStatusData, SearchResultHit,
     SearchSpec, ServerFileData, ServerGrepHit, ServerGrepSpec, ServerReadSpec, Symbol,
     SymbolEdgeData, SymbolSearchSpec, TreeNodeData, TypeHierarchyData, UnusedPageData,
 };
-use crate::query::{FailureKind, ToolError};
+use crate::engine::coordinator::CheckoutCoordinator;
+use crate::query::{FailureKind, SymbolChange, ToolError, plan_change};
 
 use super::{BatchFuture, CodeBackend, estimate_symbols_bytes};
 
@@ -30,13 +32,25 @@ use super::{BatchFuture, CodeBackend, estimate_symbols_bytes};
 /// overwhelming the server or docstore.
 const MAX_CONCURRENT_REST_REQUESTS: usize = 8;
 
+/// Maximum concurrent plan requests of one program. Each server node makes two
+/// plans at a time, so more requests only wait there or get a `503`.
+const MAX_CONCURRENT_PLANS: usize = 2;
+
+/// A wait for the index of the codebase, which ends in an error when the index
+/// is not ready in time.
+pub(crate) type Readiness<'a> = Pin<Box<dyn Future<Output = Result<(), ToolError>> + Send + 'a>>;
+
 /// Live adapter over the current `semctx` REST endpoints.
-pub(crate) struct LiveRestBackend {
+pub(crate) struct LiveRestBackend<'a> {
     client: Client,
     codebase: String,
+    /// The coordinator that syncs the checkout, for `repo.status()`.
+    coordinator: Option<Arc<CheckoutCoordinator>>,
+    /// The wait that comes before the first lookup that reads the index.
+    ready: Mutex<Option<Readiness<'a>>>,
 }
 
-impl std::fmt::Debug for LiveRestBackend {
+impl std::fmt::Debug for LiveRestBackend<'_> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("LiveRestBackend")
@@ -45,10 +59,28 @@ impl std::fmt::Debug for LiveRestBackend {
     }
 }
 
-impl LiveRestBackend {
+impl<'a> LiveRestBackend<'a> {
     /// Construct a live adapter bound to `client` and `codebase`.
     pub(crate) fn new(client: Client, codebase: String) -> Self {
-        Self { client, codebase }
+        Self {
+            client,
+            codebase,
+            coordinator: None,
+            ready: Mutex::new(None),
+        }
+    }
+
+    /// Report the sync state of `coordinator` in the status.
+    pub(crate) fn synced_by(mut self, coordinator: Option<Arc<CheckoutCoordinator>>) -> Self {
+        self.coordinator = coordinator;
+        self
+    }
+
+    /// Wait for `ready` before the first lookup that reads the index. The
+    /// status does not read it, so it also answers during a first index.
+    pub(crate) fn ready_after(mut self, ready: Readiness<'a>) -> Self {
+        self.ready = Mutex::new(Some(ready));
+        self
     }
 }
 
@@ -89,13 +121,21 @@ enum LookupOutcome {
     FileTree(Vec<TreeNodeData>, usize),
     ServerRead(Box<ServerReadSpec>, Option<Box<ServerFileData>>, usize),
     ServerGrep(Box<ServerGrepSpec>, Vec<ServerGrepHit>, usize),
+    Plan(Box<SymbolChange>, PlanData, usize),
 }
 
-impl CodeBackend for LiveRestBackend {
+impl CodeBackend for LiveRestBackend<'_> {
     fn fetch_batch(&self, query: BatchQuery) -> BatchFuture<'_> {
         Box::pin(async move {
+            let reads_index = |key: &LookupKey| !matches!(key, LookupKey::Status);
+            if query.lookups.iter().any(reads_index)
+                && let Some(ready) = self.ready.lock().await.take()
+            {
+                ready.await?;
+            }
             let mut tasks = tokio::task::JoinSet::new();
             let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_REST_REQUESTS));
+            let plan_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_PLANS));
             let mut by_names = Vec::new();
             let mut symbol_ids = Vec::new();
             let mut refs_to_ids = Vec::new();
@@ -123,7 +163,10 @@ impl CodeBackend for LiveRestBackend {
             for key in other_keys {
                 let client = self.client.clone();
                 let codebase = self.codebase.clone();
-                let sem = Arc::clone(&sem);
+                let sem = Arc::clone(match key {
+                    LookupKey::Plan(_) => &plan_sem,
+                    _ => &sem,
+                });
                 tasks.spawn(async move {
                     let _permit = acquire_rest_permit(&sem).await?;
                     fetch_one(client, codebase, key).await
@@ -139,6 +182,11 @@ impl CodeBackend for LiveRestBackend {
                     )
                 })??;
                 apply_outcome(&mut resp, outcome);
+            }
+            if let Some(status) = &mut resp.status
+                && let Some(coordinator) = &self.coordinator
+            {
+                status.sync = Some(coordinator.status().await.into());
             }
             Ok(resp)
         })
@@ -461,6 +509,14 @@ async fn fetch_repo_lookup(
             let bytes: usize = hits.iter().map(|h| 40 + h.path.len() + h.text.len()).sum();
             Ok(LookupOutcome::ServerGrep(Box::new(spec), hits, bytes))
         }
+        LookupKey::Plan(change) => {
+            // A refused plan is an answer. Only a failed request is an error.
+            let plan = plan_change(client, &change)
+                .await
+                .map_err(|error| live_error(&error.context("plan")))?;
+            let bytes = 64 + plan.rendered_diff.len();
+            Ok(LookupOutcome::Plan(Box::new(change), plan.into(), bytes))
+        }
         other => Err(ToolError::new(
             "code",
             FailureKind::Unavailable,
@@ -531,6 +587,10 @@ fn apply_outcome(resp: &mut BatchResponse, outcome: LookupOutcome) {
         LookupOutcome::TypeMembers(id, syms, bytes) => {
             resp.wire_bytes += bytes;
             resp.type_members.insert(id, syms);
+        }
+        LookupOutcome::Plan(change, plan, bytes) => {
+            resp.wire_bytes += bytes;
+            resp.plans.insert(*change, plan);
         }
         other => apply_extended_outcome(resp, other),
     }

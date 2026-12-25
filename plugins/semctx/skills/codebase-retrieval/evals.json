@@ -39,6 +39,25 @@
     },
     {
       "skills": ["codebase-retrieval"],
+      "query": "Rename the function `pretooluse_nudge` to `search_nudge` everywhere in this repository.",
+      "expected_behavior": [
+        "Calls `refactor` with op rename, the qualified name or position of the declaration, and the new name, rather than text edits or sed",
+        "Does not set allow_uncertain on the first call",
+        "After a refusal, reads the reported uncertain sites before it allows them or tells the user",
+        "Reports the changed files and the undo id"
+      ]
+    },
+    {
+      "skills": ["codebase-retrieval"],
+      "query": "Which implementations of the `Reconciler` trait could be deleted safely? Do not change any file.",
+      "expected_behavior": [
+        "Uses one `code` program that filters `find(\"Reconciler\").impls()` with `plan.delete(...)`",
+        "Does not call `refactor`",
+        "Reports the refusal reasons of the implementations that cannot be deleted"
+      ]
+    },
+    {
+      "skills": ["codebase-retrieval"],
       "query": "Search results for code I edited about 30 seconds ago look stale in this session. What do you check and what do you do about it?",
       "expected_behavior": [
         "Checks `repo.status()` in `code` and distinguishes current working-tree bytes from indexed snapshot state without treating symbol identity alone as verified",

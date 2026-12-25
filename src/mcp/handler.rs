@@ -1,7 +1,7 @@
 //! The MCP request handler: `initialize`, `tools/list`, and `tools/call`.
 //!
 //! Every tool request passes through here, so the call budget and result
-//! renderer apply to both `code` and `index_codebase` in the same way.
+//! renderer apply to every tool in the same way.
 
 use rmcp::{
     ErrorData, RoleServer, ServerHandler,

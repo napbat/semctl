@@ -1734,6 +1734,7 @@ dependencies = [
  "self-replace",
  "serde",
  "serde_json",
+ "similar",
  "tempfile",
  "tokio",
  "toml",
@@ -1868,6 +1869,12 @@ dependencies = [
  "errno",
  "libc",
 ]
+
+[[package]]
+name = "similar"
+version = "3.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2bfe70f49889649adf3570fc2c89c7c8a858f05539d5b5befe3707c66483f24e"
 
 [[package]]
 name = "slab"

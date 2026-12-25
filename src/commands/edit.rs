@@ -215,7 +215,14 @@ async fn apply(args: ApplyArgs, cli: &Cli) -> Result<()> {
     let plan: api::WorkspaceEditPlan = serde_json::from_str(&text)
         .with_context(|| format!("parse {}", args.plan_file.display()))?;
     let client = client::for_cwd(cli).await?;
-    let outcome = crate::editing::apply(&client, &plan, args.run_formatter, false).await?;
+    let outcome = crate::editing::apply(
+        &client,
+        &plan,
+        args.run_formatter,
+        false,
+        Some(&args.plan_file),
+    )
+    .await?;
     println!("{}", serde_json::to_string_pretty(&outcome)?);
     Ok(())
 }

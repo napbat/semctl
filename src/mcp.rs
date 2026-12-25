@@ -1,7 +1,7 @@
 //! `semctl mcp` — MCP stdio server.
 //!
-//! Exposes the `code` and `index_codebase` MCP tools so a coding agent can
-//! query and index the codebase. Auth is whatever `semctl auth login` stashed
+//! Exposes the tools of [`registry::TOOLS`] so a coding agent can query,
+//! refactor, and index the codebase. Auth is whatever `semctl auth login` stashed
 //! in the credentials file — the MCP host launches `semctl mcp` and inherits
 //! that session.
 //!
@@ -37,6 +37,7 @@ mod indexing;
 mod pre_initialize;
 pub(crate) mod presentation;
 pub(crate) mod readiness;
+mod refactoring;
 pub(crate) mod registry;
 pub(crate) mod steering;
 mod sync_notifications;
@@ -45,7 +46,8 @@ mod tools;
 
 use budget::CallBudget;
 use readiness::{
-    InitialIndexGate, SessionLeases, initial_gate_for_path, ready_for_codebases, wait_for_gate,
+    InitialIndexGate, SessionLeases, initial_gate_for_path, ready_for_codebases, wait_for_codebase,
+    wait_for_gate,
 };
 use sync_notifications::{SyncNotifications, SyncStatusSession};
 
@@ -226,12 +228,12 @@ impl McpServer {
     /// It binds without waiting for a first-index gate. The gate belongs to
     /// the checkout's coordinator, which is shared, so waiting here would hold
     /// this session behind another session's embedding and behind a gate that
-    /// failed. A tool call still waits: [`Self::bound`] takes the same lock and
-    /// reuses this bind, and then waits for readiness on its own behalf.
+    /// failed. A tool call still waits: [`Self::client_for`] takes the same lock
+    /// and reuses this bind, and then waits for readiness on its own behalf.
     ///
     /// Both roles run this as a task of its own and serve at once, so the host
     /// never waits for it. Best effort: on failure the session serves anyway
-    /// and the code tools self-heal (see [`Self::bound`]).
+    /// and the code tools self-heal (see [`Self::bound_unchecked`]).
     pub(crate) async fn bind_at_startup(&self) {
         let unbounded = CallBudget::unbounded();
         match self.bound_unchecked("bind_at_startup", &unbounded).await {
@@ -246,22 +248,14 @@ impl McpServer {
         }
     }
 
-    /// The client a code-graph tool should use, resolving the codebase if it
-    /// isn't bound yet. A previously indexed folder carries durable consent and
-    /// is synced/watched immediately without asking again. A genuinely unindexed
-    /// folder is reported and never auto-registered. On failure it returns a
-    /// [`ToolError`] whose detail distinguishes "not logged in" from "server
-    /// unreachable" from "not indexed". The tool reports that error to the
-    /// model. Self-healing: a later call retries from scratch.
-    async fn bound(&self, op: &'static str, budget: &CallBudget) -> Result<Client, ToolError> {
-        self.await_initial_path(op, self.dir().await, budget)
-            .await?;
-        let client = self.bound_unchecked(op, budget).await?;
-        self.await_initial_client(op, &client, budget).await?;
-        Ok(client)
-    }
-
-    /// The bound client, without a first-index wait.
+    /// The bound client, without a first-index wait. It resolves the codebase
+    /// if it isn't bound yet. A previously indexed folder carries durable
+    /// consent and is synced/watched immediately without asking again. A
+    /// genuinely unindexed folder is reported and never auto-registered. On
+    /// failure it returns a [`ToolError`] whose detail distinguishes "not
+    /// logged in" from "server unreachable" from "not indexed". The tool
+    /// reports that error to the model. Self-healing: a later call retries from
+    /// scratch.
     ///
     /// The binding that this server keeps, and that it hands to a watcher, has
     /// no deadline or partial-answer record. Only the returned copy has them.
@@ -367,55 +361,81 @@ impl McpServer {
         Ok(budget.for_call(client))
     }
 
-    /// Resolve an optional per-call selector. Omitted means the launch/current
-    /// codebase. An already-indexed directory is prior consent: resolve it without
-    /// prompting or registering, then watch it for the rest of the session.
-    /// Anything else is treated as a codebase id; when that id has a cached local
-    /// checkout, that checkout is watched too.
+    /// The client of an optional per-call selector, after its first index. See
+    /// [`Self::resolve_client`].
     async fn client_for(
         &self,
         op: &'static str,
         selector: Option<&str>,
         budget: &CallBudget,
     ) -> Result<Client, ToolError> {
-        let Some(raw) = selector.map(str::trim).filter(|s| !s.is_empty()) else {
-            let client = self.bound(op, budget).await?;
-            budget.observe_subject(&client);
-            return Ok(client);
-        };
-        let client = match Selector::parse(&self.shared.context.cwd, raw)
-            .map_err(|e| selector_error(op, e))?
-        {
-            Selector::Directory(dir) => {
-                let dir = crate::codebase::working_copy_root(&dir).await;
-                self.await_initial_path(op, &dir, budget).await?;
-                self.client_for_directory(op, &dir, budget).await?
-            }
-            Selector::Id(_) => self.client_for_unchecked(op, Some(raw), budget).await?,
-        };
-        self.await_initial_client(op, &client, budget).await?;
-        budget.observe_subject(&client);
+        let (client, dir) = self.resolve_client(op, selector, budget).await?;
+        self.await_first_index(op, dir.as_deref(), &client, budget)
+            .await?;
         Ok(client)
     }
 
-    /// Resolve a selector without waiting for first-index readiness.
-    async fn client_for_unchecked(
+    /// Resolve an optional per-call selector. Omitted means the launch/current
+    /// codebase. An already-indexed directory is prior consent: resolve it without
+    /// prompting or registering, then watch it for the rest of the session.
+    /// Anything else is treated as a codebase id; when that id has a cached local
+    /// checkout, that checkout is watched too.
+    ///
+    /// It waits only for a first index that still registers its codebase,
+    /// because no request can name the codebase before. The second value is the
+    /// directory that the call named, for [`Self::await_first_index`].
+    async fn resolve_client(
         &self,
         op: &'static str,
         selector: Option<&str>,
         budget: &CallBudget,
-    ) -> Result<Client, ToolError> {
-        let Some(raw) = selector.map(str::trim).filter(|s| !s.is_empty()) else {
-            return self.bound_unchecked(op, budget).await;
+    ) -> Result<(Client, Option<PathBuf>), ToolError> {
+        let selector = selector
+            .map(str::trim)
+            .filter(|raw| !raw.is_empty())
+            .map(|raw| Selector::parse(&self.shared.context.cwd, raw))
+            .transpose()
+            .map_err(|e| selector_error(op, e))?;
+        let (client, dir) = match selector {
+            None => {
+                let dir = self.dir().await.clone();
+                self.await_registration(op, &dir, budget).await?;
+                (self.bound_unchecked(op, budget).await?, Some(dir))
+            }
+            Some(Selector::Directory(dir)) => {
+                let dir = crate::codebase::working_copy_root(&dir).await;
+                self.await_registration(op, &dir, budget).await?;
+                let client = self.client_for_directory(op, &dir, budget).await?;
+                (client, Some(dir))
+            }
+            Some(Selector::Id(id)) => (self.client_for_id(op, &id, budget).await?, None),
         };
-        let id = match Selector::parse(&self.shared.context.cwd, raw)
-            .map_err(|e| selector_error(op, e))?
-        {
-            Selector::Directory(dir) => return self.client_for_directory(op, &dir, budget).await,
-            Selector::Id(id) => id,
-        };
-        let raw = id.as_str();
+        budget.observe_subject(&client);
+        Ok((client, dir))
+    }
 
+    /// Wait for the first index of the directory that a call named, and of the
+    /// checkout that its client reads.
+    async fn await_first_index(
+        &self,
+        op: &'static str,
+        dir: Option<&Path>,
+        client: &Client,
+        budget: &CallBudget,
+    ) -> Result<(), ToolError> {
+        if let Some(dir) = dir {
+            self.await_initial_path(op, dir, budget).await?;
+        }
+        self.await_initial_client(op, client, budget).await
+    }
+
+    /// The client of the codebase `raw`, an id that the server must know.
+    async fn client_for_id(
+        &self,
+        op: &'static str,
+        raw: &str,
+        budget: &CallBudget,
+    ) -> Result<Client, ToolError> {
         match self
             .base_for(budget)
             .get_opt::<client::api::CodebaseSummary>(&format!("/v1/codebases/{raw}"))
@@ -503,34 +523,48 @@ impl McpServer {
         }
     }
 
-    /// Wait for the first index of the checkout at `dir`, when this session
-    /// holds one or another session in the same engine owns an active first
-    /// index for the exact same checkout key. Under a bounded `budget` the
-    /// wait is short, and a first index that is still running is an
-    /// [`FailureKind::IndexPending`] error.
+    /// Wait for the first index of the checkout at `dir`, if one runs. Under a
+    /// bounded `budget` the wait is short, and a first index that is still
+    /// running is an [`FailureKind::IndexPending`] error.
     async fn await_initial_path(
         &self,
         op: &'static str,
         dir: &Path,
         budget: &CallBudget,
     ) -> Result<(), ToolError> {
-        let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-        let gate = if let Some(gate) = initial_gate_for_path(&self.shared.leases, &dir).await {
-            Some(gate)
-        } else {
-            let key = CheckoutKey::for_client(&self.shared.base, dir).await;
-            if let Some(lease) = self.shared.engine.registry().lease_existing(&key) {
-                lease.coordinator().gate().await
-            } else {
-                None
-            }
-        };
-        match gate {
+        match self.first_index_gate(dir).await {
             Some(gate) => wait_for_gate(&gate, budget)
                 .await
                 .map_err(|not_ready| not_ready.into_tool_error(op)),
             None => Ok(()),
         }
+    }
+
+    /// Wait until the first index of `dir`, if one runs, has a codebase.
+    async fn await_registration(
+        &self,
+        op: &'static str,
+        dir: &Path,
+        budget: &CallBudget,
+    ) -> Result<(), ToolError> {
+        match self.first_index_gate(dir).await {
+            Some(gate) => wait_for_codebase(&gate, budget)
+                .await
+                .map_err(|not_ready| not_ready.into_tool_error(op)),
+            None => Ok(()),
+        }
+    }
+
+    /// The first-index gate of the checkout at `dir`, from this session or
+    /// from another session of the engine with the same checkout key.
+    async fn first_index_gate(&self, dir: &Path) -> Option<Arc<InitialIndexGate>> {
+        let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        if let Some(gate) = initial_gate_for_path(&self.shared.leases, &dir).await {
+            return Some(gate);
+        }
+        let key = CheckoutKey::for_client(&self.shared.base, dir).await;
+        let lease = self.shared.engine.registry().lease_existing(&key)?;
+        lease.coordinator().gate().await
     }
 
     async fn await_initial_codebase(
@@ -680,7 +714,7 @@ pub(crate) fn selector_error(op: &'static str, error: SelectorError) -> ToolErro
 /// only when declared an umbrella root, and an unindexed folder resolves to
 /// nothing so the startup hook/tools ask for user opt-in to `index_codebase`
 /// rather than guessing by Git remote/name or auto-registering it (see
-/// `bound`). A resolved codebase is then kept indexed by the engine's
+/// `bound_unchecked`). A resolved codebase is then kept indexed by the engine's
 /// coordinator for that checkout (see [`crate::engine::coordinator`]).
 ///
 /// We do NOT abort the process when that binding fails. A failure (not logged

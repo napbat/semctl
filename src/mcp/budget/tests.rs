@@ -35,7 +35,7 @@ fn every_registered_tool_gets_the_call_deadline() {
         assert_eq!(budget.deadline(), Some(now + DEADLINE), "{}", tool.name);
         bounded += 1;
     }
-    assert_eq!(bounded, 2);
+    assert_eq!(bounded, registry::TOOLS.len());
 }
 
 #[test]

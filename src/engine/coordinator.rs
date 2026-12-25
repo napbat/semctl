@@ -56,15 +56,16 @@ mod progress;
 mod reconcile_loop;
 mod reconciler;
 mod relevance;
+mod settle;
 mod status;
 
 use binding::{Admission, BindingState};
 pub(crate) use binding::{BindingEvidence, ReconcileError};
 
-pub(crate) use embedding::JobObserver;
 #[cfg(test)]
 pub(crate) use embedding::initial_job_result;
 use embedding::wait_for_embedding_job;
+pub(crate) use embedding::{EmbeddingState, JobObserver};
 pub(crate) use progress::ProgressSlot;
 use reconcile_loop::{ReconcileLoop, RunResult};
 #[cfg(test)]
@@ -73,6 +74,7 @@ pub(crate) use reconciler::{ReconcileRun, Reconciler, SyncReconciler};
 #[cfg(test)]
 use relevance::is_interesting;
 use relevance::{refresh_external_watches, relevance};
+use settle::RunTickets;
 pub(crate) use status::CoordinatorStatus;
 
 /// Reasons a reconcile can be due, before any coalescing.
@@ -197,6 +199,7 @@ pub(crate) struct CheckoutCoordinator {
     run: Mutex<RunState>,
     /// The latest milestone of the reconcile that is running.
     progress: Arc<ProgressSlot>,
+    tickets: RunTickets,
     leases: AtomicUsize,
     /// When the lease count last reached zero, for the registry's sweeper.
     released_at: StdMutex<Option<Instant>>,
@@ -246,6 +249,7 @@ impl CheckoutCoordinator {
             overflow_ready: Arc::new(Notify::new()),
             run: Mutex::new(RunState::default()),
             progress,
+            tickets: RunTickets::new(),
             leases: AtomicUsize::new(0),
             released_at: StdMutex::new(None),
             task: StdMutex::new(None),

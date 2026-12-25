@@ -106,6 +106,21 @@ pub(crate) async fn wait_for_gate(
     until_ready(budget.wait_until(FIRST_INDEX_WAIT), gate.wait()).await
 }
 
+/// Wait until the first index behind `gate` has a codebase, for as long as
+/// `budget` allows. A first index that ended without one is a failure.
+pub(crate) async fn wait_for_codebase(
+    gate: &InitialIndexGate,
+    budget: &CallBudget,
+) -> Result<(), NotReady> {
+    until_ready(budget.wait_until(FIRST_INDEX_WAIT), async {
+        match gate.registered_codebase().await {
+            Some(_) => Ok(()),
+            None => gate.wait().await,
+        }
+    })
+    .await
+}
+
 /// The reason a retrieval call reports when a first index failed.
 ///
 /// A failed gate stays failed until something asks for that index again. The

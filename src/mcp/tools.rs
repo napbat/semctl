@@ -1,4 +1,4 @@
-//! MCP tool-router definitions for `code` and `index_codebase`.
+//! MCP tool-router definitions.
 
 use rmcp::{
     handler::server::{common::Extension, router::tool::ToolRouter, wrapper::Parameters},
@@ -7,8 +7,9 @@ use rmcp::{
 };
 
 use super::envelope;
-use super::tool_types::{CodeArgs, IndexCodebaseArgs};
+use super::tool_types::{CodeArgs, IndexCodebaseArgs, RefactorArgs};
 use super::{CallBudget, McpServer, ToolError};
+use crate::code::LiveTarget;
 use crate::code::model::CodeRequest;
 use crate::code::service::{CodeInput, execute_fixture, execute_live_resolved};
 
@@ -40,24 +41,34 @@ impl McpServer {
             return Ok(envelope::finish_execution(execution));
         }
 
-        let client = self
-            .client_for("code", input.codebase.as_deref(), &budget)
+        let (client, dir) = self
+            .resolve_client("code", input.codebase.as_deref(), &budget)
             .await?;
-        let coordinator = self.leased_coordinator(&client).await;
-        let fallback_root = self.dir().await.clone();
-        let request = CodeRequest::new(input.js, input.budget);
+        let target = LiveTarget {
+            client: client.clone(),
+            fallback_root: self.dir().await.clone(),
+            coordinator: self.leased_coordinator(&client).await,
+            ready: Box::pin(self.await_first_index("code", dir.as_deref(), &client, &budget)),
+        };
         let execution = execute_live_resolved(
             &self.shared.context,
             &self.shared.engine,
             &self.shared.base,
-            client,
-            fallback_root,
-            coordinator,
+            target,
             &budget,
-            request,
+            CodeRequest::new(input.js, input.budget),
         )
         .await?;
         Ok(envelope::finish_execution(execution))
+    }
+
+    #[tool]
+    async fn refactor(
+        &self,
+        Parameters(args): Parameters<RefactorArgs>,
+        Extension(budget): Extension<CallBudget>,
+    ) -> Result<String, ToolError> {
+        self.refactor_checkout(args, &budget).await
     }
 
     #[tool]
@@ -70,7 +81,7 @@ impl McpServer {
     }
 }
 
-/// Every tool of the server: `code` and `index_codebase`.
+/// Every tool of the server, as [`super::registry::TOOLS`] lists them.
 pub(super) fn router() -> ToolRouter<McpServer> {
     McpServer::tool_router()
 }

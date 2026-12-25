@@ -1,5 +1,5 @@
-//! End-to-end tests of the handler: the two-tool catalog (`code` and
-//! `index_codebase`) and `code` execution over MCP.
+//! End-to-end tests of the handler: the tool catalog and `code` execution over
+//! MCP.
 
 use std::collections::BTreeSet;
 
@@ -7,6 +7,7 @@ use serde_json::json;
 
 use crate::client::Client;
 use crate::client::stub::{Reply, Stub};
+use crate::mcp::registry::TOOLS;
 use crate::mcp::test_host::{Host, server_for, text_of};
 use crate::session::SessionContext;
 
@@ -22,7 +23,7 @@ async fn listed_names(host: &mut Host) -> BTreeSet<String> {
 }
 
 #[tokio::test]
-async fn tools_list_exposes_only_code_and_index_codebase() {
+async fn tools_list_exposes_every_registered_tool_and_no_other() {
     let server = server_for(SessionContext::for_test(), Client::for_test("c", None));
     let mut host = Host::connect(server).await;
 
@@ -30,7 +31,10 @@ async fn tools_list_exposes_only_code_and_index_codebase() {
 
     assert_eq!(
         names,
-        BTreeSet::from(["code".to_string(), "index_codebase".to_string()])
+        TOOLS
+            .iter()
+            .map(|spec| spec.name.to_string())
+            .collect::<BTreeSet<_>>()
     );
 }
 

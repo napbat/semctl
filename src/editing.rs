@@ -2,8 +2,8 @@
 //!
 //! The server is plan-only. This module is the single filesystem mutation
 //! boundary: it re-authorizes the plan against the current codebase metadata,
-//! verifies the opaque checkout identity and every preimage hash, stages every
-//! postimage, then swaps the files with rollback backups. Preimages are retained
+//! verifies the opaque checkout identity, every preimage hash, and that the plan
+//! read the checkout as it is, stages every postimage, then swaps the files with rollback backups. Preimages are retained
 //! in semctl's private config directory for hash-guarded undo.
 
 use std::collections::HashSet;
@@ -20,7 +20,11 @@ use crate::client::{Client, api};
 
 mod formatter;
 mod paths;
+mod refusal;
+mod synced;
 mod transaction;
+
+pub(crate) use refusal::{Refusal, refusals};
 
 const PLAN_SCHEMA_VERSION: u32 = 1;
 const MAX_FILES: usize = 256;
@@ -93,11 +97,13 @@ impl PreparedFile {
 
 /// Apply one plan to the client's bound checkout. A formatter step is executed
 /// only when the caller explicitly approves it through `run_formatter`.
+/// `plan_file` is the file that the plan came from, if any.
 pub async fn apply(
     client: &Client,
     plan: &api::WorkspaceEditPlan,
     run_formatter: bool,
     watcher_active: bool,
+    plan_file: Option<&Path>,
 ) -> Result<ApplyOutcome> {
     validate_plan_contract(plan, run_formatter)?;
     let root = checkout_root(client)?;
@@ -118,6 +124,8 @@ pub async fn apply(
         formatter::format(&root, step, &mut prepared).await?;
         validate_server_context(client, &root, plan).await?;
     }
+    // The last step before the commit, so the least time stays unproven.
+    synced::ensure_synced(client, &root, plan, plan_file).await?;
     let plan = plan.clone();
     // Once commit starts, the blocking task owns the complete transaction. A
     // cancelled MCP request cannot interrupt it between filesystem replacements.
@@ -258,28 +266,11 @@ fn validate_plan_contract(plan: &api::WorkspaceEditPlan, run_formatter: bool) ->
         plan.schema_version
     );
     validate_plan_id(&plan.plan_id)?;
+    let refusals: Vec<String> = refusals(plan).iter().map(ToString::to_string).collect();
     ensure!(
-        plan.applicable,
+        refusals.is_empty(),
         "plan is not applicable: {}",
-        plan.refusal_reasons.join("; ")
-    );
-    ensure!(plan.graph_complete, "plan graph is partial");
-    ensure!(
-        plan.provider_generations_current,
-        "plan provider generations are stale"
-    );
-    ensure!(!plan.files.is_empty(), "plan contains no file edits");
-    ensure!(
-        plan.files.len() <= MAX_FILES,
-        "plan exceeds {MAX_FILES} files"
-    );
-    ensure!(
-        plan.files
-            .iter()
-            .map(|file| file.edits.len())
-            .sum::<usize>()
-            <= MAX_EDITS,
-        "plan exceeds {MAX_EDITS} edits"
+        refusals.join("; ")
     );
     if plan.formatter.is_some() && !run_formatter {
         bail!("plan includes a formatter step; explicit runFormatter approval is required");
@@ -305,11 +296,25 @@ async fn validate_server_context(
         .get(&format!("/v1/codebases/{}", plan.codebase_id))
         .await
         .context("refresh codebase state before apply")?;
+    let same_graph = u64::try_from(summary.graph_generation).ok() == Some(plan.graph_generation);
+    if same_graph && summary.graph_fresh {
+        return Ok(());
+    }
+    // The codebase reports the graph of its canonical copy only. The plan of
+    // another copy cannot be compared with it, and stands on its preimages.
+    let copies: Vec<api::CodebaseVersionSummary> = client
+        .get(&format!("/v1/codebases/{}/versions", plan.codebase_id))
+        .await
+        .context("read the indexed copies before apply")?;
+    let canonical = copies
+        .iter()
+        .find(|copy| copy.source_id == plan.source_identity)
+        .is_none_or(|copy| copy.is_canonical);
     ensure!(
-        u64::try_from(summary.graph_generation).ok() == Some(plan.graph_generation),
+        !canonical || same_graph,
         "the server graph advanced after this plan was created"
     );
-    ensure!(summary.graph_fresh, "the server graph is no longer fresh");
+    ensure!(!canonical, "the server graph is no longer fresh");
     Ok(())
 }
 

@@ -1,5 +1,4 @@
-//! The routing instructions and manual for the `code` and `index_codebase`
-//! MCP surface.
+//! The routing instructions and manual of the MCP surface.
 
 use std::fmt::Write;
 
@@ -24,7 +23,8 @@ pub(crate) fn instructions(preload: Option<Preload>) -> String {
     let mut out = String::from(
         "semctx indexes this repository (repository-relative paths). `code` returns \
          compiler-resolved declarations, callers, impls, references, call paths, outlines, \
-         and semantic search from one batched TypeScript/JavaScript program.",
+         and semantic search from one batched TypeScript/JavaScript program. `refactor` renames \
+         a declaration with every reference to it, or deletes one that nothing uses.",
     );
     let preloaded: Vec<String> = TOOLS
         .iter()
@@ -36,8 +36,9 @@ pub(crate) fn instructions(preload: Option<Preload>) -> String {
     {
         write!(
             out,
-            "\n{preloaded} is loaded with the session. Load `index_codebase` through {loader} \
-             only after the user agrees to index an unindexed repository."
+            "\n{preloaded} is loaded with the session. Load `refactor` through {loader} when you \
+             need it, and `index_codebase` only after the user agrees to index an unindexed \
+             repository."
         )
         .expect("writing to a String cannot fail");
     }
@@ -55,6 +56,7 @@ pub(crate) fn manual(include_tool_schemas: bool) -> String {
     out.push_str(
         "\n\n## Tool arguments\n\n\
          - `code` arguments: `{\"js\": \"<program>\", \"budget\"?: number, \"codebase\"?: string}` (the required key is `js`).\n\
+         - `refactor` arguments: `{\"change\": {\"op\": \"rename\", \"target\": string, \"to\": string} | {\"op\": \"delete\", \"target\": string} | {\"op\": \"undo\", \"id\": string}, \"codebase\"?: string}`.\n\
          - `index_codebase` arguments: `{\"path\"?: string}`.\n",
     );
     if let Some(code) = super::registry::spec("code") {

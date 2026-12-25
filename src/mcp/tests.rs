@@ -12,14 +12,17 @@ use std::time::Duration;
 
 use super::freshness::{Freshness, IndexState, ServerFreshness};
 use super::readiness::wait_for_gates;
-use super::tool_types::CodeArgs;
+use super::test_host::{Host, text_of};
+use super::tool_types::RefactorArgs;
 use super::{
     CallBudget, InitialIndexGate, McpServer, client, initial_gate_for_path, ready_for_codebases,
     registry,
 };
+use crate::client::stub::{Reply, Stub};
 use crate::engine::coordinator::{CheckoutCoordinator, IdleReconciler};
 use crate::session::SessionContext;
 use crate::{codebase::selector::is_path_like as selector_is_path_like, engine::Engine};
+use serde_json::json;
 
 /// An MCP server for one throwaway session.
 ///
@@ -199,7 +202,7 @@ async fn a_second_sessions_startup_bind_does_not_wait_for_another_first_index() 
     assert!(
         tokio::time::timeout(
             Duration::from_millis(50),
-            second.bound("code", &CallBudget::unbounded()),
+            second.client_for("code", None, &CallBudget::unbounded()),
         )
         .await
         .is_err(),
@@ -579,14 +582,114 @@ async fn first_index_gate_propagates_failure() {
     assert_eq!(gate.wait().await, Err("embedding failed".into()));
 }
 
+/// `repo.status()` reads no index, so it is the one lookup that answers during
+/// a first index.
+#[tokio::test]
+async fn a_status_program_answers_during_a_first_index_and_another_lookup_does_not() {
+    let stub = Stub::routes(vec![
+        (
+            "GET /v1/codebases/c/versions",
+            Reply::ok(r#"[{"id":"v-mine","sourceId":"mine","files":2,"published":false}]"#),
+        ),
+        (
+            "GET /v1/codebases/c/stats?versionId=v-mine",
+            Reply::ok(
+                r#"{"embeddedFiles":0,"skippedFiles":0,"failedFiles":0,"pendingFiles":2,"indexedBytes":0,"activeJob":{}}"#,
+            ),
+        ),
+        (
+            "GET /v1/codebases/c",
+            Reply::ok(r#"{"id":"c","slug":"c"}"#),
+        ),
+    ])
+    .await;
+    let root = PathBuf::from("first-index-checkout");
+    let client = client::Client::for_test_server(&stub.url)
+        .with_codebase("c".into())
+        .with_test_checkout(root.clone(), "mine");
+    let mut context = SessionContext::for_test();
+    // The wait for the gate ends before the deadline of the call.
+    context.tool_deadline = Duration::from_secs(1);
+    let server = McpServer::with_parts(
+        context,
+        client.clone(),
+        root.clone(),
+        true,
+        Engine::for_test(Arc::new(IdleReconciler)),
+    );
+    let gate = server
+        .watch_first_once(client.clone(), root)
+        .await
+        .expect("claim the first index");
+    gate.register_codebase("c".into()).await;
+    *server.shared.bound.lock().await = Some(client);
+    let mut host = Host::connect(server).await;
+
+    let status = host.call_tool("code", json!({"js": "repo.status()"})).await;
+    let text = text_of(&status);
+    assert_ne!(status["isError"], true, "{text}");
+    assert!(text.contains("\"pending_files\": 2"), "{text}");
+    assert!(text.contains("\"sync\": {"), "{text}");
+
+    let search = host
+        .call_tool("code", json!({"js": "repo.status(); find(\"alpha\")"}))
+        .await;
+    let text = text_of(&search);
+    assert_eq!(search["isError"], true, "{text}");
+    assert!(text.contains("first index"), "{text}");
+}
+
 #[test]
 fn every_codebase_scoped_argument_schema_has_the_selector() {
-    let schema = rmcp::schemars::schema_for!(CodeArgs);
-    let json = serde_json::to_value(schema).expect("schema serializes");
-    assert!(
-        json.pointer("/properties/codebase").is_some(),
-        "CodeArgs is missing the optional codebase selector"
-    );
+    for tool in super::tools::router().list_all() {
+        if tool.name == "index_codebase" {
+            continue;
+        }
+        assert!(
+            tool.input_schema["properties"].get("codebase").is_some(),
+            "{} is missing the optional codebase selector",
+            tool.name
+        );
+    }
+}
+
+/// A host sends the schema to a model API. Those refuse `oneOf` at the root and
+/// can refuse a reference.
+#[test]
+fn the_refactor_schema_is_one_tagged_change_without_references() {
+    let tool = super::tools::router()
+        .list_all()
+        .into_iter()
+        .find(|tool| tool.name == "refactor")
+        .expect("the refactor tool");
+    let schema = serde_json::to_value(&tool.input_schema).expect("the schema serializes");
+    assert_eq!(schema["type"], "object", "{schema:#}");
+    assert!(!schema.to_string().contains("$ref"), "{schema:#}");
+    let changes = schema["properties"]["change"]["oneOf"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no tagged change: {schema:#}"));
+    let ops: Vec<&str> = changes
+        .iter()
+        .map(|change| change["properties"]["op"]["const"].as_str().unwrap())
+        .collect();
+    assert_eq!(ops, ["rename", "delete", "undo"]);
+
+    for (change, accepted) in [
+        (json!({"op": "rename", "target": "a::B", "to": "C"}), true),
+        (
+            json!({"op": "delete", "target": "a::B", "allow_uncertain": true}),
+            true,
+        ),
+        (json!({"op": "undo", "id": "x"}), true),
+        (
+            json!({"op": "delete", "target": "a::B", "force": true}),
+            false,
+        ),
+        (json!({"op": "rename", "target": "a::B"}), false),
+    ] {
+        let args = serde_json::from_value::<RefactorArgs>(json!({"change": change}));
+        assert_eq!(args.is_ok(), accepted, "{change}: {args:?}");
+    }
 }
 
 /// Registered tool names, straight from the router the MCP host sees.
@@ -636,7 +739,7 @@ fn phantom_tools(text: &str, tools: &[String]) -> Vec<String> {
     // Parameters, arg values, and job states the steering prose legitimately
     // backticks. Extend this list when adding prose, not when adding tools.
     const ALLOWED_NON_TOOLS: &[&str] = &[
-        "codebase", "path", "js", "budget", "default", "complete", "semctl", "symbol",
+        "codebase", "path", "js", "budget", "default", "complete", "semctl", "symbol", "plan",
     ];
     let is_registered_tool = |t: &str| -> bool {
         tools.iter().any(|n| n == t) || crate::commands::hook::event::names_semctx_tool(t)
@@ -696,6 +799,10 @@ fn every_tool_has_explicit_safety_annotations() {
             }
             registry::ToolEffect::ReadOnly => {
                 assert_eq!(annotations.read_only_hint, Some(true));
+            }
+            registry::ToolEffect::Write => {
+                assert_eq!(annotations.read_only_hint, Some(false));
+                assert_eq!(annotations.destructive_hint, Some(true));
             }
         }
     }

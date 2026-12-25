@@ -7,6 +7,7 @@ use crate::client::Client;
 use crate::client::stub::{Reply, Stub};
 use crate::code::backend::CodeBackend;
 use crate::code::model::{BatchQuery, LookupKey, SymbolSearchSpec};
+use crate::query::ToolError;
 
 #[test]
 fn extract_sig_skips_doc_comments_and_refines_block_kind() {
@@ -541,4 +542,173 @@ async fn impls_refs_callees_and_large_type_lists_avoid_redundant_graph_fanout() 
         out.text
     );
     assert!(out.text.contains("crate::work"), "{}", out.text);
+}
+
+const FULL_STATS: &str = r#"{"embeddedFiles":40,"skippedFiles":2,"failedFiles":1,"pendingFiles":0,"indexedBytes":8192,"activeJob":null}"#;
+const CANONICAL_SUMMARY: &str = r#"{"id":"c","slug":"c","revision":"old","graphGeneration":3,"graphMaterializedGeneration":2,"graphFresh":false}"#;
+const TWO_COPIES: &str = r#"[{"id":"v-main","sourceId":"server","isCanonical":true,"revision":"old","files":9,"published":true},{"id":"v-mine","sourceId":"mine","isCanonical":false,"revision":"new","files":43,"published":true}]"#;
+
+fn checkout_backend(stub: &Stub) -> LiveRestBackend<'static> {
+    let client = Client::for_test_server(&stub.url)
+        .with_codebase("c".into())
+        .with_test_checkout("status-checkout".into(), "mine");
+    LiveRestBackend::new(client, "c".into())
+}
+
+fn only(key: LookupKey) -> BatchQuery {
+    BatchQuery {
+        lookups: BTreeSet::from([key]),
+        ..BatchQuery::default()
+    }
+}
+
+#[tokio::test]
+async fn the_status_describes_the_copy_of_this_checkout() {
+    let stub = Stub::routes(vec![
+        ("GET /v1/codebases/c/versions", Reply::ok(TWO_COPIES)),
+        (
+            "GET /v1/codebases/c/stats?versionId=v-mine",
+            Reply::ok(FULL_STATS),
+        ),
+        ("GET /v1/codebases/c", Reply::ok(CANONICAL_SUMMARY)),
+    ])
+    .await;
+    let response = checkout_backend(&stub)
+        .fetch_batch(only(LookupKey::Status))
+        .await
+        .expect("the status answers");
+    let status = response.status.expect("status");
+    assert_eq!(status.copy.as_deref(), Some("v-mine"));
+    assert_eq!(status.revision.as_deref(), Some("new"));
+    assert!(status.graph_fresh);
+    assert_eq!(status.graph_generation, None, "it is of the other copy");
+    assert_eq!((status.embedded_files, status.failed_files), (40, 1));
+    assert_eq!(status.sync, None, "no coordinator serves the checkout");
+}
+
+#[tokio::test]
+async fn a_status_without_file_counts_or_copies_is_an_error() {
+    for missing in ["stats", "versions"] {
+        let mut routes = vec![("GET /v1/codebases/c", Reply::ok(CANONICAL_SUMMARY))];
+        let broken = Reply::gateway("500 Internal Server Error");
+        let (stats, versions) = if missing == "stats" {
+            (broken, Reply::ok(TWO_COPIES))
+        } else {
+            (Reply::ok(FULL_STATS), broken)
+        };
+        routes.insert(0, ("GET /v1/codebases/c/stats", stats));
+        routes.insert(0, ("GET /v1/codebases/c/versions", versions));
+        let stub = Stub::routes(routes).await;
+        let result = checkout_backend(&stub)
+            .fetch_batch(only(LookupKey::Status))
+            .await;
+        assert!(result.is_err(), "{missing}: {result:?}");
+    }
+}
+
+fn plan_json(applicable: bool) -> String {
+    let (files, refusals, sites) = if applicable {
+        (
+            r#"[{"path":"src/a.rs","preimageHash":"p","edits":[{"start":0,"end":1,"replacement":""}],"expectedPostimageHash":"q"}]"#,
+            "[]",
+            "[]",
+        )
+    } else {
+        (
+            "[]",
+            r#"["uncertain_references: a site is not bound"]"#,
+            r#"[{"path":"src/a.rs","category":"unresolved","reason":"dynamic","range":{"start":{"line":2,"column":3,"columnUtf16":3,"byte":9},"end":{"line":2,"column":5,"columnUtf16":5,"byte":11}}}]"#,
+        )
+    };
+    format!(
+        r#"{{"schemaVersion":1,"planId":"x","operation":"o","codebaseId":"c","graphGeneration":1,"sourceIdentity":"mine","graphComplete":true,"providerGenerationsCurrent":true,"dependentCodebases":[],"applicable":{applicable},"confidence":"high","files":{files},"warnings":[],"refusalReasons":{refusals},"unresolvedSites":{sites},"uncertainSites":[],"formatter":null,"renderedDiff":""}}"#
+    )
+}
+
+async fn run_plans(stub: &Stub, js: &str) -> Result<crate::code::model::CodeOutput, ToolError> {
+    let temp = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir(temp.path().join("src")).expect("mkdir");
+    std::fs::write(temp.path().join("src/a.rs"), "fn a() {}\n  b();\n").expect("write a.rs");
+    crate::code::run_code(
+        temp.path().to_path_buf(),
+        &checkout_backend(stub),
+        crate::code::model::CodeRequest::new(js.to_owned(), None),
+        Vec::new(),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_filter_plans_every_target_in_one_batch_and_reads_a_refusal() {
+    let definition = r#"[{"domainId":"code","id":"1","score":1.0,"path":"src/a.rs","snippetLineStart":1,"snippetLineEnd":1,"symbol":"a","qualifiedSymbol":"crate::a","kind":"block","snippet":"fn a() {}"}]"#;
+    let stub = Stub::routes(vec![
+        (
+            "POST /v1/codebases/c/edits/safe-delete",
+            Reply::ok(&plan_json(true)),
+        ),
+        (
+            "POST /v1/codebases/c/edits/rename",
+            Reply::ok(&plan_json(false)),
+        ),
+        (
+            "GET /v1/codebases/c/graph/definitions",
+            Reply::ok(definition),
+        ),
+        ("GET /v1/codebases/c/graph/references", Reply::ok("[]")),
+        ("GET /v1/codebases/c/graph/who-calls", Reply::ok("[]")),
+    ])
+    .await;
+
+    let batch = run_plans(
+        &stub,
+        r#"["m::a", "m::b", "m::c"].filter(t => plan.delete(t).applicable).join("+")"#,
+    )
+    .await
+    .expect("the filter runs");
+    assert!(batch.text.contains("m::a+m::b+m::c"), "{}", batch.text);
+    assert_eq!((batch.metrics.rounds, batch.metrics.lookups), (1, 3));
+
+    let out = run_plans(
+        &stub,
+        r#"
+find("a").filter(p => plan.delete(p).applicable).length;
+const refused = plan.rename("crate::a", "z", { includeComments: true });
+refused;
+refused.uncertain.lines();
+plan.rename([], "z").refusals[0].code;
+plan.delete("crate::a", { force: true });
+"#,
+    )
+    .await
+    .expect("a refusal is an answer");
+    for part in [
+        "= 1",
+        "applicable: false",
+        "refused: uncertain_references: a site is not bound",
+        "uncertain: src/a.rs:2  unresolved: dynamic",
+        "b();",
+        "not_one_target",
+        "unknown field `force`",
+    ] {
+        assert!(out.text.contains(part), "missing {part:?}: {}", out.text);
+    }
+}
+
+#[tokio::test]
+async fn too_many_plans_fail_without_a_request_and_a_failed_request_is_an_error() {
+    let stub = Stub::serve(vec![Reply::gateway("500 Internal Server Error")]).await;
+    let out = run_plans(
+        &stub,
+        r"Array.from({ length: 17 }, (_, i) => plan.delete(`m::f${i}`).applicable)",
+    )
+    .await
+    .expect("the bound is an error of the program");
+    assert!(
+        out.text.contains("one program can ask for 16 plans"),
+        "{}",
+        out.text
+    );
+    assert_eq!(stub.requests(), 0);
+
+    assert!(run_plans(&stub, r#"plan.delete("m::f")"#).await.is_err());
 }

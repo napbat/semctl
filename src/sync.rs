@@ -90,6 +90,14 @@ pub(crate) enum ManifestPost {
     WhenChanged,
 }
 
+/// The manifest that a sync of `dir` would send now.
+pub(crate) async fn local_manifest(dir: &Path) -> Result<Vec<api::ManifestEntry>> {
+    let dir = crate::codebase::working_copy_root(dir).await;
+    let source_id = crate::codebase::checkout_source_id(&dir).context("identify local checkout")?;
+    let scanned = scan::run(dir, source_id, &SyncCache::persistent()).await?;
+    Ok(scanned.manifest)
+}
+
 /// What [`sync_with_progress`] queued, for the caller to report on.
 pub struct SyncOutcome {
     pub codebase_id: String,
