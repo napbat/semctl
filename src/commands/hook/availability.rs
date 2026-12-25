@@ -82,14 +82,19 @@ async fn probe(cli: &Cli, cwd: &str) -> bool {
     let Ok(cl) = client::from_cli(cli) else {
         return false;
     };
-    let Some(dir) = super::checkout::working_dir(cwd) else {
-        return false;
-    };
-    let Some((id, _)) = crate::config::load()
-        .ok()
-        .and_then(|c| c.cached_codebase_for(&dir))
-    else {
-        return false; // no cached id → don't resolve via git; stay silent
+    let id = if let Some(pinned) = cl.codebase_raw() {
+        pinned.to_owned()
+    } else {
+        let Some(dir) = super::checkout::working_dir(cwd) else {
+            return false;
+        };
+        let Some((id, _)) = crate::config::load()
+            .ok()
+            .and_then(|c| c.cached_codebase_for(&dir))
+        else {
+            return false; // no cached id → don't resolve via git; stay silent
+        };
+        id
     };
     matches!(
         cl.get_opt::<api::CodebaseSummary>(&format!("/v1/codebases/{id}"))

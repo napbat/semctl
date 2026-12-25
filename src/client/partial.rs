@@ -41,6 +41,12 @@ impl PartialAnswer {
         graph.into_iter().chain(copy)
     }
 
+    /// Parse partial answers from HTTP headers in unit tests.
+    #[cfg(test)]
+    pub(crate) fn from_test_headers(headers: &HeaderMap) -> Vec<Self> {
+        Self::from_headers(headers).collect()
+    }
+
     /// Whether the copy of the checkout did not answer, so the progress of
     /// its local sync helps the user.
     pub(crate) fn needs_local_sync(&self) -> bool {

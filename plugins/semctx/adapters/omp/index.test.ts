@@ -1,6 +1,13 @@
 import { describe, expect, test } from "bun:test";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
+import {
+	CODE_TOOL_DESCRIPTION,
+	type CodeToolParams,
+	type CodeToolRunner,
+	parseCodeExecution,
+} from "./code-tool";
 import { createSemctlHookInvoker, type HookChild, type HookProcessRuntime } from "./hook-process";
 import {
 	createSemctxExtension,
@@ -44,8 +51,13 @@ const host: NativeHost = {
 	wrap: text => text.split("\n"),
 };
 
-function makeHarness(invoker: HookInvoker, tools = ["mcp__semctx_semctx_search_codebase"]) {
+function makeHarness(
+	invoker: HookInvoker,
+	tools = ["mcp__semctx_semctx_code"],
+	codeRunner?: CodeToolRunner,
+) {
 	const handlers = new Map<string, Handler[]>();
+	const registeredTools = new Map<string, Record<string, unknown>>();
 	const sent: Array<{
 		message: Record<string, unknown>;
 		options: Record<string, unknown> | undefined;
@@ -54,6 +66,9 @@ function makeHarness(invoker: HookInvoker, tools = ["mcp__semctx_semctx_search_c
 	const pi = {
 		getAllTools() {
 			return tools.map(name => ({ name }));
+		},
+		registerTool(definition: Record<string, unknown>) {
+			registeredTools.set(String(definition.name), definition);
 		},
 		setLabel(value: string) {
 			label = value;
@@ -74,7 +89,7 @@ function makeHarness(invoker: HookInvoker, tools = ["mcp__semctx_semctx_search_c
 		clearTimer: () => {},
 	};
 
-	createSemctxExtension(host, invoker)(pi);
+	createSemctxExtension(host, invoker, undefined, codeRunner)(pi);
 
 	const emit = async (event: string, payload: Record<string, unknown> = {}) => {
 		let result: unknown;
@@ -88,8 +103,10 @@ function makeHarness(invoker: HookInvoker, tools = ["mcp__semctx_semctx_search_c
 	return {
 		emit,
 		handlers,
+		registeredTools,
 		sent,
 		label,
+		ctx,
 		setTools(names: string[]) {
 			tools = names;
 		},
@@ -100,23 +117,107 @@ function makeHarness(invoker: HookInvoker, tools = ["mcp__semctx_semctx_search_c
 }
 
 describe("semctx OMP extension", () => {
+	test("registers the native code tool and runs it against the session cwd", async () => {
+		const runs: Array<{ params: CodeToolParams; cwd: string }> = [];
+		const runner: CodeToolRunner = {
+			async run(params, cwd) {
+				runs.push({ params, cwd });
+				return { text: "src/lib.rs\n1: fn run()", isError: false };
+			},
+		};
+		const harness = makeHarness(new FakeInvoker(() => undefined), ["code"], runner);
+		const tool = harness.registeredTools.get("code");
+		expect(tool).toBeDefined();
+		expect(tool?.name).toBe("code");
+		expect(tool?.approval).toBe("read");
+		expect(tool?.loadMode).toBe("essential");
+		expect(String(tool?.description)).toContain("find(...q: (string | RegExp | Places)[]): Places");
+		const docPath = path.resolve(import.meta.dir, "../../../../src/mcp/docs/tools/code.md");
+		expect(CODE_TOOL_DESCRIPTION.trim()).toBe(fs.readFileSync(docPath, "utf8").trim());
+
+		const execute = tool?.execute as (
+			id: string,
+			params: CodeToolParams,
+			signal: AbortSignal | undefined,
+			onUpdate: unknown,
+			ctx: TestContext,
+		) => Promise<{ content: Array<{ type: string; text: string }>; details: Record<string, unknown> }>;
+		const result = await execute("call-1", { js: "find(\"run\")", budget: 1500 }, undefined, undefined, harness.ctx);
+		expect(runs).toEqual([{ params: { js: "find(\"run\")", budget: 1500 }, cwd: "/repo" }]);
+		expect(result.content).toEqual([{ type: "text", text: "src/lib.rs\n1: fn run()" }]);
+		expect(result.details).toEqual({});
+	});
+
+	test("parses structured semctl code --json output into text notes and MCP-equivalent details", () => {
+		const parsed = parseCodeExecution(
+			JSON.stringify({
+				text: "## run — 1 (partial graph)\n1: fn run()\n",
+				warnings: ["partial graph: providers loading"],
+				freshness: {
+					state: "current",
+					indexedRevision: "abc123",
+					graphFresh: false,
+				},
+				complete: false,
+				update_note: "(semctl update available: v0.6.0)",
+				metrics: { rounds: 1, lookups: 2, wire_bytes: 512, js_ms: 4, total_ms: 18 },
+			}),
+		);
+		expect(parsed.isError).toBe(false);
+		expect(parsed.text).toBe(
+			[
+				"## run — 1 (partial graph)",
+				"1: fn run()",
+				"(semctl update available: v0.6.0)",
+				"note: partial graph: providers loading",
+				"(index freshness: the code graph lags the indexed files — graph results may be stale)",
+			].join("\n"),
+		);
+		expect(parsed.details).toEqual({
+			semctlWarnings: ["partial graph: providers loading"],
+			semctlFreshness: {
+				state: "current",
+				indexedRevision: "abc123",
+				graphFresh: false,
+				complete: false,
+			},
+			metrics: { rounds: 1, lookups: 2, wire_bytes: 512, js_ms: 4, total_ms: 18 },
+		});
+
+		const current = parseCodeExecution(
+			JSON.stringify({
+				text: "1: fn ok()\n",
+				freshness: { state: "current", indexedRevision: "rev-2", graphFresh: true },
+				complete: true,
+			}),
+		);
+		expect(current.text).toBe("1: fn ok()");
+		expect(current.details).toEqual({
+			semctlFreshness: {
+				state: "current",
+				indexedRevision: "rev-2",
+				graphFresh: true,
+				complete: true,
+			},
+		});
+
+		const plain = parseCodeExecution("plain fallback text\n");
+		expect(plain).toEqual({ text: "plain fallback text", isError: false });
+	});
+
 	test("states on each event how the session calls the mounted tools", async () => {
 		const invoker = new FakeInvoker(input => JSON.stringify(input.tools));
 		const harness = makeHarness(invoker);
-		const mounted = (prefix: string, count: number) => [
-			`${prefix}search_codebase`,
-			...Array.from({ length: count - 1 }, (_, index) => `${prefix}tool_${index}`),
-		];
 		const marketplace = "mcp__semctx_semctx_";
 		const linked = "mcp__semctx_";
 		for (const [tools, expected] of [
-			[mounted(linked, 1), { mounted: true, prefix: linked }],
-			[mounted(marketplace, 12), { mounted: true, prefix: marketplace }],
-			[mounted(marketplace, 13), { mounted: true, prefix: "mcp-semctx_semctx ", shell: true }],
-			[mounted(linked, 13), { mounted: true, prefix: "mcp-semctx ", shell: true }],
-			[[...mounted(marketplace, 40), ...mounted(linked, 1)], { mounted: true, prefix: linked }],
+			[["code"], { mounted: true, prefix: "" }],
+			[["code", `${marketplace}code`], { mounted: true, prefix: "" }],
+			[[`${linked}code`, `${linked}index_codebase`], { mounted: true, prefix: linked }],
+			[[`${marketplace}code`, `${marketplace}index_codebase`], { mounted: true, prefix: marketplace }],
+			[[`${marketplace}code`, `${linked}code`], { mounted: true, prefix: linked }],
 			[[], { mounted: false }],
-			[["mcp__other_search_codebase"], { mounted: false }],
+			[["mcp__other_code"], { mounted: false }],
 		] as const) {
 			harness.setTools([...tools]);
 			await harness.emit("session_start");
@@ -127,16 +228,20 @@ describe("semctx OMP extension", () => {
 		}
 	});
 
-	test("forwards native and marketplace MCP calls for compliance without renaming them", async () => {
+	test("forwards native code and MCP calls for compliance", async () => {
 		const invoker = new FakeInvoker(() => undefined);
-		const harness = makeHarness(invoker, ["mcp__semctx_search_codebase"]);
-		for (const toolName of ["mcp__semctx_current_context", "mcp__semctx_semctx_current_context"]) {
-			await harness.emit("tool_call", { toolName, input: {} });
+		const harness = makeHarness(invoker, ["mcp__semctx_code"]);
+		for (const [toolName, expectedName] of [
+			["code", "mcp__semctx_code"],
+			["mcp__semctx_code", "mcp__semctx_code"],
+			["mcp__semctx_semctx_code", "mcp__semctx_semctx_code"],
+		] as const) {
+			await harness.emit("tool_call", { toolName, input: { js: "find(\"x\")" } });
 			expect(invoker.calls.at(-1)?.input).toMatchObject({
 				hook_event_name: "PreToolUse",
 				tools: { mounted: true, prefix: "mcp__semctx_" },
-				tool_name: toolName,
-				tool_input: {},
+				tool_name: expectedName,
+				tool_input: { js: "find(\"x\")" },
 			});
 		}
 	});
@@ -182,7 +287,7 @@ describe("semctx OMP extension", () => {
 	test("injects prompt candidates and returns passive tool context", async () => {
 		const responses: Record<string, string> = {
 			UserPromptSubmit: "candidate hits",
-			PreToolUse: "prefer `mcp__semctx_semctx_search_codebase`",
+			PreToolUse: "prefer `code`",
 		};
 		const invoker = new FakeInvoker(input => responses[input.hook_event_name]);
 		const harness = makeHarness(invoker);
@@ -206,7 +311,7 @@ describe("semctx OMP extension", () => {
 			input: { pattern: "authenticate" },
 		});
 		expect(toolResult).toEqual({
-			additionalContext: "prefer `mcp__semctx_semctx_search_codebase`",
+			additionalContext: "prefer `code`",
 		});
 		const toolCall = invoker.calls[1].input;
 		expect(toolCall).toMatchObject({
@@ -269,16 +374,16 @@ describe("semctx OMP extension", () => {
 			).toBeUndefined();
 			expect(invoker.calls.at(-1)?.input.tool_name).toBe(expected);
 		}
-		const semctxTool = "mcp__semctx_semctx_search_codebase";
+		const semctxTool = "mcp__semctx_semctx_code";
 		await harness.emit("tool_call", {
 			toolCallId: "semctx",
 			toolName: semctxTool,
-			input: { query: "authentication" },
+			input: { js: "find(\"authentication\")" },
 		});
 		expect(invoker.calls.at(-1)?.input).toMatchObject({
 			hook_event_name: "PreToolUse",
 			tool_name: semctxTool,
-			tool_input: { query: "authentication" },
+			tool_input: { js: "find(\"authentication\")" },
 		});
 
 		const callsBeforeRead = invoker.calls.length;

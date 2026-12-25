@@ -17,9 +17,8 @@ use std::{path::PathBuf, time::Duration};
 use anyhow::{Context, Result, ensure};
 
 use crate::cli::{Cli, Command, values};
-use crate::config::McpToolConfig;
+use crate::commands::code::{FIXTURE_ENV, SIMULATE_RTT_ENV};
 use crate::ipc::handshake::{SessionRequest, Token};
-use crate::mcp::profile::McpToolFlags;
 
 pub(crate) use credentials::{CredentialScope, CredentialSource, EnvToken};
 
@@ -57,9 +56,9 @@ const UPDATE_CHECK_VAR: &str = "SEMCTX_MCP_UPDATE_CHECK";
 /// spawns, and a daemon that still finds one warns that it is ignored.
 ///
 /// `SEMCTX_SERVER`, `SEMCTX_TENANT`, and `SEMCTX_CODEBASE` are declared as
-/// clap fallbacks on the global flags in [`crate::cli`]; the other three are
-/// read in this module.
-pub(crate) const PER_SESSION_VARS: [&str; 7] = [
+/// clap fallbacks on the global flags in [`crate::cli`]; the others are read
+/// in this module.
+pub(crate) const PER_SESSION_VARS: [&str; 9] = [
     credentials::TOKEN_VAR,
     "SEMCTX_SERVER",
     "SEMCTX_TENANT",
@@ -67,6 +66,8 @@ pub(crate) const PER_SESSION_VARS: [&str; 7] = [
     RESYNC_SECS_VAR,
     TOOL_DEADLINE_VAR,
     UPDATE_CHECK_VAR,
+    FIXTURE_ENV,
+    SIMULATE_RTT_ENV,
 ];
 
 /// Validated invocation context for one session.
@@ -84,22 +85,22 @@ pub(crate) struct SessionContext {
     pub(crate) server: Option<String>,
     /// Active tenant override (`--tenant` / `SEMCTX_TENANT`).
     pub(crate) tenant: Option<String>,
-    /// Codebase pinned up front (`--codebase` / `SEMCTX_CODEBASE`).
+    /// Codebase pin up front (`--codebase` / `SEMCTX_CODEBASE`).
     pub(crate) codebase: Option<String>,
     /// How this session authorizes its requests.
     pub(crate) credentials: CredentialSource,
     /// Periodic re-sync interval in seconds. `None` means the indexing default.
     pub(crate) resync_secs: Option<u64>,
-    /// How long one read-only tool call may take. A call that has no answer by
-    /// then ends with a failure the caller can act on. Edit tools have no
-    /// deadline.
+    /// How long one tool call may take. A call that has no answer by then ends
+    /// with a failure the caller can act on.
     pub(crate) tool_deadline: Duration,
     /// Whether this session wants the startup update check.
     pub(crate) update_check: bool,
-    /// The `semctl mcp --profile` and `--tools` flags.
-    pub(crate) tool_flags: McpToolFlags,
-    /// Where the session reads the `[mcp]` table of `config.toml`.
-    pub(crate) tool_config: ToolConfigSource,
+    /// Optional offline JSON graph fixture path (`SEMCTX_CODE_FIXTURE`).
+    pub(crate) code_fixture: Option<PathBuf>,
+    /// Optional simulated round-trip delay for offline fixture runs
+    /// (`SEMCTX_CODE_SIMULATE_RTT_MS`).
+    pub(crate) code_simulate_rtt: Duration,
 }
 
 /// One reading of the per-session environment variables.
@@ -111,6 +112,8 @@ struct Environment {
     resync_secs: Option<String>,
     tool_deadline_secs: Option<String>,
     update_check: Option<String>,
+    code_fixture: Option<String>,
+    code_simulate_rtt_ms: Option<String>,
 }
 
 impl SessionContext {
@@ -128,6 +131,8 @@ impl SessionContext {
             resync_secs: std::env::var(RESYNC_SECS_VAR).ok(),
             tool_deadline_secs: std::env::var(TOOL_DEADLINE_VAR).ok(),
             update_check: std::env::var(UPDATE_CHECK_VAR).ok(),
+            code_fixture: std::env::var(FIXTURE_ENV).ok(),
+            code_simulate_rtt_ms: std::env::var(SIMULATE_RTT_ENV).ok(),
         };
         Ok(Self::build(cwd, cli, environment))
     }
@@ -145,6 +150,10 @@ impl SessionContext {
             "session working directory {} is not absolute",
             request.cwd.display()
         );
+        let code_fixture = request
+            .code_fixture
+            .filter(|path| !path.as_os_str().is_empty())
+            .map(|path| resolve_fixture_path(&request.cwd, path));
         Ok(Self {
             cwd: request.cwd,
             // External data: the same rules as the flags of this process.
@@ -158,9 +167,23 @@ impl SessionContext {
             resync_secs: clamp_resync_secs(request.resync_secs),
             tool_deadline: tool_deadline_from_secs(request.tool_deadline_secs),
             update_check: request.update_check,
-            tool_flags: request.tool_flags,
-            tool_config: ToolConfigSource::ConfigFile,
+            code_fixture,
+            code_simulate_rtt: Duration::from_millis(request.code_simulate_rtt_ms),
         })
+    }
+
+    /// Apply `semctl code` CLI flag overrides when `CodeArgs` was already
+    /// moved out of [`Cli`] by the command dispatcher.
+    pub(crate) fn with_code_args(
+        mut self,
+        fixture: Option<&std::path::Path>,
+        simulate_rtt_ms: u64,
+    ) -> Self {
+        if let Some(path) = fixture.filter(|path| !path.as_os_str().is_empty()) {
+            self.code_fixture = Some(resolve_fixture_path(&self.cwd, path.to_path_buf()));
+        }
+        self.code_simulate_rtt = Duration::from_millis(simulate_rtt_ms);
+        self
     }
 
     /// A context for tests that never act on its fields. The working directory
@@ -177,13 +200,8 @@ impl SessionContext {
             resync_secs: None,
             tool_deadline: Duration::from_secs(DEFAULT_TOOL_DEADLINE_SECS),
             update_check: false,
-            tool_flags: McpToolFlags::default(),
-            // A test session serves every tool unless the test selects a
-            // profile itself.
-            tool_config: ToolConfigSource::Fixed(McpToolConfig {
-                profile: Some("full".into()),
-                tools: None,
-            }),
+            code_fixture: None,
+            code_simulate_rtt: Duration::ZERO,
         }
     }
 
@@ -193,6 +211,21 @@ impl SessionContext {
     /// `cwd` must be absolute. The callers that obtain it — the process reader
     /// above, and later the attach handshake — own that check.
     fn build(cwd: PathBuf, cli: &Cli, environment: Environment) -> Self {
+        let (cli_fixture, cli_rtt_ms) = match &cli.command {
+            Command::Code(args) => (args.fixture.clone(), Some(args.simulate_rtt_ms)),
+            _ => (None, None),
+        };
+        let code_fixture = cli_fixture
+            .filter(|path| !path.as_os_str().is_empty())
+            .or_else(|| present(environment.code_fixture).map(PathBuf::from))
+            .map(|path| resolve_fixture_path(&cwd, path));
+        let code_simulate_rtt_ms = cli_rtt_ms.unwrap_or_else(|| {
+            environment
+                .code_simulate_rtt_ms
+                .as_deref()
+                .and_then(|value| value.trim().parse().ok())
+                .unwrap_or(0)
+        });
         Self {
             cwd,
             // clap already folded `SEMCTX_SERVER`, `SEMCTX_TENANT`, and
@@ -208,19 +241,9 @@ impl SessionContext {
                 environment.tool_deadline_secs.as_deref(),
             )),
             update_check: update_check_enabled(environment.update_check.as_deref()),
-            tool_flags: match &cli.command {
-                Command::Mcp(flags) => flags.clone(),
-                _ => McpToolFlags::default(),
-            },
-            tool_config: ToolConfigSource::ConfigFile,
+            code_fixture,
+            code_simulate_rtt: Duration::from_millis(code_simulate_rtt_ms),
         }
-    }
-
-    /// This context with the tool flags of `semctl mcp`. The command runner
-    /// takes the flags out of the command line before the session starts.
-    pub(crate) fn with_tool_flags(mut self, flags: McpToolFlags) -> Self {
-        self.tool_flags = flags;
-        self
     }
 }
 
@@ -248,34 +271,9 @@ impl SessionRequest {
             resync_secs: context.resync_secs,
             tool_deadline_secs: Some(context.tool_deadline.as_secs()),
             update_check: context.update_check,
-            tool_flags: context.tool_flags.clone(),
-        }
-    }
-}
-
-/// Where a session reads the `[mcp]` table of `config.toml`.
-#[derive(Debug, Clone)]
-pub(crate) enum ToolConfigSource {
-    /// The config file of this configuration directory. The daemon shares
-    /// that directory with its clients, so a session reads the same file
-    /// whether it runs in a daemon or alone.
-    ConfigFile,
-    /// A fixed table, so that a test never reads the config file of the
-    /// person who runs it.
-    #[cfg(test)]
-    Fixed(McpToolConfig),
-}
-
-impl ToolConfigSource {
-    /// Read the `[mcp]` table. The file read runs on a blocking thread.
-    pub(crate) async fn load(&self) -> Result<McpToolConfig> {
-        match self {
-            Self::ConfigFile => tokio::task::spawn_blocking(crate::config::load)
-                .await
-                .context("wait for the config read")?
-                .map(|config| config.mcp),
-            #[cfg(test)]
-            Self::Fixed(config) => Ok(config.clone()),
+            code_fixture: context.code_fixture.clone(),
+            code_simulate_rtt_ms: u64::try_from(context.code_simulate_rtt.as_millis())
+                .unwrap_or(u64::MAX),
         }
     }
 }
@@ -322,6 +320,16 @@ fn update_check_enabled(raw: Option<&str>) -> bool {
     raw != Some("0")
 }
 
+/// Resolve a relative fixture path against `cwd` so the daemon (whose own
+/// working directory is its endpoint directory) reads the same file.
+fn resolve_fixture_path(cwd: &std::path::Path, path: PathBuf) -> PathBuf {
+    if path.is_absolute() {
+        path
+    } else {
+        cwd.join(path)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{path::PathBuf, time::Duration};
@@ -333,14 +341,13 @@ mod tests {
         tool_deadline_from_secs, update_check_enabled,
     };
     use crate::cli::{Cli, Command};
-    use crate::mcp::profile::McpToolFlags;
 
     fn cli(server: Option<&str>, tenant: Option<&str>, codebase: Option<&str>) -> Cli {
         Cli {
             server: server.map(str::to_string),
             tenant: tenant.map(str::to_string),
             codebase: codebase.map(str::to_string),
-            command: Command::Mcp(McpToolFlags::default()),
+            command: Command::Mcp,
         }
     }
 
@@ -350,6 +357,8 @@ mod tests {
             resync_secs: resync_secs.map(str::to_string),
             tool_deadline_secs: None,
             update_check: update_check.map(str::to_string),
+            code_fixture: None,
+            code_simulate_rtt_ms: None,
         }
     }
 
@@ -533,10 +542,8 @@ mod tests {
             resync_secs: Some(15),
             tool_deadline_secs: Some(40),
             update_check: false,
-            tool_flags: McpToolFlags {
-                profile: Some("standard".into()),
-                tools: vec!["-grep".into()],
-            },
+            code_fixture: None,
+            code_simulate_rtt_ms: 0,
         }
     }
 
@@ -552,11 +559,6 @@ mod tests {
         assert_eq!(context.resync_secs, Some(15));
         assert_eq!(context.tool_deadline, Duration::from_secs(40));
         assert!(!context.update_check);
-        assert_eq!(context.tool_flags.profile.as_deref(), Some("standard"));
-        assert_eq!(context.tool_flags.tools, ["-grep"]);
-        // The flags cross the wire unchanged in both directions.
-        let round_trip = SessionRequest::from_context(&context);
-        assert_eq!(round_trip.tool_flags, context.tool_flags);
         match context.credentials {
             CredentialSource::Invocation(secret) => assert_eq!(secret.expose(), "wire-token"),
             CredentialSource::Stored => panic!("the attach token must authorize this session"),
@@ -603,6 +605,8 @@ mod tests {
                 resync_secs: Some("45".to_string()),
                 tool_deadline_secs: Some("75".to_string()),
                 update_check: Some("0".to_string()),
+                code_fixture: Some("/tmp/fixture.json".to_string()),
+                code_simulate_rtt_ms: Some("25".to_string()),
             },
         );
 
@@ -616,11 +620,16 @@ mod tests {
         assert_eq!(restored.resync_secs, Some(45));
         assert_eq!(restored.tool_deadline, Duration::from_secs(75));
         assert!(!restored.update_check);
+        assert_eq!(
+            restored.code_fixture,
+            Some(PathBuf::from("/tmp/fixture.json"))
+        );
+        assert_eq!(restored.code_simulate_rtt, Duration::from_millis(25));
         assert_eq!(restored.credentials.scope(), context.credentials.scope());
     }
 
     #[test]
-    fn the_per_session_variables_are_the_documented_seven() {
+    fn the_per_session_variables_are_the_documented_nine() {
         assert_eq!(
             PER_SESSION_VARS,
             [
@@ -631,6 +640,8 @@ mod tests {
                 "SEMCTX_MCP_RESYNC_SECS",
                 "SEMCTX_TOOL_DEADLINE_SECS",
                 "SEMCTX_MCP_UPDATE_CHECK",
+                "SEMCTX_CODE_FIXTURE",
+                "SEMCTX_CODE_SIMULATE_RTT_MS",
             ]
         );
     }
@@ -642,5 +653,38 @@ mod tests {
         assert!(update_check_enabled(Some("1")));
         assert!(update_check_enabled(Some("")));
         assert!(update_check_enabled(Some(" 0 ")));
+    }
+
+    #[test]
+    fn relative_code_fixture_resolves_against_session_cwd() {
+        let context = SessionContext::build(
+            abs("/work/repo"),
+            &cli(None, None, None),
+            Environment {
+                code_fixture: Some("fixtures/snap.json".to_string()),
+                ..environment(None, None)
+            },
+        );
+        assert_eq!(
+            context.code_fixture,
+            Some(abs("/work/repo").join("fixtures/snap.json"))
+        );
+
+        let overridden = context.with_code_args(Some(std::path::Path::new("other/snap.json")), 15);
+        assert_eq!(
+            overridden.code_fixture,
+            Some(abs("/work/repo").join("other/snap.json"))
+        );
+        assert_eq!(overridden.code_simulate_rtt, Duration::from_millis(15));
+
+        let from_wire = SessionContext::from_handshake(SessionRequest {
+            code_fixture: Some(PathBuf::from("wire/snap.json")),
+            ..request("/work/repo", None)
+        })
+        .expect("handshake decodes");
+        assert_eq!(
+            from_wire.code_fixture,
+            Some(abs("/work/repo").join("wire/snap.json"))
+        );
     }
 }

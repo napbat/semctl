@@ -27,7 +27,7 @@ const FIRST_INDEX_WAIT: Duration = Duration::from_secs(5);
 
 /// Why a wait for a first index ended without a usable index.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum NotReady {
+pub(crate) enum NotReady {
     /// The first index still runs after the longest wait that the call may
     /// spend. A partial first index is never served.
     Pending,
@@ -37,7 +37,7 @@ pub(super) enum NotReady {
 
 impl NotReady {
     /// The failure that the tool `op` reports for this cause.
-    pub(super) fn into_tool_error(self, op: &'static str) -> ToolError {
+    pub(crate) fn into_tool_error(self, op: &'static str) -> ToolError {
         match self {
             Self::Pending => ToolError::new(
                 op,
@@ -50,7 +50,7 @@ impl NotReady {
 }
 
 /// The coordinators one session holds, keyed by checkout.
-pub(super) type SessionLeases = RwLock<HashMap<CheckoutKey, CoordinatorLease>>;
+pub(crate) type SessionLeases = RwLock<HashMap<CheckoutKey, CoordinatorLease>>;
 
 /// The first-index gates of the checkouts this session holds.
 async fn session_gates(
@@ -99,7 +99,7 @@ pub(super) async fn wait_for_gates(
 }
 
 /// Wait for the first index of one checkout, for as long as `budget` allows.
-pub(super) async fn wait_for_gate(
+pub(crate) async fn wait_for_gate(
     gate: &InitialIndexGate,
     budget: &CallBudget,
 ) -> Result<(), NotReady> {
@@ -165,7 +165,7 @@ impl Membership {
 /// Release the lease map before waiting for a single checkout.
 ///
 /// `dir` must be canonical: a coordinator is keyed by its canonical root.
-pub(super) async fn initial_gate_for_path(
+pub(crate) async fn initial_gate_for_path(
     leases: &SessionLeases,
     dir: &Path,
 ) -> Option<Arc<InitialIndexGate>> {
@@ -195,8 +195,9 @@ struct InitialIndexState {
     result: Option<Result<(), String>>,
 }
 
-/// How far one first index has come. `sync_status` and the daemon status
-/// report it, so an agent can follow a first index that no tool call waits for.
+/// How far one first index has come. Daemon status and sync notifications
+/// report it, so a user or host can follow a first index that no tool call
+/// waits for.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum FirstIndexPhase {

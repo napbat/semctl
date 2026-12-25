@@ -1,1 +1,0 @@
-Walk the supertypes, subtypes, or both of a type, to `depth` hops (1-16, default 4). Returns qualified identities, external nodes, relation kinds, and whether each edge is declared, structural, or unknown. `direction` is Supertypes, Subtypes, or Both (default).

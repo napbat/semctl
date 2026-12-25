@@ -228,6 +228,17 @@ impl Daemon {
     pub(super) fn pid(&self) -> u32 {
         self.pid
     }
+
+    #[cfg(test)]
+    pub(super) fn for_test(engine: Arc<Engine>) -> Arc<Self> {
+        Arc::new(Self {
+            engine,
+            sessions: Arc::new(Sessions::new()),
+            stop: Notify::new(),
+            started: Instant::now(),
+            pid: 42,
+        })
+    }
 }
 
 /// Why the accept loop ended.
@@ -439,6 +450,24 @@ async fn handle(daemon: Arc<Daemon>, mut stream: Stream, connection: ConnectionG
         Request::IndexedPaths {
             root, file_name, ..
         } => answer_indexed_paths(&daemon, &mut stream, &root, &file_name).await,
+        Request::Code {
+            protocol,
+            version,
+            session,
+            js,
+            budget,
+            codebase,
+        } => {
+            let input = crate::code::service::CodeInput {
+                js,
+                budget,
+                codebase,
+            };
+            super::code::serve(
+                &daemon, stream, protocol, &version, *session, input, connection,
+            )
+            .await;
+        }
     }
 }
 
@@ -447,7 +476,7 @@ async fn handle(daemon: Arc<Daemon>, mut stream: Stream, connection: ConnectionG
 /// The endpoint identity already carries the version, so a mismatch here means
 /// the client reached this endpoint some other way. One process cannot serve
 /// two protocol versions, so it says so instead of guessing.
-fn version_mismatch(protocol: u32, version: &str) -> Option<String> {
+pub(super) fn version_mismatch(protocol: u32, version: &str) -> Option<String> {
     if protocol != PROTOCOL {
         return Some(format!(
             "this daemon speaks handshake protocol {PROTOCOL}, not {protocol}"
@@ -594,7 +623,7 @@ impl Sessions {
     }
 
     /// Count one open connection until the guard drops.
-    fn connect(sessions: Arc<Self>) -> ConnectionGuard {
+    pub(super) fn connect(sessions: Arc<Self>) -> ConnectionGuard {
         sessions.in_flight.fetch_add(1, Ordering::AcqRel);
         sessions.changed.notify_waiters();
         ConnectionGuard { sessions }
@@ -615,6 +644,16 @@ impl Sessions {
             id: format!("{pid}-{ordinal}"),
             sessions,
         }
+    }
+
+    /// Record one-shot RPC activity so active `Request::Code` traffic keeps
+    /// the daemon warm when no MCP session is attached.
+    pub(super) fn record_activity(&self) {
+        self.issued.fetch_add(1, Ordering::AcqRel);
+        if self.attached.load(Ordering::Acquire) == 0 {
+            *lock(&self.idle_since) = Some(Instant::now());
+        }
+        self.changed.notify_waiters();
     }
 
     /// Resolve once this daemon has served no session for `idle`.

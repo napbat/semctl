@@ -8,26 +8,26 @@ use super::mcp_config::ConfigShape;
 use super::plugin_cli::{CliStdio, HostCli};
 use super::{Host, HostStatus, Integration, MARKETPLACE_NAME, PLUGIN};
 use crate::mcp::presentation::{DirectoryMark, Presentation};
-use crate::mcp::profile::Profile;
 
 pub(super) static HOST: Host = Host {
     id: "omp",
     is_client: |name| name.starts_with("omp"),
     presentation: Presentation {
         host: "Oh My Pi",
-        // The model opens a schema only when it needs one, so every tool is free.
-        profile: Profile::Full,
-        // Oh My Pi runs the tools as shell commands. It puts the directory of
-        // the shell in the marked parameter when the caller leaves that out and
-        // the directory is not the session's.
+        // Oh My Pi passes the shell directory in the marked parameter when the
+        // caller omits it and the directory is not the session's.
         directory_mark: Some(DirectoryMark {
             key: "x-omp-path",
             value: "cwd",
         }),
         sync_events: true,
+        // The Oh My Pi extension registers `code` directly as an essential
+        // native tool, so the MCP server omits `code` and keeps `index_codebase`
+        // plus sync notifications.
+        native_code_tool: true,
         ..Presentation::UNKNOWN
     },
-    tool_prefix: "mcp__semctx_semctx_",
+    tool_prefix: "",
     // The extension names its host in the payload.
     hook_environment: None,
     integration: || Box::new(Omp),

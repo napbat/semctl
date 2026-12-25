@@ -54,7 +54,7 @@ pub fn eligible_search(tool: &ToolUse) -> Option<SearchCall<'_>> {
 }
 
 /// The subcommands of `semctl` that answer a question about a codebase.
-const QUERY_COMMANDS: &[&str] = &["search", "graph", "files", "inspect", "edit"];
+const QUERY_COMMANDS: &[&str] = &["code", "search", "graph", "files", "inspect", "edit"];
 
 /// Whether a shell command runs a semctx tool. A host can offer the MCP tools as
 /// commands: one command for the server with a subcommand for each tool, or one
@@ -281,21 +281,22 @@ mod tests {
     #[test]
     fn a_shell_command_that_runs_a_semctx_tool_is_recognized() {
         for command in [
-            "mcp-semctx_semctx who_calls foo",
-            "mcp-semctx who_calls foo | grep bar",
-            "cd ../other && mcp__semctx_semctx_find_definition foo",
-            "FOO=1 semctl search 'how does retry work'",
+            "mcp-semctx_semctx code 'find(\"foo\")'",
+            "mcp-semctx code 'find(\"foo\")' | grep bar",
+            "cd ../other && mcp__semctx_semctx_code foo",
+            "FOO=1 semctl code 'find(\"retry\")'",
             "/home/me/.cargo/bin/semctl graph callers foo",
         ] {
             assert!(runs_semctx_tool(command), "{command}");
         }
         for command in [
-            "rg who_calls .",
-            "cd semctx && rg who_calls",
+            "rg code .",
+            "cd semctx && rg code",
+            "code src/main.rs",
             "semctl --version",
             "semctl daemon status",
-            "mcp-other who_calls foo",
-            "echo semctx who_calls",
+            "mcp-other code foo",
+            "echo semctx code",
         ] {
             assert!(!runs_semctx_tool(command), "{command}");
         }

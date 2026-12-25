@@ -89,19 +89,21 @@ async fn mcp_discovers_search_and_reports_invalid_source_ranges_as_tool_errors()
     let listed = receive(&mut stdout).await;
     assert_eq!(listed["id"], 2);
     let tools = listed["result"]["tools"].as_array().expect("tool list");
-    let search = tools
+    assert_eq!(tools.len(), 2, "only code and index_codebase are exposed");
+    let code = tools
         .iter()
-        .find(|tool| tool["name"] == "search_codebase")
-        .expect("stable search tool name");
-    assert_eq!(search["title"], "Search code");
+        .find(|tool| tool["name"] == "code")
+        .expect("stable code tool name");
+    assert_eq!(code["title"], "Query code");
+    assert!(tools.iter().any(|tool| tool["name"] == "index_codebase"));
 
     send(
         &mut stdin,
         json!({
             "jsonrpc": "2.0", "id": 3, "method": "tools/call",
             "params": {
-                "name": "read_source",
-                "arguments": { "path": "src/lib.rs", "line_start": 1 }
+                "name": "code",
+                "arguments": { "js": "find(\"x\")", "codebase": "/definitely-missing-path-for-test" }
             }
         }),
     )

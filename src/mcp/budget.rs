@@ -7,8 +7,8 @@
 //! owner keeps never has a deadline or a record from an earlier call.
 //!
 //! The record holds what the result renderer reports with the answer: the
-//! partial graph answers, the ignored arguments, the codebase the call
-//! resolved, and the completeness evidence of the query.
+//! partial graph answers, the codebase the call resolved, and whether the
+//! output hit its budget cap.
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -16,10 +16,8 @@ use std::time::Duration;
 use rmcp::model::{CallToolResult, IntoContents};
 use tokio::time::{Instant, error::Elapsed};
 
-use super::registry;
 use crate::client::{Client, DEADLINE_MARGIN, PartialAnswer, PartialAnswers};
-use crate::query::choices::{ChoiceSet, IgnoredArgument};
-use crate::query::{Evidence, FailureKind, FollowUp, QueryOutput, ToolError};
+use crate::query::{FailureKind, ToolError};
 
 /// How long one call may run, as a moment in time, and the record of the call.
 /// An unbounded budget has no moment.
@@ -36,15 +34,11 @@ pub(crate) struct CallBudget {
 /// What one call learned besides its answer.
 #[derive(Default)]
 pub(crate) struct CallRecord {
-    /// Arguments that the call dropped because no value of theirs is valid.
-    pub(crate) ignored: Vec<IgnoredArgument>,
     /// The codebase client that the call answered about, when it resolved one
     /// through the codebase selector. The index freshness describes it.
     pub(crate) subject: Option<Client>,
-    /// The completeness evidence of the query.
-    pub(crate) evidence: Evidence,
-    /// The subject that a graph tool can take next.
-    pub(crate) follow_up: Option<FollowUp>,
+    /// Whether the rendered answer hit a truncation cap (`CUT`).
+    pub(crate) truncated: bool,
 }
 
 // `Client` has no `Debug`: it holds credentials. The record names only the
@@ -53,13 +47,11 @@ impl std::fmt::Debug for CallRecord {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("CallRecord")
-            .field("ignored", &self.ignored)
             .field(
                 "subject",
                 &self.subject.as_ref().and_then(Client::codebase_raw),
             )
-            .field("evidence", &self.evidence)
-            .field("follow_up", &self.follow_up)
+            .field("truncated", &self.truncated)
             .finish()
     }
 }
@@ -70,9 +62,8 @@ impl CallBudget {
         Self::with_deadline(Some(deadline))
     }
 
-    /// A call that nothing cuts off. The edit tools use it: they change files,
-    /// and a call cut off after the change would report a failure for an edit
-    /// that happened.
+    /// A call that nothing cuts off, used by startup binding before a tool
+    /// request arrives.
     pub(crate) fn unbounded() -> Self {
         Self::with_deadline(None)
     }
@@ -94,27 +85,9 @@ impl CallBudget {
             .with_partial_answers(self.partial_answers.clone())
     }
 
-    /// The server spelling of an enumerated argument. A value outside `set` is
-    /// dropped and recorded, and the result names the valid values.
-    pub(crate) fn choice(&self, set: &ChoiceSet, raw: Option<&str>) -> Option<&'static str> {
-        set.tolerant(raw, &mut self.lock().ignored)
-    }
-
-    /// [`Self::choice`] for a list argument.
-    pub(crate) fn choices(&self, set: &ChoiceSet, raw: Option<&[String]>) -> Vec<&'static str> {
-        set.tolerant_list(raw.unwrap_or_default(), &mut self.lock().ignored)
-    }
-
     /// Record the codebase client that this call answers about.
     pub(crate) fn observe_subject(&self, client: &Client) {
         self.lock().subject = Some(client.clone());
-    }
-
-    /// Record the completeness evidence and the follow-up subject of `output`.
-    pub(crate) fn observe_output(&self, output: &QueryOutput) {
-        let mut record = self.lock();
-        record.evidence = output.evidence;
-        record.follow_up.clone_from(&output.follow_up);
     }
 
     /// Take the record when the call has finished.
@@ -169,16 +142,9 @@ impl CallBudget {
     }
 }
 
-/// The budget of a call to `tool` that starts at `now`.
-///
-/// The edit tools are unbounded (see [`registry::ToolSpec::unbounded`]). Every
-/// other tool, and a name that no tool has, has `deadline`.
-pub(crate) fn call_budget(tool: &str, now: Instant, deadline: Duration) -> CallBudget {
-    if registry::spec(tool).is_some_and(registry::ToolSpec::unbounded) {
-        CallBudget::unbounded()
-    } else {
-        CallBudget::until(now + deadline)
-    }
+/// The budget of a call that starts at `now`. Every MCP tool gets `deadline`.
+pub(crate) fn call_budget(now: Instant, deadline: Duration) -> CallBudget {
+    CallBudget::until(now + deadline)
 }
 
 /// The result of a call that had no answer at its deadline.

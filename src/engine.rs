@@ -14,6 +14,7 @@ pub(crate) mod registry;
 pub(crate) mod scheduler;
 pub(crate) mod watch_hub;
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -24,6 +25,7 @@ use tokio::time::MissedTickBehavior;
 use tracing::info;
 
 use crate::client::HttpTransport;
+use crate::code::backend::FixtureBackend;
 
 use registry::CheckoutRegistry;
 use scheduler::{Scheduler, SchedulerSettings};
@@ -35,6 +37,14 @@ const DEFAULT_IDLE_GRACE: Duration = Duration::from_mins(5);
 
 /// How often the registry looks for coordinators no session holds.
 const SWEEP_EVERY: Duration = Duration::from_secs(30);
+
+/// Cached offline fixture backend shared across sessions in one engine.
+#[derive(Debug)]
+struct CachedFixture {
+    path: PathBuf,
+    rtt: Duration,
+    backend: Arc<FixtureBackend>,
+}
 
 /// What one engine is built with.
 #[derive(Clone, Copy, Debug)]
@@ -68,6 +78,9 @@ pub(crate) struct Engine {
     /// Whether the update check has been started. One process asks once,
     /// however many sessions it serves.
     update_check_started: AtomicBool,
+    /// Shared offline fixture backend, cached by `(path, rtt)` so concurrent
+    /// MCP sessions do not re-parse large fixture snapshots on every call.
+    fixture_cache: Mutex<Option<CachedFixture>>,
 }
 
 impl Engine {
@@ -89,6 +102,7 @@ impl Engine {
             transport: HttpTransport::new()?,
             update_note: Arc::new(Mutex::new(None)),
             update_check_started: AtomicBool::new(false),
+            fixture_cache: Mutex::new(None),
         }))
     }
 
@@ -102,6 +116,7 @@ impl Engine {
             transport: HttpTransport::new().expect("build the test transport"),
             update_note: Arc::new(Mutex::new(None)),
             update_check_started: AtomicBool::new(false),
+            fixture_cache: Mutex::new(None),
         })
     }
 
@@ -111,6 +126,33 @@ impl Engine {
 
     pub(crate) fn scheduler(&self) -> &Arc<Scheduler> {
         &self.scheduler
+    }
+
+    /// Return a cached offline [`FixtureBackend`] for `(path, rtt)`, loading
+    /// it once on a blocking worker when absent or changed.
+    pub(crate) async fn load_fixture(
+        &self,
+        path: PathBuf,
+        rtt: Duration,
+    ) -> Result<Arc<FixtureBackend>> {
+        let mut guard = self.fixture_cache.lock().await;
+        if let Some(cached) = guard.as_ref()
+            && cached.path == path
+            && cached.rtt == rtt
+        {
+            return Ok(Arc::clone(&cached.backend));
+        }
+        let load_path = path.clone();
+        let loaded = tokio::task::spawn_blocking(move || FixtureBackend::load(&load_path, rtt))
+            .await
+            .map_err(|error| anyhow::anyhow!("fixture loader task failed: {error}"))??;
+        let backend = Arc::new(loaded);
+        *guard = Some(CachedFixture {
+            path,
+            rtt,
+            backend: Arc::clone(&backend),
+        });
+        Ok(backend)
     }
 
     /// The one `reqwest` client of this process. Every session's HTTP client

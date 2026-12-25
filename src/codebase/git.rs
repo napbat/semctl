@@ -74,6 +74,23 @@ pub(super) fn git_in(dir: &Path) -> Command {
     command
 }
 
+/// A synchronous `git --no-optional-locks -C dir` command that clears
+/// inherited repository variables and hides the console window on Windows.
+pub(crate) fn git_std_command(dir: &Path) -> std::process::Command {
+    let mut command = std::process::Command::new("git");
+    command.arg("--no-optional-locks").arg("-C").arg(dir);
+    for variable in LOCAL_ENV_VARS {
+        command.env_remove(variable);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+
+        command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    }
+    command
+}
+
 /// Run `git -C dir <args>` and return its trimmed stdout, or `None` if git
 /// fails (not a repo, detached, etc.). Uses `tokio::process` with
 /// `kill_on_drop` so a caller timeout cancels the direct child rather than

@@ -111,13 +111,13 @@ typed code `GraphLoading` or `FileLoading` and a `Retry-After` delay. One call
 waits for that delay, bounded to 1–5 s, within a 5 s budget and the call
 deadline. Restores observed in session history lasted minutes, so a longer
 wait rarely ends in an answer. When a call stops waiting, the client records
-the loading state for that codebase for 15–60 s. During that window, later
-graph or file calls in the same MCP session or CLI process make one attempt and
-fail at once. The error names the loading state. Its `next:` line tells the
-agent to use `search_codebase` or `grep`, which do not need the graph, and when
-to try the graph tool again. Only a successful request of the same kind ends
-the window early. Metadata, catalog, and selector requests do not end it.
-`current_context` does not wait for a graph restore.
+the loading state for that codebase for 15–60 s. During that window, later graph or file calls in the same MCP session or CLI
+process make one attempt and fail at once. The error names the loading state.
+Its `next:` line tells the agent to use `code` with `search(...)` or
+`repo.grep(...)`, which do not need the graph, and when to try graph lookups
+again. Only a successful request of the same kind ends the window early.
+Metadata, catalog, and selector requests do not end it. `semctl inspect
+context` does not wait for a graph restore.
 
 A refused request reads as the reason that the server gave, then the status
 and the error code, for example `You do not have access to the codebase
@@ -176,29 +176,17 @@ it writes any file. Prettier runs without project configuration, EditorConfig
 settings, or configured plugins. These restrictions keep formatter writes
 within the approved plan.
 
-The MCP surface exposes edits as immediate actions. `rename_symbol`,
-`safe_delete_symbol`, `replace_symbol_body`, `insert_before_symbol`, and
-`insert_after_symbol` ask the server for its internal plan and consume it inside
-the same call; callers never shuttle plan JSON through MCP. Each action is
-write/destructive in the host approval UI, returns an `editId`, and can be
-reversed with the hash-guarded `undo_edit` action. Read-only additions include
-`list_codebases`, `current_context`, `read_source`, `search_symbols`,
-`type_hierarchy`, `call_graph`, `cycles`, `unused`, and `duplicates`; existing
-reference/search/outline tools expose the richer occurrence, scope, and nesting
-options instead of gaining aliases.
+`semctl inspect context` reports the selected checkout's opaque source identity
+and lists the server's indexed copies with their exact identities, canonical
+flag, revision, and file count. A copy matches only when its source identity
+equals the checkout's. Historical copies remain intact. The codebase's reported
+graph state does not establish per-copy freshness.
 
-`current_context` reports the selected checkout's opaque source identity and
-lists the server's indexed copies with their exact identities, canonical flag,
-revision and file count. A copy matches only when its source identity equals
-the checkout's. Historical copies remain intact. The codebase's reported graph
-state does not establish per-copy freshness.
-
-MCP results use ranked snippets, attributed batch tables, language-tagged source,
-and phase-first sync snapshots. Source bytes, provenance, and full diagnostics
-remain in the original result. Hybrid scores are query-relative, not confidence.
-A hit that the reranker ordered shows its rerank score and keeps its fused
-score: `Score: 0.877 (rerank; fused 0.031)`. The rank bars use the rerank
-scores when the reranker ordered every hit. When the server skipped the rerank
+CLI search results use ranked snippets, attributed tables, and language-tagged
+source. Hybrid scores are query-relative, not confidence. A hit that the
+reranker ordered shows its rerank score and keeps its fused score:
+`Score: 0.877 (rerank; fused 0.031)`. The rank bars use the rerank scores when
+the reranker ordered every hit. When the server skipped the rerank
 (`X-Semctx-Rerank: none`) or the reranker failed (`degraded`), the search adds
 one `note:` line with the reason, and the hits are in their fused order.
 Search source binding requires a local byte snapshot to match the ready
@@ -210,39 +198,44 @@ locations when binding is not established. Verification does not start a reindex
 
 ## Oh My Pi adapter
 
-The semctl Oh My Pi adapter shows search, reference, source, and graph results
-in native tool cards. It also supplies a graph overview and a live sync status.
-The original MCP transcript, errors, approvals, and cancellation stay the same.
-Plain terminals keep the standard MCP output. Refer to the
-[plugin documentation](plugins/semctx/README.md) for the cards, the graph
+The semctl Oh My Pi adapter registers `code` directly as an essential native
+tool, supplies the `/semctl graph` overview, and displays live sync status from
+`notifications/semctl/sync_status`. Refer to the
+[plugin documentation](plugins/semctx/README.md) for the adapter, the graph
 overview, the appearance settings, and the limits.
 
 ## MCP server
 
-Every read-only MCP tool call ends within one deadline. The default is 25
-seconds, below the 30 seconds after which a host can end an MCP request. Set
+`semctl mcp` exposes two tools:
+
+- `code`: evaluates a short read-only TypeScript or JavaScript REPL program
+  against the local working tree and the semctx graph/search APIs within one
+  token budget (default 3,000 tokens; clamped to `400..=32000`).
+- `index_codebase`: explicitly registers and starts indexing a local directory
+  after user opt-in.
+
+Every MCP tool call ends within one deadline. The default is 25 seconds, below
+the 30 seconds after which a host can end an MCP request. Set
 `SEMCTX_TOOL_DEADLINE_SECS` to change it. A value from 5 to 600 applies as
 given, a smaller or larger value is held to that range, and `0` or an
 unreadable value means the default. Inside the deadline, a request that meets a
 gateway failure or a refused connection is sent once more after one second, and
 only when it only reads. A call that has no answer in time returns an error
-result that names the cause and the next step. A retrieval call also waits at
-most 5 seconds for a first index before it reports that the index is still
-running. The edit actions have no deadline: a limit that fired after the files
-changed would report a failed edit that was applied.
+result that names the cause and the next step. A `code` call also waits at most
+5 seconds for a first index before it reports that the index is still running.
 
 The `index_codebase` tool does not wait for the first index. It registers the
 codebase, starts the scan and upload in the background, and returns at once with
-the codebase id and the path. The `sync_status` tool reports the first-index
-phase: registering, syncing, embedding, ready, or failed. It reports the latest
-local scan/upload step when available. `semctl daemon status` exposes the same
-local phase and step for each checkout. Do not depend on a fixed line layout.
-Status separates current local work, persisted catalog totals, and the last
-recorded server job. Missing server counters are unknown; named reported counts
-are not a processed/total completion ratio. A completed or zero-file job does not
-establish checkout freshness. Inspect and correct a first-index failure before
-calling `index_codebase` for the same path to retry. Active local checkouts use
-their watcher and periodic reconciliation.
+the codebase id and the path. `semctl daemon status` and `repo.status()` in
+`code` report index and copy state, and `semctl daemon status` exposes the local
+first-index phase (`registering`, `syncing`, `embedding`, `ready`, or `failed`)
+and latest local scan/upload step for each checkout. Do not depend on a fixed
+line layout. Status separates current local work, persisted catalog totals, and
+the last recorded server job. Missing server counters are unknown; named
+reported counts are not a processed/total completion ratio. A completed or
+zero-file job does not establish checkout freshness. Inspect and correct a
+first-index failure before calling `index_codebase` for the same path to retry.
+Active local checkouts use their watcher and periodic reconciliation.
 
 A linked Git worktree (`git worktree add`) of an indexed repository needs no
 index request. The consent to index the repository covers it. When a tool call,
@@ -290,11 +283,10 @@ checkout up once, by source id. The lookup finds only a codebase of the
 signed-in account, and the background sync never registers one. When the lookup
 finds another codebase, the sync continues there. When it finds no other
 codebase, or the server answers another `403`, the sync stops.
-`semctl daemon status`, `sync_status`, and `current_context` report
-the reason and the next step, for example `semctl index <path>` to index the
-checkout for the signed-in account. The sync starts again after a new
-`semctl auth login`, a new cached codebase for the checkout, or a call of
-`index_codebase`.
+`semctl daemon status` and the daemon log report the reason and the next step,
+for example `semctl index <path>` to index the checkout for the signed-in
+account. The sync starts again after a new `semctl auth login`, a new cached
+codebase for the checkout, or a call of `index_codebase`.
 
 `SEMCTX_MCP_DAEMON` selects the role of a `semctl mcp` invocation:
 
@@ -357,11 +349,11 @@ fingerprints; ignore-source identity and byte checks remain in place.
 Each permit override is clamped to the range 1 to 1024.
 
 A daemon inherits the environment of the client that started it, minus the
-seven per-session variables (`SEMCTX_TOKEN`, `SEMCTX_SERVER`, `SEMCTX_TENANT`,
+per-session variables (`SEMCTX_TOKEN`, `SEMCTX_SERVER`, `SEMCTX_TENANT`,
 `SEMCTX_CODEBASE`, `SEMCTX_MCP_RESYNC_SECS`, `SEMCTX_TOOL_DEADLINE_SECS`,
-`SEMCTX_MCP_UPDATE_CHECK`). Every
-later session of that daemon therefore runs with the first client's proxy
-settings, its `PATH`, which decides which formatter an edit runs, and its Git
+`SEMCTX_MCP_UPDATE_CHECK`, `SEMCTX_CODE_FIXTURE`,
+`SEMCTX_CODE_SIMULATE_RTT_MS`). Every later session of that daemon therefore
+runs with the first client's proxy settings, its `PATH`, and its Git
 configuration variables, which decide which rules a source policy reads. Run
 `semctl daemon stop` to change any of them: the next `semctl mcp` client starts
 a daemon with its own environment. The daemon's working directory is not
@@ -426,10 +418,10 @@ that an open session keeps alive cannot tell itself apart from a deliberate
 downgrade, and a wrong guess deletes indexed files.
 
 A process that does not sync keeps serving its sessions. It checks the rules
-again every 10 seconds and syncs again when they let it. `semctl daemon
-status`, `sync_status`, and the daemon log report the pause, the owner, and the
-next step, usually to restart the agent session so that it runs the installed
-version. `semctl index` reports the same reason and exits with status 1.
+again every 10 seconds and syncs again when they let it. `semctl daemon status`
+and the daemon log report the pause, the owner, and the next step, usually to
+restart the agent session so that it runs the installed version. `semctl index`
+reports the same reason and exits with status 1.
 
 Versions 0.2.0 to 0.4.6 cannot read the record. When a newer process syncs for
 the first time, and every 5 minutes after that, it asks the daemon of each of

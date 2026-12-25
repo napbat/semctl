@@ -316,13 +316,12 @@ fn notice(lines: &[String], steer: &Steer) -> Option<String> {
         text.push_str(line);
         text.push('\n');
     }
-    if let Some(tools) = steer.qualified(&["who_calls", "find_references"]) {
-        write!(
-            text,
-            "Check those call sites with {tools} when the edit changes a signature or a behavior."
-        )
-        .expect("writing to a String cannot fail");
-    }
+    let code = steer.qualified("code");
+    write!(
+        text,
+        "Check those call sites with {code} when the edit changes a signature or a behavior."
+    )
+    .expect("writing to a String cannot fail");
     Some(text.trim_end().to_string())
 }
 
@@ -491,7 +490,7 @@ mod tests {
             text.contains("- `stop`: 1 caller in 1 other file (src/a.rs:1)"),
             "{text}"
         );
-        assert!(text.contains("`mcp__semctx__who_calls`"), "{text}");
+        assert!(text.contains("`mcp__semctx__code`"), "{text}");
         assert_eq!(notice(&[], &Steer::full()), None);
     }
 }

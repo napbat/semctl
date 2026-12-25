@@ -5,6 +5,7 @@
 pub mod agents;
 mod answer;
 pub mod auth;
+pub mod code;
 pub mod context;
 pub mod daemon;
 pub mod doctor;

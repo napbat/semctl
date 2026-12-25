@@ -18,7 +18,7 @@ fn the_prompt_search_never_asks_for_a_top_k_outside_1_to_1000() {
 
 #[test]
 fn unindexed_startup_notice_requires_opt_in_and_names_the_tool() {
-    let message = unindexed_notice(std::path::Path::new("/repo"), &message::Steer::full());
+    let message = unindexed_notice(std::path::Path::new("/repo"));
     assert!(message.contains("not indexed"), "{message}");
     assert!(
         message.contains("Do not index it automatically"),
@@ -39,14 +39,7 @@ fn unindexed_startup_notice_requires_opt_in_and_names_the_tool() {
 fn indexed_orientation_keeps_discovery_signal_without_slugs() {
     let message = indexed_orientation(&message::Steer::full());
     assert!(message.starts_with("This repository is indexed by semctl."));
-    for tool in [
-        "search_codebase",
-        "who_calls",
-        "call_path",
-        "implementations_of",
-    ] {
-        assert!(message.contains(&format!("`{tool}`")), "{tool}: {message}");
-    }
+    assert!(message.contains("`code`"), "{message}");
     assert!(message.contains("Omit `codebase` for this checkout"));
     assert!(message.contains("immutable codebase ID or local directory path"));
     assert!(!message.contains("indexed by semctl as"));
@@ -326,7 +319,7 @@ fn finalize_available_fires_and_records() {
 }
 
 #[test]
-fn finalize_filename_kind_routes_to_file_tools_not_grep() {
+fn finalize_filename_kind_routes_to_code() {
     let st = state::NudgeState {
         eligible_count: 5,
         ..Default::default()
@@ -341,11 +334,8 @@ fn finalize_filename_kind_routes_to_file_tools_not_grep() {
         true,
     );
     let msg = msg.unwrap();
-    assert!(msg.contains("mcp__semctx__list_files"));
-    assert!(
-        !msg.contains("mcp__semctx__grep"),
-        "a filename nudge must not steer to grep"
-    );
+    assert!(msg.contains("mcp__semctx__code"));
+    assert!(msg.contains("file discovery"));
 }
 
 struct ScopeFixture {

@@ -353,7 +353,7 @@ async fn context_with_stats(stats: &str) -> String {
     ])
     .await;
     let client = Client::for_test_server(&stub.url).with_codebase("A".into());
-    current_context(&client, false, None, None).await
+    current_context(&client).await
 }
 
 #[tokio::test]
@@ -372,12 +372,9 @@ async fn context_counts_skipped_files_as_complete() {
 async fn context_reports_copies_without_waiting_for_a_loading_summary() {
     let stub = Stub::serve(vec![Reply::loading("5"), Reply::ok(COPIES)]).await;
     let client = Client::for_test_server(&stub.url).with_codebase("A".into());
-    let text = tokio::time::timeout(
-        std::time::Duration::from_secs(3),
-        current_context(&client, false, None, None),
-    )
-    .await
-    .expect("this status probe does not wait for the restore");
+    let text = tokio::time::timeout(std::time::Duration::from_secs(3), current_context(&client))
+        .await
+        .expect("this status probe does not wait for the restore");
 
     assert!(text.contains("GraphLoading"), "{text}");
     for id in ["canonical", "selected", "older", "case-distinct"] {

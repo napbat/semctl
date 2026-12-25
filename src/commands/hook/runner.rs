@@ -230,7 +230,7 @@ mod tests {
                     .as_str()
                     .and_then(|matcher| matcher.split('|').next())
                     .unwrap_or_default()
-                    .replace(".*", "grep");
+                    .replace(".*", "code");
                 let payload = serde_json::json!({"hook_event_name": name, "tool_name": tool});
                 let event = lifecycle::read(&payload.to_string(), None, &|_| false)
                     .unwrap_or_else(|| panic!("{name} has no handler"));

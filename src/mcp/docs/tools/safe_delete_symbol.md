@@ -1,1 +1,0 @@
-Delete one symbol from the local checkout only when no resolved reference, caller, type relation, export, known consumer, or configured dynamic-use pattern needs it. An unsafe or incomplete case is refused before any write. Returns the changed files and an `edit_id`. Changes files.

@@ -117,7 +117,8 @@ export class GraphActivityTracker {
 		const name = event.toolName;
 		const input = object(event.input) ? event.input : undefined;
 		const match = /^(mcp__semctx_semctx_|mcp__semctx_)([a-z_]{1,64})$/.exec(name);
-		if (!match) return false;
+		const isNativeCode = name === "code";
+		if (!match && !isNativeCode) return false;
 		// One host call ID counts once.
 		if (this.calls.has(event.toolCallId)) return false;
 		const counts = this.traffic.get(root) ?? { sent: 0, received: 0, failed: 0 };
@@ -133,7 +134,9 @@ export class GraphActivityTracker {
 			for (const value of [input.symbol, input.from, input.to]) if (boundedText(value)) targets.push({ value, source: false });
 			if (Array.isArray(input.symbols)) for (const value of input.symbols.slice(0, LIMIT)) if (boundedText(value)) targets.push({ value, source: false });
 		}
-		this.calls.set(event.toolCallId, { root, name, operation: match[2], server: match[1] === "mcp__semctx_" ? "semctx" : "semctx:semctx", selector, targets });
+		const operation = match ? match[2] : "code";
+		const server = match ? (match[1] === "mcp__semctx_" ? "semctx" : "semctx:semctx") : "semctx";
+		this.calls.set(event.toolCallId, { root, name, operation, server, selector, targets });
 		return true;
 	}
 

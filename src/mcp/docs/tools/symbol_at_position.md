@@ -1,1 +1,0 @@
-Find the symbol at `path:line[:column]` (1-based). Without `column`, returns the innermost definition that encloses the line. With `column`, returns the definition of the identifier under the cursor. Returns "(no symbol at …)" when nothing indexed covers the position.

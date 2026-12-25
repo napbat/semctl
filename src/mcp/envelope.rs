@@ -1,52 +1,82 @@
 //! The one renderer that finishes every MCP tool result.
 //!
 //! `call_tool` passes each successful result through [`finish`] with the record
-//! of its call. The renderer adds, in this order:
+//! of its call, and [`finish_execution`] renders a [`CodeExecution`] with the
+//! same blocks and metadata. The renderer adds, in this order:
 //!
 //! 1. one `note:` line for each partial answer: a partial graph answer, or
 //!    an answer from another copy while the copy of the checkout indexes;
-//! 2. one `note: ignored_arguments …` line when the call dropped invalid
-//!    enumerated values, naming the valid values;
-//! 3. the `next:` line that names the graph tools for the subject of the
-//!    result, when the caller gives one;
-//! 4. the freshness footer when the index is not current.
+//! 2. the freshness footer when the index is not current.
 //!
 //! It also writes the same facts as structured metadata, so a host can read
 //! them without parsing text:
 //!
 //! - `semctlWarnings`: the partial answers, as their `note:` text;
-//! - `semctlIgnoredArguments`: `[{argument, value, valid}]`;
-//! - `semctlFreshness`: `{state, indexedRevision, graphFresh, stalePaths,
-//!   complete}`. A field that the call does not know is absent.
+//! - `semctlFreshness`: `{state, indexedRevision, graphFresh, complete}`. A
+//!   field that the call does not know is absent.
 //!
 //! An error result has no answer to qualify, so it passes unchanged.
 
-use rmcp::model::{CallToolResult, Content, Meta};
+use rmcp::model::{CallToolResult, Content, Meta, RawContent};
 use serde_json::{Map, Value, json};
 
 use super::budget::CallRecord;
-use super::freshness::{Freshness, IndexState};
+use super::freshness::Freshness;
 use crate::client::PartialAnswer;
-use crate::query::with_index_warning;
+use crate::code::qualify_partial_text;
+use crate::code::service::CodeExecution;
 
-/// The footer of an index whose code graph lags its files.
-const GRAPH_LAGS: &str = "(index freshness: the code graph lags the indexed files — graph \
-                          results may be stale; run sync_status)";
+/// Render a completed [`CodeExecution`] into an MCP [`CallToolResult`].
+pub(crate) fn finish_execution(execution: CodeExecution) -> CallToolResult {
+    let mut content = vec![Content::text(execution.text)];
+    if let Some(note) = execution.update_note {
+        content.push(Content::text(note));
+    }
+    let mut meta = Meta::new();
+    if !execution.warnings.is_empty() {
+        content.extend(
+            execution
+                .warnings
+                .iter()
+                .map(|warning| Content::text(format!("note: {warning}"))),
+        );
+        meta.insert("semctlWarnings".into(), json!(execution.warnings));
+    }
+    if let Some(footer) = execution.freshness.as_ref().and_then(Freshness::footer) {
+        content.push(Content::text(footer));
+    }
+    meta.insert(
+        "semctlFreshness".into(),
+        build_freshness_meta(execution.freshness.as_ref(), execution.complete),
+    );
+    let mut result = CallToolResult::success(content);
+    result.meta = Some(meta);
+    result
+}
 
 /// Finish `result` with the facts of its call.
 pub(super) fn finish(
     mut result: CallToolResult,
     record: &CallRecord,
     partial: &[PartialAnswer],
-    follow_up: Option<&str>,
     freshness: Option<&Freshness>,
 ) -> CallToolResult {
-    if result.is_error == Some(true) {
+    if result.is_error == Some(true)
+        || result
+            .meta
+            .as_ref()
+            .is_some_and(|meta| meta.contains_key("semctlFreshness"))
+    {
         return result;
     }
     let meta = result.meta.get_or_insert_with(Meta::new);
 
     if !partial.is_empty() {
+        for block in &mut result.content {
+            if let RawContent::Text(raw) = &mut block.raw {
+                raw.text = qualify_partial_text(&raw.text);
+            }
+        }
         let warnings: Vec<String> = partial.iter().map(ToString::to_string).collect();
         result.content.extend(
             warnings
@@ -56,77 +86,36 @@ pub(super) fn finish(
         meta.insert("semctlWarnings".into(), json!(warnings));
     }
 
-    if !record.ignored.is_empty() {
-        let listed: Vec<String> = record.ignored.iter().map(ToString::to_string).collect();
-        result.content.push(Content::text(format!(
-            "note: ignored_arguments {}",
-            listed.join("; ")
-        )));
-        let structured: Vec<Value> = record
-            .ignored
-            .iter()
-            .map(|ignored| {
-                json!({
-                    "argument": ignored.argument,
-                    "value": ignored.value,
-                    "valid": ignored.valid,
-                })
-            })
-            .collect();
-        meta.insert("semctlIgnoredArguments".into(), Value::Array(structured));
-    }
-
-    if let Some(follow_up) = follow_up {
-        result.content.push(Content::text(follow_up));
-    }
-
-    let state = freshness.map(|freshness| freshness.state);
-    let graph_fresh = freshness.and_then(|freshness| freshness.graph_fresh);
-    let footer = state
-        .and_then(IndexState::footer)
-        .or((graph_fresh == Some(false)).then_some(GRAPH_LAGS));
+    let footer = freshness.and_then(Freshness::footer);
     if let Some(footer) = footer {
         result.content.push(Content::text(footer));
     }
-    if let Some(display) = meta.remove("semctlDisplay")
-        && let Some(display) = with_search_warning(display, footer)
-    {
-        meta.insert("semctlDisplay".into(), display);
-    }
 
     // `complete` is true only when nothing the call knows says that the
-    // answer may lack something: no partial graph answer, no cut, no stale
-    // path, and a current index.
-    let complete = partial.is_empty()
-        && !record.evidence.truncated
-        && record.evidence.stale_paths.unwrap_or(0) == 0
-        && footer.is_none();
-    let mut structured = Map::new();
-    if let Some(state) = state {
-        structured.insert("state".into(), json!(state.name()));
-    }
-    if let Some(revision) = freshness.and_then(|freshness| freshness.indexed_revision.as_deref()) {
-        structured.insert("indexedRevision".into(), json!(revision));
-    }
-    if let Some(graph_fresh) = graph_fresh {
-        structured.insert("graphFresh".into(), json!(graph_fresh));
-    }
-    if let Some(stale_paths) = record.evidence.stale_paths {
-        structured.insert("stalePaths".into(), json!(stale_paths));
-    }
-    structured.insert("complete".into(), json!(complete));
-    meta.insert("semctlFreshness".into(), Value::Object(structured));
+    // answer may lack something: no partial graph answer, no budget cut, and a
+    // current index.
+    let complete = partial.is_empty() && !record.truncated && footer.is_none();
+    meta.insert(
+        "semctlFreshness".into(),
+        build_freshness_meta(freshness, complete),
+    );
     result
 }
 
-/// A search display carries the freshness footer for the native inspector.
-/// Other displays pass unchanged.
-fn with_search_warning(display: Value, footer: Option<&str>) -> Option<Value> {
-    if display.get("kind").and_then(Value::as_str) == Some("search") {
-        with_index_warning(display, footer)
-    } else {
-        Some(display)
+/// Build the structured `semctlFreshness` metadata object.
+pub(crate) fn build_freshness_meta(freshness: Option<&Freshness>, complete: bool) -> Value {
+    let mut structured = Map::new();
+    if let Some(freshness) = freshness {
+        structured.insert("state".into(), json!(freshness.state.name()));
+        if let Some(revision) = freshness.indexed_revision.as_deref() {
+            structured.insert("indexedRevision".into(), json!(revision));
+        }
+        if let Some(graph_fresh) = freshness.graph_fresh {
+            structured.insert("graphFresh".into(), json!(graph_fresh));
+        }
     }
+    structured.insert("complete".into(), json!(complete));
+    Value::Object(structured)
 }
 
 #[cfg(test)]

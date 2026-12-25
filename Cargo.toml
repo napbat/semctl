@@ -97,7 +97,6 @@ rmcp = { version = "1.7", features = [
     "macros",
     "schemars",
 ] }
-schemars = "1"
 ignore = "0.4"
 notify = "8"
 notify-debouncer-full = "0.7"
@@ -110,6 +109,13 @@ tracing = "0.1"
 # unicode-rs crates; 1.2 compiles the ICU4X data tables (21 more crates).
 idna_adapter = "=1.1.0"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# Embedded JavaScript/TypeScript runtime for the single `code` tool.
+# Uses `kyle-elliott/dquickts` (`feat/windows-msvc`, QuickJS fork with native
+# TypeScript erasure, memory/stack/interrupt limits, durable snapshots, and
+# native Windows MSVC build support). Keeps QuickJS's default C allocator (no
+# `rust-alloc`) so `set_memory_limit` is enforced.
+rquickjs = { git = "https://github.com/kyle-elliott/dquickts", branch = "feat/windows-msvc" }
+regex = "1"
 
 [target.'cfg(unix)'.dependencies]
 # `statfs`, to tell a local file system from a network one. `cap-std` already

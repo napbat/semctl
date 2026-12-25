@@ -85,64 +85,56 @@ for (const adapter of HOST_ADAPTERS) {
 		);
 
 		test.skipIf(adapter.id !== "omp")(
-			"the local package offers the MCP tools as a command and returns a server error while logged out",
+			"the local package registers code as an essential native tool without duplicating MCP code and returns an error while logged out",
 			async () => {
-				const toolName = "mcp__semctx_current_context";
-				const session = await suite.run("show the codebase context", [
+				const session = await suite.run("find main in this repository", [
 					{
 						toolCall: {
-							name: "bash",
-							arguments: { command: "mcp-semctx current_context", i: "Reading codebase context" },
+							name: "code",
+							arguments: { js: "find(\"main\")" },
 						},
 					},
 					{ text: "done" },
 				]);
 				expect(session.exitCode, session.output).toBe(0);
 				expect(session.requests.length, session.output).toBeGreaterThanOrEqual(2);
-				const compliance = session.trace.filter(record => record.event === "PreToolUse" && record.tool === toolName);
+				const compliance = session.trace.filter(
+					record => record.event === "PreToolUse" && record.tool === "mcp__semctx_code",
+				);
 				expect(compliance, session.output).toHaveLength(1);
 				expect(compliance[0]).toMatchObject({ host: adapter.hookHost, outcome: "semctx_use" });
 
-				// OMP offers a server with many tools as one shell command. The
-				// model must receive that command, not a function for each tool.
+				// The OMP extension registers `code` directly with loadMode: "essential",
+				// so `code` is in the initial tool list and MCP omits duplicate `code`.
 				const firstRequest = JSON.parse(session.requests[0]);
 				const names: string[] = firstRequest.tools.map((tool: { function: { name: string } }) => tool.function.name);
-				expect(names, session.output).toContain("bash");
-				expect(names.filter(name => name.includes("semctx")), session.output).toEqual([]);
-				expect(session.requests[0], session.output).toContain("`mcp-semctx`");
+				expect(names, session.output).toContain("code");
+				expect(names, session.output).not.toContain("mcp__semctx_code");
+				expect(session.requests[0], session.output).not.toContain("mcp__semctx_code");
 
 				const events = session.stdout
 					.split("\n")
 					.filter(line => line.trim().length > 0)
 					.map(line => JSON.parse(line));
-				const completed = events.filter(event => event.type === "tool_execution_end" && event.toolName === "bash");
+				const completed = events.filter(event => event.type === "tool_execution_end" && event.toolName === "code");
 				expect(completed, session.output).toHaveLength(1);
 				const [call] = completed;
-				expect(call.result.details.toolCommands).toHaveLength(1);
-				const [dispatch] = call.result.details.toolCommands;
-				expect(dispatch).toMatchObject({ tool: toolName, mode: "execute", args: {} });
-				expect(dispatch.inner).toMatchObject({
-					serverName: "semctx",
-					mcpToolName: "current_context",
-					isError: true,
-				});
+				expect(call.isError, session.output).toBeTrue();
 
-				// A missing tool or failed transport is a host error without raw
-				// MCP content. Logged-out semctl instead returns isError content.
-				// Compare that content with the next model request, not prose.
-				const raw = dispatch.inner.rawContent;
-				expect(Array.isArray(raw), session.output).toBeTrue();
-				expect(raw.length).toBeGreaterThan(0);
 				const nextRequest = JSON.parse(session.requests[1]);
 				const results = nextRequest.messages.filter(
 					(message: { role: string; tool_call_id?: string }) =>
 						message.role === "tool" && message.tool_call_id === call.toolCallId,
 				);
-				expect(results).toHaveLength(1);
-				for (const block of raw) {
+				expect(results, session.output).toHaveLength(1);
+				const errorBlocks = call.result.content as Array<{ type: string; text: string }>;
+				expect(errorBlocks.length, session.output).toBeGreaterThan(0);
+				for (const block of errorBlocks) {
 					expect(block.type).toBe("text");
 					expect(block.text.trim().length).toBeGreaterThan(0);
-					expect(JSON.stringify(results[0].content)).toContain(JSON.stringify(block.text).slice(1, -1));
+					expect(JSON.stringify(results[0].content), session.output).toContain(
+						JSON.stringify(block.text).slice(1, -1),
+					);
 				}
 			},
 			SESSION_TEST_TIMEOUT_MS,

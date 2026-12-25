@@ -1,6 +1,5 @@
 //! `semctl files …` — the current codebase's file catalog: the directory tree,
-//! or a filtered listing. The CLI face of the MCP `file_tree` / `list_files`
-//! tools.
+//! or a filtered listing.
 
 use anyhow::Result;
 use clap::{Args, Subcommand};

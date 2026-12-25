@@ -1,5 +1,6 @@
-//! The shared local daemon: one process that serves every MCP session of one
-//! operating-system user and one configuration directory.
+//! The shared local daemon: one process that serves every MCP session and
+//! `semctl code` invocation of one operating-system user and one configuration
+//! directory.
 //!
 //! Three roles share this binary, and [`run_role`] picks one before any Tokio
 //! runtime exists. That order matters: the client role must not pay for a
@@ -7,19 +8,20 @@
 //!
 //! | Role | Entry | Runtime |
 //! | --- | --- | --- |
-//! | Client ([`client`]) | `semctl mcp` with a daemon mode | One current thread, built by [`crate::ipc::run_client`] |
+//! | Client ([`client`]) | `semctl mcp` or `semctl code` with a daemon mode | One current thread |
 //! | Daemon ([`serve`]) | `semctl daemon run` | Multi-thread, bounded worker count |
 //! | Standalone | everything else, and the client's fallback | Multi-thread, the default settings |
 //!
-//! The other child modules are the session path ([`session`]), the daemon
-//! spawn ([`spawn`]), the status shape ([`status`]), and the two control
-//! commands ([`control`]).
+//! The other child modules are the session path ([`session`]), the one-shot
+//! `code` RPC ([`code`]), the daemon spawn ([`spawn`]), the status shape
+//! ([`status`]), and the two control commands ([`control`]).
 //!
 //! The daemon never reads its own environment or working directory for a
-//! per-session value. Everything a session needs arrives in its attach body
+//! per-session value. Everything a session needs arrives in its request body
 //! (see [`crate::session::SessionContext::from_handshake`]).
 
 mod client;
+mod code;
 pub(crate) mod control;
 pub(crate) mod serve;
 mod session;
@@ -30,9 +32,10 @@ use anyhow::{Context, Result};
 use tracing::warn;
 
 use crate::cli::{Cli, Command};
+use crate::commands::code::{read_program_source, run_with_source};
 use crate::commands::daemon::DaemonCommand;
 
-use client::{ClientOutcome, DaemonMode};
+use client::{ClientOutcome, CodeClientOutcome, DaemonMode};
 
 /// The version this build speaks, in the handshake and in the status line.
 ///
@@ -45,8 +48,11 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 enum Role {
     /// Serve the local endpoint, started by a client or by hand.
     Daemon(serve::Launch),
-    /// Attach to the daemon, with this mode's failure policy.
+    /// Attach an MCP session to the daemon, with this mode's failure policy.
     Client(DaemonMode),
+    /// Run a one-shot `code` request through the daemon, with this mode's
+    /// failure policy.
+    CodeClient(DaemonMode),
     /// Run the command in this process, as every earlier version did.
     Standalone,
 }
@@ -57,9 +63,13 @@ fn select(command: &Command) -> Role {
         Command::Daemon(DaemonCommand::Run { require_detached }) => {
             Role::Daemon(serve::Launch::from_require_detached(*require_detached))
         }
-        Command::Mcp(_) => match DaemonMode::from_environment() {
+        Command::Mcp => match DaemonMode::from_environment() {
             DaemonMode::Off => Role::Standalone,
             mode => Role::Client(mode),
+        },
+        Command::Code(_) => match DaemonMode::from_environment() {
+            DaemonMode::Off => Role::Standalone,
+            mode => Role::CodeClient(mode),
         },
         _ => Role::Standalone,
     }
@@ -88,8 +98,63 @@ pub(crate) fn run_role(cli: Cli) -> Result<()> {
                 standalone(cli)
             }
         },
+        Role::CodeClient(mode) => run_code_client(cli, mode),
         Role::Standalone => standalone(cli),
     }
+}
+
+/// Read the program source before any daemon spawn, send `Request::Code` to
+/// the shared daemon, and fall back to standalone execution when `auto` cannot
+/// reach a daemon.
+fn run_code_client(cli: Cli, mode: DaemonMode) -> Result<()> {
+    let (budget, json, fixture, simulate_rtt_ms, raw_js) = match &cli.command {
+        Command::Code(args) => (
+            args.budget,
+            args.json,
+            args.fixture.clone(),
+            args.simulate_rtt_ms,
+            args.js.as_str(),
+        ),
+        _ => return standalone(cli),
+    };
+    // Read stdin before `spawn_daemon`, which shields standard handles on
+    // Windows, and before any fallback can retry in-process.
+    let js = read_program_source(raw_js)?;
+    match client::run_code_role(&cli, &js, budget, json, mode) {
+        CodeClientOutcome::Handled(result) => result,
+        CodeClientOutcome::FallBack(reason) => {
+            warn!(
+                %reason,
+                "the shared daemon is unavailable; running `semctl code` in this process"
+            );
+            standalone_code(&cli, js, budget, json, fixture.as_deref(), simulate_rtt_ms)
+        }
+    }
+}
+
+/// Run `semctl code` in this process with an already-read program source.
+fn standalone_code(
+    cli: &Cli,
+    js: String,
+    budget: Option<u32>,
+    json: bool,
+    fixture: Option<&std::path::Path>,
+    simulate_rtt_ms: u64,
+) -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("build the runtime")?;
+    runtime
+        .block_on(run_with_source(
+            js,
+            budget,
+            json,
+            fixture,
+            simulate_rtt_ms,
+            cli,
+        ))
+        .map_err(crate::client::with_next_step)
 }
 
 /// Run the command in this process.

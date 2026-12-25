@@ -108,10 +108,10 @@ pub(super) async fn pretooluse_nudge(
         available,
     );
     store.save(session, &st);
-    let outcome = match (&message, available) {
-        (Some(_), _) => Outcome::Nudged,
-        (None, true) => Outcome::NoVisibleTool,
-        (None, false) => Outcome::Unavailable,
+    let outcome = if message.is_some() {
+        Outcome::Nudged
+    } else {
+        Outcome::Unavailable
     };
     debug(format_args!("nudge: {tier:?} → {outcome:?}"));
     (message, outcome)
@@ -162,11 +162,10 @@ fn load_compliance_rearm() -> u32 {
 }
 
 /// Finalize a fired decision against the availability verdict. Pure and
-/// testable: **unavailable**, or no listed tool for the message → persist the
-/// advanced count/cache but don't fire or remember the prompt (so the turn can
-/// re-evaluate once available); **available** → increment `nudges_fired`,
-/// stamp `last_nudge_at_count`, remember the prompt, and return the tailored
-/// message.
+/// testable: **unavailable** → persist the advanced count/cache but don't fire
+/// or remember the prompt (so the turn can re-evaluate once available);
+/// **available** → increment `nudges_fired`, stamp `last_nudge_at_count`,
+/// remember the prompt, and return the tailored message.
 pub(super) fn finalize(
     mut st: state::NudgeState,
     tier: escalation::Tier,
@@ -182,9 +181,6 @@ pub(super) fn finalize(
     let message = match tier {
         escalation::Tier::One => message::tier1(steer),
         escalation::Tier::Two => message::tier2(steer, kind, st.eligible_count, pattern),
-    };
-    let Some(message) = message else {
-        return (None, st);
     };
     st.nudges_fired = st.nudges_fired.saturating_add(1);
     st.last_nudge_at_count = st.eligible_count;

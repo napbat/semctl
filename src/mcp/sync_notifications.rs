@@ -44,7 +44,7 @@ struct Observer {
     task: Option<JoinHandle<()>>,
 }
 
-/// The status shape stays identical to `sync_status`'s coordinator evidence.
+/// The status shape matches the coordinator status reported by the daemon.
 /// A detached checkout has a null status and names the root to clear.
 /// A null status without a root clears the session before its initial snapshots.
 #[derive(Serialize)]

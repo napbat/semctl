@@ -149,15 +149,15 @@ fn input_that_is_no_event_gives_none() {
 #[test]
 fn a_semctx_tool_is_recognized_under_the_name_of_any_host() {
     for name in [
-        "mcp__semctx__search_codebase",
-        "mcp__plugin_semctx_semctx__search_codebase",
-        "mcp__semctx_semctx_find_definition",
-        "mcp_semctx_find_definition",
-        "semctx-who_calls",
+        "mcp__semctx__code",
+        "mcp__plugin_semctx_semctx__code",
+        "mcp__semctx_semctx_code",
+        "mcp_semctx_index_codebase",
+        "semctx-code",
     ] {
         assert_eq!(before(name, &json!({})), ToolUse::Semctx, "{name}");
     }
-    for name in ["Grep", "mcp__other__search_codebase", "semctx", "grep"] {
+    for name in ["Grep", "mcp__other__code", "semctx", "code"] {
         assert_ne!(before(name, &json!({})), ToolUse::Semctx, "{name}");
     }
 }

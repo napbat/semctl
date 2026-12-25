@@ -1,1 +1,0 @@
-Find where a symbol is defined, by exact and case-sensitive name (`verify_token` or `Foo::bar`). Returns each matching definition as `path:line:column` of its name, relative to the repository root, with the first lines of its declaration. A miss returns "Did you mean" names; retry with one. Graph languages: Rust, C#, Go, TypeScript/JavaScript, and C++.

@@ -47,8 +47,7 @@ pub(crate) enum SyncTarget {
 /// gets access, indexes the checkout, or renames a file. Automatic sync stops
 /// on it.
 ///
-/// `semctl daemon status` and `sync_status` report it, so it is also a wire
-/// type.
+/// `semctl daemon status` reports it, so it is also a wire type.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SyncRefusal {
     /// The codebase that the server refused, when the sync named one.
@@ -63,12 +62,6 @@ pub(crate) struct SyncRefusal {
     /// What a person can do about it.
     pub(crate) next: String,
 }
-
-/// What starts the automatic sync of a refused checkout again. The
-/// coordinator watches for exactly these changes (see
-/// `engine::coordinator::binding`).
-pub(crate) const REFUSAL_RESUMES: &str = "Automatic sync resumes after a new `semctl auth \
-     login`, a new `semctl index` of this checkout, or a call of `index_codebase`.";
 
 impl SyncRefusal {
     /// The folder at `root` has an ignore file under its former name. Its rules

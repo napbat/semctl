@@ -1,69 +1,26 @@
 //! The MCP request handler: `initialize`, `tools/list`, and `tools/call`.
 //!
-//! Every tool request passes through here, so the tool selection of the
-//! session, the call budget, and the result renderer apply to every tool in
-//! the same way.
+//! Every tool request passes through here, so the call budget and result
+//! renderer apply to both `code` and `index_codebase` in the same way.
 
 use rmcp::{
     ErrorData, RoleServer, ServerHandler,
     handler::server::tool::ToolCallContext,
     model::{
         CallToolRequestParams, CallToolResult, Implementation, InitializeRequestParams,
-        InitializeResult, IntoContents, ListToolsResult, PaginatedRequestParams,
-        ServerCapabilities, ServerInfo, Tool,
+        InitializeResult, ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerInfo,
+        Tool,
     },
     service::{NotificationContext, RequestContext},
 };
 use tokio::time::Instant;
-use tracing::{info, warn};
 
 use super::budget::{call_budget, deadline_result};
 use super::presentation::Presentation;
-use super::profile::ToolSelection;
 use super::{McpServer, envelope, registry, steering};
 use crate::client::PartialAnswer;
-use crate::query::{FailureKind, ToolError};
 
 impl McpServer {
-    /// The tools of this session.
-    ///
-    /// `initialize` decides the selection. A host cannot reach `tools/list` or
-    /// `tools/call` before it, because the transport answers every other
-    /// request before `initialize` with an error (see `pre_initialize`). A
-    /// test that drives a handler without `initialize` gets every tool.
-    fn selection(&self) -> &ToolSelection {
-        self.shared.selection.get_or_init(ToolSelection::full)
-    }
-
-    /// Decide the tools of this session from the configuration file, the
-    /// command-line flags, and the client that `initialize` names.
-    async fn select_tools(&self, client_name: &str, presentation: &Presentation) {
-        let config = match self.shared.context.tool_config.load().await {
-            Ok(config) => config,
-            Err(error) => {
-                // A broken config file must not stop the session; the flags
-                // and the client default still apply.
-                warn!(
-                    error = format!("{error:#}"),
-                    "ignoring the [mcp] table of an unreadable config"
-                );
-                crate::config::McpToolConfig::default()
-            }
-        };
-        let selection =
-            ToolSelection::resolve(&config, &self.shared.context.tool_flags, presentation);
-        info!(
-            client = client_name,
-            profile = %selection.profile,
-            source = %selection.source,
-            tools = selection.len(),
-            "selected the MCP tools of this session"
-        );
-        // A second `initialize` on one session is a host error; the first
-        // selection stays, so the listed tools never change under the host.
-        let _ = self.shared.selection.set(selection);
-    }
-
     /// How this session shows its tools. See `Shared::presentation`.
     fn presentation(&self) -> &Presentation {
         const UNKNOWN: &Presentation = &Presentation::UNKNOWN;
@@ -82,22 +39,20 @@ impl McpServer {
             crate::config::load().is_ok_and(|config| config.cached_codebase_for(&dir).is_some())
         })
         .await
-        // An unknown index state keeps every schema deferred, which is the
-        // behavior of a session without an index.
         .unwrap_or(false)
     }
 
     fn listed(&self) -> impl Iterator<Item = Tool> + '_ {
-        let selection = self.selection();
         let presentation = self.presentation();
         self.tool_router
             .list_all()
             .into_iter()
             .filter_map(move |tool| {
+                if presentation.native_code_tool && tool.name == "code" {
+                    return None;
+                }
                 let spec = registry::spec(&tool.name)?;
-                selection
-                    .enables(spec.name)
-                    .then(|| spec.describe(tool, presentation))
+                Some(spec.describe(tool, presentation))
             })
     }
 }
@@ -110,7 +65,6 @@ impl ServerHandler for McpServer {
     ) -> Result<InitializeResult, ErrorData> {
         let client_name = &request.client_info.name;
         let mut presentation = crate::host::presentation_of(client_name);
-        self.select_tools(client_name, &presentation).await;
         // Preloaded schemas and instructions cost context in every session, so
         // only a session whose checkout has an index gets them.
         let costs_context = presentation.preload.is_some() || presentation.reads_instructions;
@@ -118,20 +72,16 @@ impl ServerHandler for McpServer {
             presentation.preload = None;
             presentation.reads_instructions = false;
         }
-        // A second `initialize` on one session is a host error; the first
-        // decision stays, as for the selection.
         let _ = self.shared.presentation.set(presentation);
         context.peer.set_peer_info(request);
         let mut info = self.get_info();
-        // The session hook delivers the manual to a host that gets none here.
         if presentation.reads_instructions {
-            info.instructions = steering::instructions(self.selection(), presentation.preload);
+            info.instructions = Some(steering::instructions(presentation.preload));
         }
         Ok(info)
     }
 
     async fn on_initialized(&self, context: NotificationContext<RoleServer>) {
-        // A client that does not read the notification gets no stream of it.
         if self.presentation().sync_events {
             self.shared.sync_notifications.start(context.peer).await;
         } else {
@@ -139,34 +89,15 @@ impl ServerHandler for McpServer {
         }
     }
 
-    // `call_tool` gives every call its time budget and its record, refuses a
-    // tool outside the session's selection, and finishes every result through
-    // the one renderer.
-    //
-    // The budget goes to the tool through its `Extension<CallBudget>`
-    // parameter, and the tool passes it on explicitly. The timeout here is the
-    // backstop for work that no client request bounds, such as a wait for a
-    // gate. A client request fails earlier and says why. Edit tools have an
-    // unbounded budget and are never cut off.
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
         mut context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
         let spec = registry::spec(&request.name);
-        if let Some(spec) = spec
-            && !self.selection().enables(spec.name)
-        {
-            let error = ToolError::new(
-                spec.name,
-                FailureKind::InvalidArgument,
-                self.selection().disabled_reason(spec.name),
-            );
-            return Ok(CallToolResult::error(error.into_contents()));
-        }
         let op = spec.map_or("tool call", |spec| spec.name);
         let tool_deadline = self.shared.context.tool_deadline;
-        let budget = call_budget(&request.name, Instant::now(), tool_deadline);
+        let budget = call_budget(Instant::now(), tool_deadline);
         context.extensions.insert(budget.clone());
         let call = self
             .tool_router
@@ -175,6 +106,14 @@ impl ServerHandler for McpServer {
             Ok(result) => result?,
             Err(_) => deadline_result(op, tool_deadline),
         };
+        if result.is_error == Some(true)
+            || result
+                .meta
+                .as_ref()
+                .is_some_and(|meta| meta.contains_key("semctlFreshness"))
+        {
+            return Ok(result);
+        }
         let record = budget.take_record();
         let mut partial = budget.take_partial_answers();
         if let Some(subject) = &record.subject
@@ -194,20 +133,10 @@ impl ServerHandler for McpServer {
             }
             _ => None,
         };
-        // A result names the graph tools for its subject once per session.
-        let follow_up = record
-            .follow_up
-            .as_ref()
-            .filter(|_| result.is_error != Some(true))
-            .and_then(|follow_up| {
-                let line = steering::follow_up_line(follow_up, self.selection())?;
-                self.shared.follow_ups.claim(follow_up).then_some(line)
-            });
         Ok(envelope::finish(
             result,
             &record,
             &partial,
-            follow_up.as_deref(),
             freshness.as_ref(),
         ))
     }
@@ -225,27 +154,24 @@ impl ServerHandler for McpServer {
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
-        let spec = registry::spec(name)?;
-        if !self.selection().enables(spec.name) {
+        let presentation = self.presentation();
+        if presentation.native_code_tool && name == "code" {
             return None;
         }
+        let spec = registry::spec(name)?;
         self.tool_router
             .get(name)
             .cloned()
-            .map(|tool| spec.describe(tool, self.presentation()))
+            .map(|tool| spec.describe(tool, presentation))
     }
 
     fn get_info(&self) -> ServerInfo {
-        // ServerInfo is #[non_exhaustive] — start from default, then set
-        // the fields we care about.
         let mut info = ServerInfo::default();
         info.capabilities = ServerCapabilities::builder().enable_tools().build();
         info.server_info = Implementation::new("semctx", env!("CARGO_PKG_VERSION"))
             .with_title("semctx code intelligence")
-            .with_description("Search, navigate, and edit indexed code with semctl.")
+            .with_description("Query and index codebases with semctl.")
             .with_website_url(env!("CARGO_PKG_REPOSITORY"));
-        // Hosts can prepend server instructions to every tool description.
-        // The session hook delivers server.md once per context segment instead.
         info
     }
 }

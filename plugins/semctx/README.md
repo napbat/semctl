@@ -97,180 +97,26 @@ of OMP internal URLs (`omp://`,
 `local://`, `skill://`) or web URLs is not repository discovery, so the adapter
 does not send it to `semctl hook`.
 
-The OMP adapter reads the live tool registry to state how the session calls the
-tools: a package server is `mcp__semctx_*`, a marketplace server is
-`mcp__semctx_semctx_*`, and OMP offers a server with more than 12 tools as one
-shell command, `mcp-semctx_semctx <tool>`. Rust owns the
-corresponding guidance. When no server is mounted, hooks suppress MCP advice
-but retain clear/compact resets, so guidance can recover after MCP reconnects.
+The OMP adapter registers `code` directly as an essential native tool and reads
+the live tool registry to state how the session calls semctx tools. `semctl mcp`
+omits `code` for OMP so the model sees no duplicate tool, while keeping
+`index_codebase` and `notifications/semctl/sync_status`. When neither the
+native `code` tool nor the MCP server is mounted, hooks suppress semctx advice
+but retain clear/compact resets, so guidance can recover after reconnects.
 
-Tool presentation comes from the shared MCP server. Search results lead with a
-match count, numbered ranks and raw hybrid scores. Scores are query-relative,
-not confidence; weaker matches retain their separate heading. `batch_lookup`
-uses one table in caller order, keeping unmatched symbols and every location.
-Table cells escape untrusted delimiters.
-
-Source and outline bodies use language-tagged fences. Filename suffixes are
-display hints, not claims about semantic indexing support; unknown grammars
-remain readable as plain text. Mermaid and SVG source stays literal code rather
-than becoming a diagram or image. `read_source` keeps the selected range and
-source origin before the body, with its full revision and encoding afterward.
-Source text retains its original bytes, including CRLF and embedded fences.
-
-`sync_status` leads with the current failure or phase. It separates persisted
-catalog state, current local work, and the last recorded server job. Named
-embedded/deleted/failed and planned counts are not a processed/total ratio.
-Missing counters remain unknown. A completed or zero-file job does not prove
-checkout freshness. Job labels use Done, Running, Pending, and Failed. Complete
-native diagnostics remain in the original result. Status is a snapshot, not live
-push progress or an inferred server percentage or elapsed-time measurement.
-Correct the reported cause before retrying a failed first index. Local failures
-retain the reported retry schedule when one exists.
-
-Search source binding compares a bounded local byte snapshot with the ready
-content-plane full-file hash. Bound hits also require exact snippet bytes and
-agreement with supplied byte/line coordinates in that snapshot. Binding does not
-verify semantic symbol/focus identity or guarantee that bytes stay unchanged.
-Changed local bytes, mismatched ranges, and unavailable verification remain
-distinct, with native diagnostics preserved. Use host Read/Grep for current
-locations when binding is not established. Verification does not start a reindex;
-active local checkouts use their watcher and periodic reconciliation.
-`current_context` lists exact indexed-copy identities, canonical status, and the
-matching checkout. Codebase graph state is not a claim about each copy's
-freshness. Tool names and argument schemas stay stable. Failed operations set
-`isError` and retain their explanation.
-
-### OMP native inspector
-
-The adapter renders search, source, symbol lookup, reference, graph-analysis,
-and sync-status results inside their original OMP tool cards. Calls and results
-stay in the normal transcript. There is
-no above-editor result widget, second history, or replacement MCP tool. Each
-card owns its expansion state; concurrent calls cannot replace its results.
+### OMP native `code` tool and reload notes
 
 The extension requires OMP 19.2 or later, which draws extension UI with the
-reactive `@oh-my-pi/pi-tui`. It adds a `renderResult` hook to OMP's MCP tool
-prototype before the session mounts its MCP tools. The hook draws a semctl card
-only for exact raw semctx server and operation identities, and only while Tern
-draws the session. OMP reads the hook when it creates a card. Plain terminals
-keep OMP's stock MCP card. Tool refreshes receive the same presentation.
-Retained cards keep their state after reconnects.
-OMP still owns schemas, approvals, cancellation, the card head, status glyphs,
-elapsed time, and full-result expansion. The original MCP text and result
-details are unchanged. This integration does not require an OMP source patch or
-a custom executable.
+reactive `@oh-my-pi/pi-tui`. The native `code` tool (`code-tool.ts`) runs a
+short read-only TypeScript or JavaScript REPL program through `semctl code -`
+within one token budget (default 3,000 tokens; clamped to `400..=32000`).
 
-Plain-text search results put the exact query above a compact ranked table,
-without per-match Markdown headings or a separate weak-match section. Source
-previews, raw scores, copy/domain identity, and verification diagnostics remain
-below the table. Text score bars use the same query-relative scale as native
-relevance rails. A result set with only nonnegative scores uses the ratio to its
-highest score. A result set with any negative score uses the range from its
-lowest to highest score, with a 10% floor for the lowest score.
-Equal scores in a signed result set, missing scores, and non-finite scores keep
-an unknown scale. The MCP text table shows `—` when the scale is unavailable.
-
-Replacing the MCP executable does not reload an already-running OMP extension.
-Use `/restart` in an idle session to load the updated adapter. Session-history
-reload, `/reload-plugins`, and `/mcp reload` do not re-evaluate extension modules.
-Finish or preserve active work before restarting. Verify the loaded backend
-and live surface, not just configured paths.
-
-The renderer consumes versioned, typed `_meta.semctlDisplay` data, not parsed
-Markdown or model-facing `structuredContent`. Each payload is limited to 32 KiB.
-Match lists allow at most 32 total hits per call. Overflow omits their payload
-rather than silently showing a partial result. Graph previews have separate,
-explicit limits described below. Search metadata includes the nullable
-`indexWarning`. A warning badge with the text `index warning` in the card facts
-row shows it. The badge tooltip keeps the original freshness diagnostic.
-A missing or malformed warning field falls back
-to OMP's generic result card, so older producer metadata cannot hide a warning.
-Missing/invalid metadata, wrong origins, errors, and partial results also use
-the generic card.
-When the server returns a partial graph, the card shows the server warning
-above the result. A search budget notice appears before the matches.
-An open match distinguishes an expanded symbol from a chunk when the server
-reports the expansion state.
-
-OMP's card head shows the tool label and the query argument. Each match uses a
-native file chip with a file icon, linked filename, `line:column` position (the
-line span of a chunk without a position), and verification
-state. Rounded chips form one column in rank order. All chips take the width of
-the widest chip, so relevance bars and verification marks align at the right
-edge. Chip labels retain the complete returned path, including directories.
-Only the available row width can truncate a path. Hover or open Details to read
-the full location. Filenames use native link styling when a safe checkout link is available.
-Hover and expanded previews retain the symbol and
-reference context. An open preview occupies its own row.
-OMP's card disclosure opens the entire result.
-The card facts row leads the body. It shows the match count and a muted badge
-with the codebase identity.
-The badge text is the display name. Canonical copies add `· canonical`.
-The badge tooltip shows the codebase ID, checkout path, and copy.
-The match chips follow the facts row.
-No second result-list disclosure appears between chips.
-Plain terminals and noninteractive output keep OMP's stock MCP card.
-
-All match chips start folded. Select a chip to open or close its source preview
-in place. Multiple chips can stay open for comparison. Each open chip has a
-`Details` disclosure for its full location, qualified symbol, reference
-context, and codebase identity.
-Match chips fade and rise in with a short stagger on first appearance.
-Reduced-motion mode disables this arrival effect.
-
-Every scored match has a small relevance bar. The adapter uses native meters.
-Text bars appear only when meters are unavailable.
-Match chips, graph controls, and selected sources use the same
-40 by 4 pixel rail. Relevance rails sit 6 pixels from the location text.
-They use a rounded track and an accent fill.
-The fill eases when its value changes.
-Reduced-motion mode disables this transition.
-Hover the bar to see rank and score. Expanded results do not repeat
-scores. A result set with only nonnegative scores uses the ratio to its highest
-score. A result set with any negative score, such as reranker logits, uses each
-score's position between the lowest and highest result scores.
-The lowest score receives a 10% floor.
-Neither scale indicates confidence.
-Range-bar tooltips say
-“Bar: position between lowest and highest result scores · not confidence”.
-When a result set has equal signed scores, a missing score, or a non-finite
-score, its scored matches keep a solid neutral rail, not a dotted or animated
-progress indicator. An unavailable ratio also keeps a neutral rail.
-Matches without scores have no bar or reserved score space.
-The tooltip retains the raw score when available and explains a missing scale.
-
-Verification icons distinguish bound, changed-local, range-mismatch, and
-unverified/not-probed states. Hover and accessible labels explain the state and
-the available diagnostic. The reason appears before the verification limits.
-Open chips do not repeat verification prose. Binding checks source bytes and
-coordinates; it does not verify semantic symbol or focus identity.
-A compact glyph replaces the icon when renderer icons are unavailable.
-Definition, reference, caller, implementation, symbol-position, source-expansion,
-and batch lookups use the same compact chips. Reference context remains
-available without invented relevance scores. Batch results retain caller order
-and misses.
-Lookup source locations are not probed.
-Filename links navigate to the current checkout file. No duplicate file action
-appears below the chip. Links require matching, nonempty codebase identities and
-a relative path inside the selected checkout. They do not use indexed line
-fragments. Non-bound links explain that the indexed location remains unverified.
-Source numbering uses supplied valid coordinates. Native code blocks highlight
-the line of the reported name or occurrence, or the supplied chunk lines when
-the match has no position.
-Highlights stay inside the returned snippet and do not verify the current
-checkout. Invalid or missing snippet coordinates produce no highlight.
-
-Embedded source previews use bounded line windows and state when more lines
-exist. Full card expansion shows the complete returned source for
-`read_source` and opened match chips. Compact results show the first six
-matches. OMP's card disclosure reveals every returned match. Folding restores
-the compact preview. Reopening restores each chip's source selection.
-Result-card presentation makes no additional source requests.
-It does not combine calls automatically or claim token savings.
-
-Nested Eval calls use OMP's native trace presentation, not these custom result
-cards. Direct `batch_lookup` and parallel MCP calls use the normal-feed
-renderers.
+Replacing the `semctl` executable or extension source does not reload an
+already-running OMP extension. Use `/restart` in an idle session to load the
+updated adapter. Session-history reload, `/reload-plugins`, and `/mcp reload`
+do not re-evaluate extension modules. Finish or preserve active work before
+restarting. Verify the loaded backend and live surface, not just configured
+paths.
 
 ### OMP graph overview
 
@@ -818,8 +664,8 @@ jobs. One replaceable later-job observer reports current embedding progress;
 superseded jobs cannot publish completion for a newer job. No-op syncs add no
 job polling. The adapter has no polling timer.
 
-Idle is informational, not graph freshness or a completed index. Search
-freshness warnings and `sync_status` remain separate evidence. Producer resets
+Idle is informational, not graph freshness or a completed index. Freshness
+footers and `repo.status()` in `code` remain separate evidence. Producer resets
 clear completion and progress evidence. Previously visible checkouts retain a
 static unknown mark instead of flashing out of the composer. Session shutdown
 clears the slot. An abrupt transport loss cannot deliver a reset; its last
@@ -830,8 +676,6 @@ MCP stdout stays JSON-RPC, never ANSI escapes or Tern surface-protocol commands.
 
 The session hook loads `src/mcp/docs/instructions/server.md` once per context
 segment. Repeated startup, resume, prompt, and tool events do not reload it.
-The manual leaves out each block that names a tool outside the profile of the
-session.
 Clear and compaction events reset delivery. A prompt hook restores the manual
 when startup was missed.
 Delivery requires a session id and writable session state. The manual is local
@@ -842,16 +686,13 @@ field to every tool description. Claude Code shows the field once per session,
 up to 2 KB. When the launch checkout has a known index (a pinned codebase or a
 `semctl index` cache entry), a Claude Code session gets:
 
-- short instructions from `src/mcp/steering.rs`: which tool answers which
-  repository question, and what one call returns;
-- the `anthropic/alwaysLoad` tool metadata on `search_codebase`,
-  `find_definition`, `find_references`, and `who_calls`, so Claude Code sends
-  their schemas with the session instead of behind ToolSearch.
+- short instructions from `src/mcp/steering.rs`: when to use `code` and
+  `index_codebase`;
+- the `anthropic/alwaysLoad` tool metadata on `code`, so Claude Code sends its
+  schema with the session instead of deferring it behind ToolSearch.
 
-Claude Code defers every other MCP schema behind ToolSearch. A model that sees
-only tool names picks the names that match its own tools (`grep`,
-`read_source`) and does not learn what the graph tools return. A session
-without a known index gets neither, so an unindexed repository costs no schema.
+A session without a known index gets neither, so an unindexed repository costs
+no schema.
 
 Each tool retains its own documentation, schema, and annotations. Other
 MCP-only clients do not receive the session manual automatically. Keep
@@ -860,13 +701,5 @@ clients can still use the tools. The retrieval skill remains available to hosts
 that support Agent Skills.
 
 Results name files relative to the root of their codebase, never as host paths.
-A search, definition, or source result names the graph tools that answer the
-next question about its subject in a `next:` line, once per session for each
-kind of subject.
-
-The MCP server exposes symbolic edits as immediate, approved checkout actions.
-Each action consumes the server-generated plan internally at semctl's verified
-local mutation boundary; raw plans are not MCP tools. Rename, delete, body
-replacement, insertion, and `undo_edit` all carry write/destructive annotations.
-Keep those annotations, tool documentation, the server manual, and the skill in sync.
+Keep tool documentation, annotations, the server manual, and the skill in sync.
 The steering tests reject missing docs, phantom tools, and safety drift.

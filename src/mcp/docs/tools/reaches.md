@@ -1,1 +1,0 @@
-Trace value flow forward from an external boundary `from` (a library call moniker such as `env/var`, or a substring of one). Returns the external boundaries that the value reaches, or an empty result. Flow languages: Rust, C#, Go, TypeScript/JavaScript.

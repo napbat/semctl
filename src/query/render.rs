@@ -686,11 +686,11 @@ mod tests {
             ),
             (
                 "Deadline",
-                "the expansion deadline passed; use expand_chunk for more context",
+                "the expansion deadline passed; use `semctl graph expand` for more context",
             ),
             (
                 "ContentBudget",
-                "the body does not fit in the content budget of the server; use expand_chunk",
+                "the body does not fit in the content budget of the server; use `semctl graph expand`",
             ),
             (
                 "MultipleProjects",

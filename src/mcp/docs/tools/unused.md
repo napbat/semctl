@@ -1,1 +1,0 @@
-List definitions with no resolved incoming reference, one page at a time. Returns each definition with the reason and the graph-completeness caveat. Reflection, generated code, and other languages can still use a listed symbol.

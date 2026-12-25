@@ -1,1 +1,0 @@
-Report the effective binding of this session. Returns the server, tenant, codebase, checkout root, source identity, watcher state, indexed revision, graph freshness, and the indexed copies. Use it when a tool seems to answer about the wrong repository. Never includes credentials.

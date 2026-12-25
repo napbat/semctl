@@ -57,7 +57,7 @@ async fn a_new_first_index_returns_once_the_codebase_is_registered() {
         text.starts_with("first index started\ncodebase codebase-1\npath "),
         "{text}"
     );
-    assert!(text.contains("call sync_status every 60 seconds"), "{text}");
+    assert!(text.contains("first index is still running"), "{text}");
     assert!(text.contains("local Read/Grep"), "{text}");
     let gate = initial_gate_for_path(&server.shared.leases, &dir)
         .await
@@ -66,8 +66,8 @@ async fn a_new_first_index_returns_once_the_codebase_is_registered() {
     assert_eq!(gate.phase(None).await, FirstIndexPhase::Syncing);
 }
 
-/// `sync_status` reads the coordinator that owns the checkout. It must find
-/// the phase of a first index that is still open, and it must not wait.
+/// `checkout_status` reads the coordinator that owns the checkout. It must
+/// find the phase of a first index that is still open, and it must not wait.
 #[tokio::test]
 async fn the_checkout_status_carries_the_phase_of_the_open_first_index() {
     let (_temp, dir) = checkout().await;
@@ -101,7 +101,7 @@ async fn a_second_call_reports_the_first_index_in_progress_without_waiting() {
         text.starts_with("first index already in progress (syncing)\ncodebase codebase-1\npath "),
         "{text}"
     );
-    assert!(text.contains("call sync_status every 60 seconds"), "{text}");
+    assert!(text.contains("first index is still running"), "{text}");
 }
 
 /// Two calls race for one checkout. The one that does not win the claim must
@@ -130,7 +130,7 @@ async fn a_call_that_loses_the_registration_claim_reports_progress() {
         text.starts_with("first index already in progress (registering)\npath "),
         "{text}"
     );
-    assert!(text.contains("call sync_status"), "{text}");
+    assert!(text.contains("first index is still running"), "{text}");
 }
 
 #[tokio::test]
@@ -153,7 +153,7 @@ async fn a_completed_first_index_is_reported_complete() {
         text.starts_with("first index complete\ncodebase codebase-1\npath "),
         "{text}"
     );
-    assert!(text.ends_with("retrieval tools are available"), "{text}");
+    assert!(text.ends_with("`code` is available"), "{text}");
 }
 
 /// A failed first index stays retryable: the call does not answer from the

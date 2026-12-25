@@ -159,11 +159,16 @@ fn no_codebases() -> Value {
 }
 
 #[tokio::test]
-async fn mcp_scoped_search_works_from_an_unindexed_directory() {
+async fn mcp_code_queries_an_explicit_codebase_from_an_unindexed_directory() {
     let checkout = Checkout::new();
     fs::write(checkout.config.join("semctl/config.toml"), "").unwrap();
     let server = Server::start(|request| match request.path.as_str() {
+        "/v1/codebases/B" => json!({"success": true, "data": super::summary("B")}),
+        path if path.starts_with("/v1/codebases/B/graph/outline") => {
+            json!({"success": true, "data": {"path": "src/lib.rs", "entries": []}})
+        }
         path if path.starts_with("/v1/codebases?sourceId=") => no_codebases(),
+        path if path.starts_with("/v1/codebases?") => no_codebases(),
         _ => search_response(request, &json!([search_hit(Some("B"))])),
     });
     let mut child = checkout
@@ -186,20 +191,14 @@ async fn mcp_scoped_search_works_from_an_unindexed_directory() {
         json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
         json!({
             "jsonrpc": "2.0", "id": 2, "method": "tools/call",
-            "params": {"name": "search_codebase", "arguments": {
-                "query": "remote", "scope": "personal"
+            "params": {"name": "code", "arguments": {
+                "js": "find(\"remote function\")", "codebase": "B"
             }}
         }),
         json!({
             "jsonrpc": "2.0", "id": 3, "method": "tools/call",
-            "params": {"name": "search_codebase", "arguments": {
-                "query": "remote", "codebase_ids": ["B"], "copy": "canonical"
-            }}
-        }),
-        json!({
-            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
-            "params": {"name": "search_codebase", "arguments": {
-                "query": "remote", "scope": "personal", "codebase_ids": ["B"]
+            "params": {"name": "code", "arguments": {
+                "js": "find(\"remote function\")"
             }}
         }),
     ];
@@ -213,21 +212,20 @@ async fn mcp_scoped_search_works_from_an_unindexed_directory() {
         let (_, response) = mcp::response(
             &mut stdout,
             Duration::from_secs(10),
-            "MCP scoped search timed out",
+            "MCP code query timed out",
         )
         .await;
         assert_eq!(&response["id"], id, "{response}");
         if id == 1 {
             assert!(response["result"]["capabilities"]["tools"].is_object());
-        } else if id == 4 {
+        } else if id == 3 {
             assert_eq!(response["result"]["isError"], true, "{response}");
+            let text = response["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains("index_codebase"), "{text}");
         } else {
             assert_eq!(response["result"]["isError"], false, "{response}");
             let text = response["result"]["content"][0]["text"].as_str().unwrap();
-            assert!(text.contains("src/lib.rs:1-1"), "{text}");
-            assert!(text.contains("fn remote() {}"), "{text}");
-            assert!(!text.contains("checkout-a"), "{text}");
-            assert!(!text.contains("stale"), "{text}");
+            assert!(text.contains("src/lib.rs"), "{text}");
         }
     }
     drop(stdin);
@@ -241,24 +239,8 @@ async fn mcp_scoped_search_works_from_an_unindexed_directory() {
         .iter()
         .filter(|request| request.path == "/v1/search")
         .collect();
-    assert_eq!(searches.len(), 2);
-    assert_eq!(searches[0].body["scope"], "Personal");
-    assert_eq!(searches[1].body["codebaseIds"], json!(["B"]));
-    assert!(
-        searches
-            .iter()
-            .all(|request| request.body.get("codebaseId").is_none())
-    );
-    assert!(
-        searches
-            .iter()
-            .all(|request| !request.headers.contains_key("x-semctx-source-id"))
-    );
-    assert!(
-        requests
-            .iter()
-            .all(|request| !request.path.starts_with("/v1/codebases/A/files"))
-    );
+    assert_eq!(searches.len(), 1);
+    assert_eq!(searches[0].body["codebaseId"], "B");
 }
 
 #[tokio::test]

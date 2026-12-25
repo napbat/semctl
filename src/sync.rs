@@ -28,7 +28,7 @@ mod tests;
 mod upload;
 pub(crate) mod walker;
 
-pub(crate) use binding::{REFUSAL_RESUMES, SyncRefusal, SyncTarget, refusal};
+pub(crate) use binding::{SyncRefusal, SyncTarget, refusal};
 pub(crate) use cache::SyncCache;
 pub(crate) use owner::{SyncOwner, SyncPause};
 

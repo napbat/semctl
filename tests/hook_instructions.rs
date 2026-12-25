@@ -40,8 +40,8 @@ async fn hook(directory: &Path, session: &str, event: &str, source: &str) -> Opt
         "turn_id": "turn",
         "cwd": directory,
         "prompt": "Explain this supplied text.",
-        "tool_name": "mcp__semctx__grep",
-        "tool_input": { "pattern": "needle" }
+        "tool_name": "mcp__semctx__code",
+        "tool_input": { "js": "find(\"needle\")" }
     });
     let mut stdin = child.stdin.take().expect("piped hook stdin");
     stdin

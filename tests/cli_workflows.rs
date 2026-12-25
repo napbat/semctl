@@ -527,6 +527,9 @@ fn readiness_server(
             "/v1/codebases" | "/v1/codebases/A" => json!({
                 "id": "A", "slug": "a", "sourceKind": "Local"
             }),
+            "/v1/codebases/B" => json!({
+                "id": "B", "slug": "b", "sourceKind": "Local"
+            }),
             "/v1/codebases/A/sync" => json!({
                 "codebaseId": "A", "jobId": "first-index", "needContent": [], "toDelete": []
             }),
@@ -541,7 +544,7 @@ fn readiness_server(
                 })
             }
             "/v1/search" => {
-                if request.body["codebaseIds"] != json!(["B"]) {
+                if request.body["codebaseId"] != json!("B") {
                     assert!(
                         completed && !failed,
                         "search exposed an incomplete first index"
@@ -614,38 +617,35 @@ async fn index_codebase_returns_at_once_and_scoped_search_waits_for_the_first_em
             .await
             .expect("initial job must start");
         for (id, arguments) in [
-            (3, json!({"query": "main", "codebase_ids": ["A"]})),
-            (4, json!({"query": "main", "scope": "personal"})),
-            (5, json!({"query": "main", "codebase_ids": ["B"]})),
+            (3, json!({"js": "find(\"how main works\")"})),
+            (
+                4,
+                json!({"js": "find(\"how main works\")", "codebase": "B"}),
+            ),
         ] {
-            let search = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {
-                "name": "search_codebase", "arguments": arguments
+            let query = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {
+                "name": "code", "arguments": arguments
             }});
-            send(&mut stdin, &search).await;
+            send(&mut stdin, &query).await;
         }
         let (unrelated, response) = mcp::response(
             &mut stdout,
             Duration::from_secs(10),
-            "unrelated search must remain available",
+            "unrelated query must remain available",
         )
         .await;
-        assert_eq!(response["id"], 5, "{unrelated}");
+        assert_eq!(response["id"], 4, "{unrelated}");
         assert_eq!(server.request_count("/v1/search"), 1);
         complete.store(true, Ordering::Release);
-        let mut ids = Vec::new();
-        for _ in 0..2 {
-            let (line, response) = mcp::response(
-                &mut stdout,
-                Duration::from_secs(10),
-                "initial index must release waiting tools",
-            )
-            .await;
-            ids.push(response["id"].as_u64().unwrap());
-            assert_eq!(line.contains("embedding failed"), failed, "{line}");
-            assert_eq!(response["result"]["isError"], failed, "{line}");
-        }
-        ids.sort_unstable();
-        assert_eq!(ids, [3, 4]);
+        let (line, response) = mcp::response(
+            &mut stdout,
+            Duration::from_secs(10),
+            "initial index must release waiting tools",
+        )
+        .await;
+        assert_eq!(response["id"], 3, "{line}");
+        assert_eq!(line.contains("embedding failed"), failed, "{line}");
+        assert_eq!(response["result"]["isError"], failed, "{line}");
         drop(stdin);
         let output = tokio::time::timeout(Duration::from_secs(30), child.wait_with_output())
             .await
@@ -654,7 +654,7 @@ async fn index_codebase_returns_at_once_and_scoped_search_waits_for_the_first_em
         assert!(output.status.success(), "{:?}", output.stderr);
         assert_eq!(
             server.request_count("/v1/search"),
-            if failed { 1 } else { 3 }
+            if failed { 1 } else { 2 }
         );
     }
 }

@@ -7,6 +7,7 @@
 use std::{fmt, time::Duration};
 
 use rmcp::model::{Content, IntoContents};
+use serde::{Deserialize, Serialize};
 
 use crate::client::{ApiFailure, LoadingKind};
 
@@ -26,8 +27,89 @@ pub enum FailureKind {
     IndexPending,
     /// The first index of the codebase failed.
     IndexFailed,
-    /// An edit precondition failed. The edit changed no file.
-    Refused,
+}
+
+/// Serializable wire projection of [`FailureKind`] for daemon IPC responses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum FailureKindWire {
+    /// The server is still loading the code graph.
+    GraphLoading { after_ms: u64 },
+    /// The server is still loading the requested file.
+    FileLoading { after_ms: u64 },
+    /// The server, gateway, network, or credentials did not answer.
+    Unavailable,
+    /// The caller passed an invalid argument.
+    InvalidArgument,
+    /// The first index is still running.
+    IndexPending,
+    /// The first index failed.
+    IndexFailed,
+}
+
+impl From<FailureKind> for FailureKindWire {
+    fn from(kind: FailureKind) -> Self {
+        match kind {
+            FailureKind::GraphLoading { after } => Self::GraphLoading {
+                after_ms: u64::try_from(after.as_millis()).unwrap_or(u64::MAX),
+            },
+            FailureKind::FileLoading { after } => Self::FileLoading {
+                after_ms: u64::try_from(after.as_millis()).unwrap_or(u64::MAX),
+            },
+            FailureKind::Unavailable => Self::Unavailable,
+            FailureKind::InvalidArgument => Self::InvalidArgument,
+            FailureKind::IndexPending => Self::IndexPending,
+            FailureKind::IndexFailed => Self::IndexFailed,
+        }
+    }
+}
+
+impl From<FailureKindWire> for FailureKind {
+    fn from(kind: FailureKindWire) -> Self {
+        match kind {
+            FailureKindWire::GraphLoading { after_ms } => Self::GraphLoading {
+                after: Duration::from_millis(after_ms),
+            },
+            FailureKindWire::FileLoading { after_ms } => Self::FileLoading {
+                after: Duration::from_millis(after_ms),
+            },
+            FailureKindWire::Unavailable => Self::Unavailable,
+            FailureKindWire::InvalidArgument => Self::InvalidArgument,
+            FailureKindWire::IndexPending => Self::IndexPending,
+            FailureKindWire::IndexFailed => Self::IndexFailed,
+        }
+    }
+}
+
+/// Serializable wire projection of [`ToolError`] for daemon IPC responses.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ToolErrorWire {
+    /// Operation name (for example `"code"`).
+    pub(crate) op: String,
+    /// Typed failure classification.
+    #[serde(flatten)]
+    pub(crate) kind: FailureKindWire,
+    /// Full error detail chain.
+    pub(crate) detail: String,
+    /// Optional server-supplied next step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) next: Option<String>,
+}
+
+impl ToolErrorWire {
+    /// Reconstruct a [`ToolError`] from its wire representation.
+    pub(crate) fn into_tool_error(self) -> ToolError {
+        let op = match self.op.as_str() {
+            "index_codebase" => "index_codebase",
+            _ => "code",
+        };
+        ToolError {
+            op,
+            kind: self.kind.into(),
+            detail: self.detail,
+            next: self.next,
+        }
+    }
 }
 
 /// A failed tool call: the operation, the kind of failure, and the reason.
@@ -48,6 +130,16 @@ impl ToolError {
             kind,
             detail: detail.into(),
             next: None,
+        }
+    }
+
+    /// Convert this error into its serializable IPC wire representation.
+    pub(crate) fn to_wire(&self) -> ToolErrorWire {
+        ToolErrorWire {
+            op: self.op.to_owned(),
+            kind: self.kind.into(),
+            detail: self.detail.clone(),
+            next: self.next.clone(),
         }
     }
 
@@ -139,8 +231,8 @@ impl fmt::Display for ToolError {
         match self.kind {
             FailureKind::GraphLoading { after } => write!(
                 formatter,
-                "use search_codebase or grep now; they do not need the graph. \
-                 Try graph tools again in about {} s. sync_status reports index state.",
+                "use code with search(...) or repo.grep(...) now; they do not need the graph. \
+                 Try graph lookups again in about {} s. repo.status() reports index state.",
                 seconds(after)
             ),
             FailureKind::FileLoading { after } => write!(
@@ -156,14 +248,12 @@ impl fmt::Display for ToolError {
                 formatter.write_str("correct the argument and call again.")
             }
             FailureKind::IndexPending => formatter.write_str(
-                "call sync_status to follow the first index, and use local Read/Grep until it \
-                 completes.",
+                "use local Read/Grep until the first index completes, or check progress with \
+                 repo.status() in code.",
             ),
             FailureKind::IndexFailed => {
                 formatter.write_str("call index_codebase for this path to retry the first index.")
             }
-            FailureKind::Refused => formatter
-                .write_str("read the reason above, and do not repeat the same call unchanged."),
         }
     }
 }

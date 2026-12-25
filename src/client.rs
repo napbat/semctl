@@ -277,6 +277,7 @@ impl Client {
     /// Dropping the header IS the request: the server prefers the copy a
     /// caller names, then theirs, then canonical — so saying nothing about
     /// where you are standing asks for what the project publishes.
+    #[cfg(test)]
     #[must_use]
     pub fn for_canonical(&self) -> Self {
         let mut client = self.clone();
@@ -450,18 +451,6 @@ impl Client {
             .send(reqwest::Method::GET, path, None, Idempotency::Idempotent)
             .await?;
         unwrap_envelope(resp, "GET", &url).await
-    }
-
-    /// Like [`Self::get`], also returning the result headers: the truncation
-    /// of a result shortened by its content budget, and the rerank stage.
-    pub(crate) async fn get_budgeted<T: DeserializeOwned>(
-        &self,
-        path: &str,
-    ) -> Result<(T, ResultHeaders)> {
-        let (resp, url) = self
-            .send(reqwest::Method::GET, path, None, Idempotency::Idempotent)
-            .await?;
-        unwrap_budgeted(resp, "GET", &url).await
     }
 
     /// Like [`Self::get`], but returns `Ok(None)` on an API 404 instead of erroring —

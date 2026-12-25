@@ -5,7 +5,6 @@ use std::fmt::Write as _;
 use anyhow::{Context as _, Result};
 
 use crate::client::{Client, api};
-use crate::sync::{REFUSAL_RESUMES, SyncRefusal};
 
 use super::render::{markdown_cell, markdown_code, render_fenced, source_language_hint};
 use super::source::{fetch_source, verified_local_window};
@@ -120,14 +119,8 @@ pub async fn list_codebases(client: &Client) -> Result<String, ToolError> {
     }
 }
 
-/// The binding of this session as a table. `refusal` is the refusal that
-/// stopped the automatic sync of the checkout, when one did.
-pub async fn current_context(
-    client: &Client,
-    watcher_active: bool,
-    last_job_id: Option<&str>,
-    refusal: Option<&SyncRefusal>,
-) -> String {
+/// The binding of this CLI invocation as a table.
+pub async fn current_context(client: &Client) -> String {
     // Status probes report what is available now, without waiting for a restore.
     let client = client.available_snapshot();
     let tenant = client.tenant().await.unwrap_or_else(|| "(unset)".into());
@@ -144,13 +137,12 @@ pub async fn current_context(
     let mut out = format!(
         "| Field | Value |\n| --- | --- |\n\
          | server | {} |\n| tenant | {} |\n| codebase | {} |\n\
-         | checkout root | {} |\n| source identity | {} |\n| watcher | {} |\n",
+         | checkout root | {} |\n| source identity | {} |\n",
         markdown_cell(client.server_url()),
         markdown_cell(&tenant),
         markdown_cell(&codebase),
         markdown_cell(&root),
         markdown_cell(source.as_deref().unwrap_or("(none)")),
-        if watcher_active { "active" } else { "inactive" }
     );
 
     if codebase != "(unbound)" {
@@ -183,19 +175,6 @@ pub async fn current_context(
             )
             .expect("writing to a String cannot fail"),
         }
-    }
-    if let Some(job) = last_job_id {
-        writeln!(out, "| last session sync job | {} |", markdown_cell(job))
-            .expect("writing to a String cannot fail");
-    }
-    if let Some(refusal) = refusal {
-        writeln!(
-            out,
-            "| sync | {} |\n| next | {} |",
-            markdown_cell(&format!("stopped, no automatic retry: {}", refusal.reason)),
-            markdown_cell(&format!("{} {REFUSAL_RESUMES}", refusal.next)),
-        )
-        .expect("writing to a String cannot fail");
     }
     if codebase != "(unbound)" {
         out.push('\n');
@@ -282,8 +261,7 @@ pub async fn read_source(
     } else {
         None
     };
-    Ok(super::QueryOutput::new(out, display)
-        .with_follow_up(Some(super::FollowUp::File(content.path.clone()))))
+    Ok(super::QueryOutput::new(out, display))
 }
 
 pub struct SymbolSearchOptions<'a> {
@@ -520,7 +498,7 @@ pub fn render_edit_plan(plan: &api::WorkspaceEditPlan) -> Result<String> {
     serde_json::to_string_pretty(plan).context("render plan")
 }
 
-async fn fetch_codebases(client: &Client) -> Result<Vec<api::CodebaseSummary>> {
+pub(crate) async fn fetch_codebases(client: &Client) -> Result<Vec<api::CodebaseSummary>> {
     let mut all = Vec::new();
     for page in 0..MAX_CODEBASE_PAGES {
         let result = client

@@ -173,16 +173,12 @@ fn other_failures_render_a_failure_line_and_one_next_step() {
         ),
         (
             FailureKind::IndexPending,
-            "call sync_status to follow the first index, and use local Read/Grep until it \
-             completes.",
+            "use local Read/Grep until the first index completes, or check progress with \
+             repo.status() in code.",
         ),
         (
             FailureKind::IndexFailed,
             "call index_codebase for this path to retry the first index.",
-        ),
-        (
-            FailureKind::Refused,
-            "read the reason above, and do not repeat the same call unchanged.",
         ),
     ];
     for (kind, step) in cases {
@@ -210,8 +206,8 @@ fn graph_loading_guidance_puts_text_search_before_a_later_graph_call() {
         text,
         "find_definition: the server is still loading the code graph for this codebase \
          (GraphLoading).\ndetail: failed (HTTP 409 Conflict, GraphLoading)\n\
-         next: use search_codebase or grep now; they do not need the graph. \
-         Try graph tools again in about 20 s. sync_status reports index state."
+         next: use code with search(...) or repo.grep(...) now; they do not need the graph. \
+         Try graph lookups again in about 20 s. repo.status() reports index state."
     );
 }
 
@@ -365,4 +361,36 @@ async fn a_command_error_gets_the_next_step_of_its_api_failure() {
         crate::client::with_next_step(plain).to_string(),
         "no codebase for this directory"
     );
+}
+
+#[test]
+fn tool_error_wire_round_trips_every_failure_kind() {
+    let cases = [
+        ToolError::new(
+            "code",
+            FailureKind::GraphLoading {
+                after: Duration::from_secs(20),
+            },
+            "graph warming",
+        ),
+        ToolError::new(
+            "code",
+            FailureKind::FileLoading {
+                after: Duration::from_secs(15),
+            },
+            "file warming",
+        ),
+        ToolError::new("code", FailureKind::Unavailable, "server down"),
+        ToolError::new("code", FailureKind::InvalidArgument, "bad codebase"),
+        ToolError::new("code", FailureKind::IndexPending, "still indexing"),
+        ToolError::new("code", FailureKind::IndexFailed, "embedding failed"),
+    ];
+    for original in cases {
+        let json = serde_json::to_vec(&original.to_wire()).expect("serialize wire error");
+        let wire: super::ToolErrorWire =
+            serde_json::from_slice(&json).expect("deserialize wire error");
+        let restored = wire.into_tool_error();
+        assert_eq!(restored.kind, original.kind);
+        assert_eq!(restored.to_string(), original.to_string());
+    }
 }

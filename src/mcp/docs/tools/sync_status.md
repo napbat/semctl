@@ -1,1 +1,0 @@
-Report the index state of a codebase. Returns the first-index phase (registering, syncing, embedding, ready, or failed), catalog totals, local scan and upload work, the watcher, and the last server job with its named counters. Missing counters are unknown, not zero. During a first index, call it every 60 seconds. It never waits for the first index.

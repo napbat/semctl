@@ -22,6 +22,9 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+use crate::code::service::CodeExecution;
+use crate::query::ToolErrorWire;
+
 /// Wire version of the attach and control messages.
 pub(crate) const PROTOCOL: u32 = 1;
 
@@ -56,10 +59,13 @@ pub(crate) const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const ATTACH_ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Message kinds a daemon accepts from a client.
-const REQUEST_KINDS: &[&str] = &["attach", "status", "stop", "indexed_paths"];
+const REQUEST_KINDS: &[&str] = &["attach", "status", "stop", "indexed_paths", "code"];
 
 /// Message kinds a client accepts from a daemon.
 const RESPONSE_KINDS: &[&str] = &["attached", "rejected"];
+
+/// Message kinds a client accepts in answer to [`Request::Code`].
+const CODE_ANSWER_KINDS: &[&str] = &["ok", "err", "rejected"];
 
 /// A secret carried in the attach body.
 ///
@@ -116,10 +122,13 @@ pub(crate) struct SessionRequest {
     pub(crate) tool_deadline_secs: Option<u64>,
     /// Whether this session wants the update note.
     pub(crate) update_check: bool,
-    /// The `semctl mcp --profile` and `--tools` flags. A client that predates
-    /// the field omits it, which means no flags.
+    /// Optional offline JSON graph fixture path, from `SEMCTX_CODE_FIXTURE`.
     #[serde(default)]
-    pub(crate) tool_flags: crate::mcp::profile::McpToolFlags,
+    pub(crate) code_fixture: Option<PathBuf>,
+    /// Optional simulated fixture round-trip delay in milliseconds, from
+    /// `SEMCTX_CODE_SIMULATE_RTT_MS`.
+    #[serde(default)]
+    pub(crate) code_simulate_rtt_ms: u64,
 }
 
 /// The first line a client sends on a new connection.
@@ -156,6 +165,24 @@ pub(crate) enum Request {
         /// The last path component to match, such as `lib.rs`.
         file_name: String,
     },
+    /// Execute one `code` program in the shared daemon and answer with one
+    /// [`CodeAnswer`] line, then close.
+    Code {
+        /// Wire version. Must equal [`PROTOCOL`].
+        protocol: u32,
+        /// Client package version, for diagnostics.
+        version: String,
+        /// Invocation context for the request.
+        session: Box<SessionRequest>,
+        /// TypeScript or JavaScript program source.
+        js: String,
+        /// Optional output token cap.
+        #[serde(default)]
+        budget: Option<u32>,
+        /// Optional per-call codebase selector override.
+        #[serde(default)]
+        codebase: Option<String>,
+    },
 }
 
 /// The answer to [`Request::IndexedPaths`].
@@ -164,6 +191,68 @@ pub(crate) struct IndexedPaths {
     /// The matching checkout-relative paths, with `/` separators. `None` when
     /// the daemon has no scan of that checkout to answer from.
     pub(crate) paths: Option<Vec<String>>,
+}
+
+/// The single-line JSON answer to [`Request::Code`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum CodeAnswer {
+    /// Execution succeeded and produced rendered output and metadata.
+    Ok {
+        /// Wire version. Must equal [`PROTOCOL`].
+        protocol: u32,
+        /// Daemon package version, for diagnostics.
+        version: String,
+        /// Rendered text, warnings, freshness, update notice, and metrics.
+        execution: Box<CodeExecution>,
+    },
+    /// Execution failed with a typed tool error.
+    Err {
+        /// Wire version. Must equal [`PROTOCOL`].
+        protocol: u32,
+        /// Daemon package version, for diagnostics.
+        version: String,
+        /// Serializable tool error reconstructed on the client.
+        error: ToolErrorWire,
+    },
+    /// The daemon refused the request before execution.
+    Rejected {
+        /// Wire version. Must equal [`PROTOCOL`].
+        protocol: u32,
+        /// Daemon package version, for diagnostics.
+        version: String,
+        /// Human-readable refusal reason carrying no secret.
+        reason: String,
+    },
+}
+
+impl CodeAnswer {
+    /// Build a successful answer for [`Request::Code`].
+    pub(crate) fn ok(version: impl Into<String>, execution: CodeExecution) -> Self {
+        Self::Ok {
+            protocol: PROTOCOL,
+            version: version.into(),
+            execution: Box::new(execution),
+        }
+    }
+
+    /// Build a tool-error answer for [`Request::Code`].
+    pub(crate) fn err(version: impl Into<String>, error: ToolErrorWire) -> Self {
+        Self::Err {
+            protocol: PROTOCOL,
+            version: version.into(),
+            error,
+        }
+    }
+
+    /// Build a refused answer for [`Request::Code`].
+    pub(crate) fn rejected(version: impl Into<String>, reason: impl Into<String>) -> Self {
+        Self::Rejected {
+            protocol: PROTOCOL,
+            version: version.into(),
+            reason: reason.into(),
+        }
+    }
 }
 
 impl Request {
@@ -192,6 +281,24 @@ impl Request {
             protocol: PROTOCOL,
             root,
             file_name: file_name.into(),
+        }
+    }
+
+    /// Build a one-shot `code` execution request for this build's version.
+    pub(crate) fn code(
+        version: impl Into<String>,
+        session: SessionRequest,
+        js: String,
+        budget: Option<u32>,
+        codebase: Option<String>,
+    ) -> Self {
+        Self::Code {
+            protocol: PROTOCOL,
+            version: version.into(),
+            session: Box::new(session),
+            js,
+            budget,
+            codebase,
         }
     }
 }
@@ -353,6 +460,11 @@ pub(crate) fn decode_response(line: &[u8]) -> Result<Response, HandshakeError> {
     decode(line, RESPONSE_KINDS)
 }
 
+/// Decode one daemon-to-client answer to [`Request::Code`].
+pub(crate) fn decode_code_answer(line: &[u8]) -> Result<CodeAnswer, HandshakeError> {
+    decode(line, CODE_ANSWER_KINDS)
+}
+
 /// Read one byte, or report the end of the stream.
 async fn read_byte_async<R: AsyncRead + Unpin + ?Sized>(reader: &mut R) -> io::Result<Option<u8>> {
     let mut byte = [0u8; 1];
@@ -384,6 +496,21 @@ pub(crate) async fn read_answer_async<R: AsyncRead + Unpin + ?Sized>(
     reader: &mut R,
 ) -> Result<Vec<u8>, HandshakeError> {
     read_bounded(reader, MAX_ANSWER_BYTES).await
+}
+
+/// Read one `code` RPC answer, bounded by [`MAX_ANSWER_BYTES`] and `timeout`.
+///
+/// A `code` call can run up to the session's `tool_deadline` (up to 600 s),
+/// so its read timeout follows the caller's deadline rather than
+/// [`EXCHANGE_TIMEOUT`].
+pub(crate) async fn read_code_answer_async<R: AsyncRead + Unpin + ?Sized>(
+    reader: &mut R,
+    timeout: Duration,
+) -> Result<Vec<u8>, HandshakeError> {
+    match tokio::time::timeout(timeout, read_line_unbounded(reader, MAX_ANSWER_BYTES)).await {
+        Ok(result) => result,
+        Err(_elapsed) => Err(HandshakeError::TimedOut),
+    }
 }
 
 /// Read the daemon's attach answer, inside [`ATTACH_ANSWER_TIMEOUT`].
@@ -472,309 +599,4 @@ async fn write_bounded<W: AsyncWrite + Unpin + ?Sized, T: Serialize>(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{
-        HandshakeError, MAX_ANSWER_BYTES, MAX_LINE_BYTES, PROTOCOL, Request, Response,
-        SessionRequest, Token, decode, decode_request, decode_response, encode, read_answer_async,
-        read_attach_answer_async, read_line_async, write_answer_async, write_line_async,
-    };
-    use std::path::PathBuf;
-
-    fn session() -> SessionRequest {
-        SessionRequest {
-            cwd: PathBuf::from("/abs/path"),
-            server: Some("https://example.invalid".to_string()),
-            tenant: None,
-            codebase: None,
-            token: Some(Token::new("super-secret-value")),
-            resync_secs: Some(30),
-            tool_deadline_secs: Some(45),
-            update_check: true,
-            tool_flags: crate::mcp::profile::McpToolFlags {
-                profile: Some("core".into()),
-                tools: vec!["reaches".into()],
-            },
-        }
-    }
-
-    #[test]
-    fn attach_request_round_trips_through_one_line() {
-        let line = encode(&Request::attach("0.2.0", session())).expect("encode attach");
-        assert_eq!(line.last(), Some(&b'\n'));
-        let decoded = decode_request(&line).expect("decode attach");
-        let Request::Attach {
-            protocol,
-            version,
-            session,
-        } = decoded
-        else {
-            panic!("expected an attach request");
-        };
-        assert_eq!(protocol, PROTOCOL);
-        assert_eq!(version, "0.2.0");
-        assert_eq!(session.cwd, PathBuf::from("/abs/path"));
-        assert_eq!(
-            session.token.as_ref().map(Token::expose),
-            Some("super-secret-value")
-        );
-        assert_eq!(session.resync_secs, Some(30));
-        assert_eq!(session.tool_deadline_secs, Some(45));
-        assert!(session.update_check);
-    }
-
-    /// A client that predates `tool_deadline_secs` must still attach, and the
-    /// daemon reads its silence as "use the default".
-    #[test]
-    fn an_attach_body_without_a_tool_deadline_decodes_to_none() {
-        let line = br#"{"kind":"attach","protocol":1,"version":"0.2.0","session":{"cwd":"/abs/path","update_check":true}}"#;
-        let Ok(Request::Attach { session, .. }) = decode_request(line) else {
-            panic!("an older client's attach body must decode");
-        };
-        assert_eq!(session.tool_deadline_secs, None);
-    }
-
-    #[test]
-    fn status_and_stop_requests_round_trip() {
-        let status = encode(&Request::status()).expect("encode status");
-        assert!(matches!(
-            decode_request(&status),
-            Ok(Request::Status { protocol }) if protocol == PROTOCOL
-        ));
-        let stop = encode(&Request::stop()).expect("encode stop");
-        assert!(matches!(
-            decode_request(&stop),
-            Ok(Request::Stop { protocol }) if protocol == PROTOCOL
-        ));
-    }
-
-    #[test]
-    fn an_indexed_path_request_round_trips_with_its_root_and_file_name() {
-        let line = encode(&Request::indexed_paths(PathBuf::from("/repo"), "lib.rs"))
-            .expect("encode indexed_paths");
-
-        let Ok(Request::IndexedPaths {
-            protocol,
-            root,
-            file_name,
-        }) = decode_request(&line)
-        else {
-            panic!("an indexed-path request decodes");
-        };
-        assert_eq!(protocol, PROTOCOL);
-        assert_eq!(root, PathBuf::from("/repo"));
-        assert_eq!(file_name, "lib.rs");
-    }
-
-    #[test]
-    fn attached_and_rejected_responses_round_trip() {
-        let attached = encode(&Response::attached("0.2.0", "session-1")).expect("encode attached");
-        let Ok(Response::Attached {
-            protocol,
-            version,
-            session_id,
-        }) = decode_response(&attached)
-        else {
-            panic!("expected an attached response");
-        };
-        assert_eq!(protocol, PROTOCOL);
-        assert_eq!(version, "0.2.0");
-        assert_eq!(session_id, "session-1");
-
-        let rejected = encode(&Response::rejected("0.2.0", "no")).expect("encode rejected");
-        let Ok(Response::Rejected { reason, .. }) = decode_response(&rejected) else {
-            panic!("expected a rejected response");
-        };
-        assert_eq!(reason, "no");
-    }
-
-    #[test]
-    fn kind_names_match_the_documented_wire_form() {
-        let line = encode(&Request::attach("0.2.0", session())).expect("encode attach");
-        let text = String::from_utf8(line).expect("attach line is utf-8");
-        assert!(text.contains("\"kind\":\"attach\""), "{text}");
-        let line = encode(&Response::attached("0.2.0", "s")).expect("encode attached");
-        let text = String::from_utf8(line).expect("attached line is utf-8");
-        assert!(text.contains("\"kind\":\"attached\""), "{text}");
-    }
-
-    #[tokio::test]
-    async fn oversized_line_is_rejected_before_it_is_parsed() {
-        let mut oversized = vec![b'x'; MAX_LINE_BYTES + 16];
-        oversized.push(b'\n');
-        let error = read_line_async(&mut oversized.as_slice())
-            .await
-            .expect_err("too long");
-        assert!(matches!(error, HandshakeError::LineTooLong), "{error:?}");
-    }
-
-    /// The attach answer gets a longer wait, not a longer line: its bound is
-    /// still the handshake bound.
-    #[tokio::test]
-    async fn the_attach_answer_reader_keeps_the_handshake_line_bound() {
-        let mut oversized = vec![b'x'; MAX_LINE_BYTES + 16];
-        oversized.push(b'\n');
-        let error = read_attach_answer_async(&mut oversized.as_slice())
-            .await
-            .expect_err("too long");
-        assert!(matches!(error, HandshakeError::LineTooLong), "{error:?}");
-
-        let mut wire: Vec<u8> = Vec::new();
-        write_line_async(&mut wire, &Response::attached("0.2.0", "s"))
-            .await
-            .expect("write attached");
-        let line = read_attach_answer_async(&mut wire.as_slice())
-            .await
-            .expect("read the attach answer");
-        assert!(matches!(
-            decode_response(&line),
-            Ok(Response::Attached { .. })
-        ));
-    }
-
-    #[tokio::test]
-    async fn a_line_at_the_limit_is_accepted() {
-        let mut line = vec![b'x'; MAX_LINE_BYTES - 1];
-        line.push(b'\n');
-        let read = read_line_async(&mut line.as_slice())
-            .await
-            .expect("line at the limit");
-        assert_eq!(read.len(), MAX_LINE_BYTES - 1);
-    }
-
-    /// A status answer carries one entry per checkout. The daemon serves a
-    /// thousand of them, so the answer must not be cut off at the handshake
-    /// bound.
-    #[tokio::test]
-    async fn a_control_answer_may_be_longer_than_a_handshake_line() {
-        let long = "c".repeat(MAX_LINE_BYTES * 2);
-        let mut wire = Vec::new();
-        write_answer_async(&mut wire, &long)
-            .await
-            .expect("write an answer above the handshake bound");
-        let error = read_line_async(&mut wire.as_slice())
-            .await
-            .expect_err("the handshake bound still applies to a handshake line");
-        assert!(matches!(error, HandshakeError::LineTooLong), "{error:?}");
-
-        let read = read_answer_async(&mut wire.as_slice())
-            .await
-            .expect("read the answer");
-        let decoded: String = serde_json::from_slice(&read).expect("decode the answer");
-        assert_eq!(decoded, long);
-    }
-
-    #[tokio::test]
-    async fn an_answer_above_the_answer_bound_is_refused() {
-        let error = write_answer_async(&mut Vec::new(), &"c".repeat(MAX_ANSWER_BYTES))
-            .await
-            .expect_err("above the answer bound");
-        assert!(matches!(error, HandshakeError::LineTooLong), "{error:?}");
-    }
-
-    #[test]
-    fn oversized_message_is_rejected_by_the_encoder() {
-        let mut oversized = session();
-        oversized.codebase = Some("c".repeat(MAX_LINE_BYTES));
-        let error = encode(&Request::attach("0.2.0", oversized)).expect_err("too long");
-        assert!(matches!(error, HandshakeError::LineTooLong), "{error:?}");
-    }
-
-    #[test]
-    fn mismatched_protocol_is_rejected() {
-        let line = br#"{"kind":"status","protocol":99}"#;
-        let error = decode_request(line).expect_err("protocol mismatch");
-        assert!(
-            matches!(
-                error,
-                HandshakeError::ProtocolMismatch {
-                    expected: PROTOCOL,
-                    received: 99
-                }
-            ),
-            "{error:?}"
-        );
-    }
-
-    #[test]
-    fn unknown_kind_is_rejected() {
-        let line = br#"{"kind":"detach","protocol":1}"#;
-        let error = decode_request(line).expect_err("unknown kind");
-        assert!(
-            matches!(&error, HandshakeError::UnknownKind(kind) if kind == "detach"),
-            "{error:?}"
-        );
-    }
-
-    #[test]
-    fn a_response_kind_is_not_accepted_as_a_request() {
-        let line = encode(&Response::attached("0.2.0", "s")).expect("encode attached");
-        let error = decode_request(&line).expect_err("wrong direction");
-        assert!(
-            matches!(&error, HandshakeError::UnknownKind(kind) if kind == "attached"),
-            "{error:?}"
-        );
-    }
-
-    #[test]
-    fn a_malformed_line_is_rejected() {
-        let error = decode_request(b"not json").expect_err("malformed");
-        assert!(matches!(error, HandshakeError::Malformed(_)), "{error:?}");
-    }
-
-    #[test]
-    fn debug_of_an_attach_request_hides_the_token() {
-        let rendered = format!("{:?}", Request::attach("0.2.0", session()));
-        assert!(!rendered.contains("super-secret-value"), "{rendered}");
-        assert!(rendered.contains("Token(redacted)"), "{rendered}");
-    }
-
-    #[test]
-    fn debug_of_a_token_hides_the_secret() {
-        let rendered = format!("{:?}", Token::new("super-secret-value"));
-        assert_eq!(rendered, "Token(redacted)");
-    }
-
-    #[tokio::test]
-    async fn a_written_line_reads_back_as_the_same_message() {
-        let mut wire: Vec<u8> = Vec::new();
-        write_line_async(&mut wire, &Response::attached("0.2.0", "s"))
-            .await
-            .expect("write attached");
-        let mut source = wire.as_slice();
-        let line = read_line_async(&mut source).await.expect("read attached");
-        assert!(matches!(
-            decode_response(&line),
-            Ok(Response::Attached { .. })
-        ));
-
-        let mut wire: Vec<u8> = Vec::new();
-        write_line_async(&mut wire, &Request::status())
-            .await
-            .expect("write status");
-        let mut source = wire.as_slice();
-        let line = read_line_async(&mut source).await.expect("read status");
-        assert!(matches!(decode_request(&line), Ok(Request::Status { .. })));
-    }
-
-    #[tokio::test]
-    async fn asynchronous_read_stops_at_the_newline_byte() {
-        let mut source: &[u8] = b"{\"kind\":\"stop\",\"protocol\":1}\nleftover";
-        let line = read_line_async(&mut source).await.expect("read stop");
-        assert!(matches!(decode_request(&line), Ok(Request::Stop { .. })));
-        assert_eq!(source, b"leftover");
-    }
-
-    #[tokio::test]
-    async fn asynchronous_read_reports_a_closed_peer() {
-        let mut source: &[u8] = b"partial";
-        let error = read_line_async(&mut source).await.expect_err("closed");
-        assert!(matches!(error, HandshakeError::Closed), "{error:?}");
-    }
-
-    #[test]
-    fn an_empty_known_kind_list_rejects_every_line() {
-        let error = decode::<Request>(br#"{"kind":"status","protocol":1}"#, &[])
-            .expect_err("no kind is known");
-        assert!(matches!(error, HandshakeError::UnknownKind(_)), "{error:?}");
-    }
-}
+mod tests;
