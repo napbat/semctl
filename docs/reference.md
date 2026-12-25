@@ -88,6 +88,11 @@ and lists server copies with their exact identities, canonical flag, revision,
 and file count. A copy matches only when its source identity equals the
 checkout's; codebase graph state does not prove per-copy freshness.
 
+`repo.status()` in `code` describes the copy that matches this checkout, else
+the canonical copy, and names it in `copy`. A failed request for the copies or
+the file counts is an error. `sync` holds the phase, the progress, and the
+reason of a failed, refused, or paused sync, when semctl syncs the checkout.
+
 ## Grammar-native edit guarantees
 
 `semctl edit apply` and `semctl edit undo` share one local transaction engine

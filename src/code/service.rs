@@ -15,7 +15,7 @@ use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
 use super::model::{CodeMetrics, CodeRequest};
-use super::{qualify_partial_text, resolve_fixture_root, run_code, run_live_code};
+use super::{LiveTarget, qualify_partial_text, resolve_fixture_root, run_code, run_live_code};
 use crate::client::{self, Client, PartialAnswer};
 use crate::codebase::selector::{self, Selector};
 use crate::engine::Engine;
@@ -23,7 +23,7 @@ use crate::engine::coordinator::CheckoutCoordinator;
 use crate::engine::registry::{CheckoutKey, CoordinatorLease};
 use crate::mcp::budget::{CallBudget, call_budget};
 use crate::mcp::freshness::{Freshness, resolve_freshness};
-use crate::mcp::readiness::wait_for_gate;
+use crate::mcp::readiness::{wait_for_codebase, wait_for_gate};
 use crate::mcp::selector_error;
 use crate::query::{FailureKind, ToolError};
 use crate::session::SessionContext;
@@ -149,18 +149,22 @@ async fn execute_inner(
     )
     .await?;
     let coordinator = lease.as_ref().map(|held| held.coordinator().clone());
-    let request = CodeRequest::new(input.js, input.budget);
-    execute_live_resolved(
-        context,
+    let ready = Box::pin(await_first_index(
         engine,
         &base,
+        client.codebase_raw().map(str::to_owned),
+        coordinator.clone(),
+        mode,
+        budget,
+    ));
+    let target = LiveTarget {
         client,
         fallback_root,
         coordinator,
-        budget,
-        request,
-    )
-    .await
+        ready,
+    };
+    let request = CodeRequest::new(input.js, input.budget);
+    execute_live_resolved(context, engine, &base, target, budget, request).await
 }
 
 /// Execute one offline fixture `code` call against `engine`'s fixture cache.
@@ -217,26 +221,18 @@ pub(crate) async fn execute_fixture(
 ///
 /// Both `McpServer::code` and [`execute`] call this function so MCP, daemon
 /// IPC, and standalone CLI produce identical semantics.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Passes explicit session, engine, client, coordinator, budget, and request without ambient state"
-)]
 pub(crate) async fn execute_live_resolved(
     context: &SessionContext,
     engine: &Arc<Engine>,
     base: &Client,
-    client: Client,
-    fallback_root: PathBuf,
-    coordinator: Option<Arc<CheckoutCoordinator>>,
+    mut target: LiveTarget<'_>,
     budget: &CallBudget,
     request: CodeRequest,
 ) -> Result<CodeExecution, ToolError> {
-    let mut output = Box::pin(run_live_code(
-        budget.for_call(client.clone()),
-        fallback_root,
-        request,
-    ))
-    .await?;
+    let client = target.client.clone();
+    let coordinator = target.coordinator.clone();
+    target.client = budget.for_call(target.client);
+    let mut output = Box::pin(run_live_code(target, request)).await?;
     let mut partial = budget.take_partial_answers();
     if let Some(coordinator) = &coordinator
         && partial.iter().any(PartialAnswer::needs_local_sync)
@@ -275,7 +271,8 @@ pub(crate) async fn execute_live_resolved(
 }
 
 /// Resolve the target codebase client, local fallback root, and optional
-/// coordinator lease for a one-shot live `code` request.
+/// coordinator lease for a one-shot live `code` request. It does not wait for
+/// a first index to complete: see [`await_first_index`].
 async fn resolve_live(
     context: &SessionContext,
     engine: &Arc<Engine>,
@@ -292,6 +289,32 @@ async fn resolve_live(
         return resolve_pinned(context, engine, base, pinned, mode, budget).await;
     }
     resolve_launch_checkout(context, engine, base, mode, budget).await
+}
+
+/// Wait for the first index of the resolved checkout. A codebase without a
+/// leased checkout waits for each first index of that codebase in the engine.
+async fn await_first_index(
+    engine: &Arc<Engine>,
+    base: &Client,
+    codebase_id: Option<String>,
+    coordinator: Option<Arc<CheckoutCoordinator>>,
+    mode: ExecutionMode,
+    budget: &CallBudget,
+) -> Result<(), ToolError> {
+    if let Some(coordinator) = coordinator {
+        return match coordinator.gate().await {
+            Some(gate) => wait_for_gate(&gate, budget)
+                .await
+                .map_err(|not_ready| not_ready.into_tool_error("code")),
+            None => Ok(()),
+        };
+    }
+    match codebase_id {
+        Some(id) if mode == ExecutionMode::Shared => {
+            await_codebase_gates(engine, base, &id, budget).await
+        }
+        _ => Ok(()),
+    }
 }
 
 async fn resolve_explicit_selector(
@@ -322,12 +345,9 @@ async fn resolve_pinned(
         Selector::Directory(dir) => {
             resolve_directory_checkout(context, engine, base, &dir, mode, budget).await
         }
-        Selector::Id(id) => {
+        Selector::Id(_) => {
             let client = attach_local_root(base.clone(), &context.cwd);
-            let lease = attach_client_checkout(context, engine, &client, mode, budget).await?;
-            if mode == ExecutionMode::Shared && lease.is_none() {
-                await_codebase_gates(engine, base, &id, budget).await?;
-            }
+            let lease = attach_client_checkout(context, engine, &client, mode).await;
             let fallback = launch_dir(&context.cwd).await;
             Ok((client, fallback, lease))
         }
@@ -349,10 +369,7 @@ async fn resolve_explicit_id(
     {
         Ok(Some(_)) => {
             let client = attach_local_root(base.clone().with_codebase(id.to_owned()), &context.cwd);
-            let lease = attach_client_checkout(context, engine, &client, mode, budget).await?;
-            if mode == ExecutionMode::Shared && lease.is_none() {
-                await_codebase_gates(engine, base, id, budget).await?;
-            }
+            let lease = attach_client_checkout(context, engine, &client, mode).await;
             let fallback = launch_dir(&context.cwd).await;
             Ok((client, fallback, lease))
         }
@@ -392,15 +409,7 @@ async fn resolve_directory_checkout(
         .clone()
         .with_codebase(selected.id)
         .with_local_root(Some(selected.root.clone()));
-    let lease = attach_root(
-        context,
-        engine,
-        client.clone(),
-        selected.root.clone(),
-        mode,
-        budget,
-    )
-    .await?;
+    let lease = attach_client_checkout(context, engine, &client, mode).await;
     Ok((client, selected.root, lease))
 }
 
@@ -467,16 +476,14 @@ async fn resolve_launch_checkout(
         }
     };
 
-    let client = attach_local_root(base.clone().with_codebase(id.clone()), &context.cwd);
-    let lease = attach_client_checkout(context, engine, &client, mode, budget).await?;
-    if mode == ExecutionMode::Shared && lease.is_none() {
-        await_codebase_gates(engine, base, &id, budget).await?;
-    }
+    let client = attach_local_root(base.clone().with_codebase(id), &context.cwd);
+    let lease = attach_client_checkout(context, engine, &client, mode).await;
     Ok((client, dir, lease))
 }
 
 /// Reuse a warm coordinator for `(base, root)` if one already exists in the
-/// engine registry, waiting on any active first-index gate first.
+/// engine registry. A first index that still registers its codebase is waited
+/// for, because no request can name the codebase before.
 async fn warm_checkout(
     engine: &Arc<Engine>,
     base: &Client,
@@ -487,16 +494,18 @@ async fn warm_checkout(
     let Some(lease) = engine.registry().lease_existing(&key) else {
         return Ok(None);
     };
+    let mut registered = None;
     if let Some(gate) = lease.coordinator().gate().await {
-        wait_for_gate(&gate, budget)
+        wait_for_codebase(&gate, budget)
             .await
             .map_err(|not_ready| not_ready.into_tool_error("code"))?;
+        registered = gate.codebase().await;
     }
     let status = lease.coordinator().status().await;
     if status.refusal.is_some() {
         return Ok(None);
     }
-    let Some(id) = status.codebase_id else {
+    let Some(id) = status.codebase_id.or(registered) else {
         return Ok(None);
     };
     let client = base
@@ -506,55 +515,26 @@ async fn warm_checkout(
     Ok(Some((client, lease)))
 }
 
+/// Lease the coordinator of the local checkout of `client`. A standalone
+/// process, or a client without a checkout, has none.
 async fn attach_client_checkout(
     context: &SessionContext,
     engine: &Arc<Engine>,
     client: &Client,
     mode: ExecutionMode,
-    budget: &CallBudget,
-) -> Result<Option<CoordinatorLease>, ToolError> {
-    let Some(root) = client.local_root() else {
-        return Ok(None);
-    };
-    attach_root(
-        context,
-        engine,
-        client.clone(),
-        root.to_path_buf(),
-        mode,
-        budget,
-    )
-    .await
-}
-
-async fn attach_root(
-    context: &SessionContext,
-    engine: &Arc<Engine>,
-    client: Client,
-    root: PathBuf,
-    mode: ExecutionMode,
-    budget: &CallBudget,
-) -> Result<Option<CoordinatorLease>, ToolError> {
+) -> Option<CoordinatorLease> {
     if mode == ExecutionMode::Standalone {
-        return Ok(None);
+        return None;
     }
-    let lease = match engine
+    let root = client.local_root()?;
+    engine
         .registry()
-        .attach(client, root.clone(), context.resync_secs)
+        .attach(client.clone(), root.to_path_buf(), context.resync_secs)
         .await
-    {
-        Ok(lease) => lease,
-        Err(reason) => {
+        .inspect_err(|reason| {
             warn!(root = %root.display(), %reason, "could not keep this checkout in sync");
-            return Ok(None);
-        }
-    };
-    if let Some(gate) = lease.coordinator().gate().await {
-        wait_for_gate(&gate, budget)
-            .await
-            .map_err(|not_ready| not_ready.into_tool_error("code"))?;
-    }
-    Ok(Some(lease))
+        })
+        .ok()
 }
 
 /// Wait on any first-index gate in the shared engine registry that matches

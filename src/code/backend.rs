@@ -13,7 +13,7 @@
 
 mod live;
 
-pub(crate) use live::LiveRestBackend;
+pub(crate) use live::{LiveRestBackend, Readiness};
 
 use std::collections::{HashMap, HashSet};
 use std::fs;

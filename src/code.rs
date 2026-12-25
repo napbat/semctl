@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use backend::{CodeBackend, LiveRestBackend};
+use backend::{CodeBackend, LiveRestBackend, Readiness};
 use local::LocalTree;
 use model::{
     BatchQuery, CODE_EXEC_TIMEOUT, CodeMetrics, CodeOutput, CodeRequest, FileDigest, GraphCache,
@@ -30,6 +30,7 @@ use model::{
 };
 
 use crate::client::Client;
+use crate::engine::coordinator::CheckoutCoordinator;
 use crate::query::{FailureKind, ToolError};
 
 /// Replace complete-graph headers rendered by [`render`] when the server
@@ -55,13 +56,44 @@ pub(crate) fn resolve_fixture_root(cwd: &Path, selector: Option<&str>) -> PathBu
     cwd.to_path_buf()
 }
 
-/// Run one `code` program against a resolved live [`Client`], sharing root and
+/// The codebase and the checkout that one live `code` call answers about.
+pub(crate) struct LiveTarget<'a> {
+    /// The client of the codebase.
+    pub(crate) client: Client,
+    /// The working tree of a codebase without a local checkout.
+    pub(crate) fallback_root: PathBuf,
+    /// The coordinator that syncs the checkout.
+    pub(crate) coordinator: Option<Arc<CheckoutCoordinator>>,
+    /// The wait for the first index.
+    pub(crate) ready: Readiness<'a>,
+}
+
+// `Client` has no `Debug`: it holds credentials.
+impl std::fmt::Debug for LiveTarget<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("LiveTarget")
+            .field("codebase", &self.client.codebase_raw())
+            .field("fallback_root", &self.fallback_root)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Run one `code` program against a resolved live target, sharing root and
 /// codebase extraction between CLI (`semctl code`) and MCP (`tools::code`).
 pub(crate) async fn run_live_code(
-    client: Client,
-    fallback_root: PathBuf,
+    target: LiveTarget<'_>,
     request: CodeRequest,
 ) -> Result<CodeOutput, ToolError> {
+    let LiveTarget {
+        client,
+        fallback_root,
+        coordinator,
+        ready,
+    } = target;
+    // The coordinator of another checkout says nothing about a codebase that
+    // the call names by id alone.
+    let coordinator = coordinator.filter(|_| client.local_root().is_some());
     let root = client.local_root().map_or(fallback_root, Path::to_path_buf);
     let codebase_id = client
         .codebase_raw()
@@ -73,7 +105,9 @@ pub(crate) async fn run_live_code(
             )
         })?
         .to_owned();
-    let backend = LiveRestBackend::new(client, codebase_id);
+    let backend = LiveRestBackend::new(client, codebase_id)
+        .synced_by(coordinator)
+        .ready_after(ready);
     let backend_ref: &dyn CodeBackend = &backend;
     run_code(root, backend_ref, request, Vec::new()).await
 }

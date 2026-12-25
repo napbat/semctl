@@ -2,6 +2,7 @@
 //! backend contract.
 
 mod queries;
+mod sync_state;
 
 pub(crate) use queries::{
     CallGraphData, CallGraphEdgeData, CallerHit, CallersAnswer, CatalogFileData,
@@ -11,6 +12,7 @@ pub(crate) use queries::{
     ServerGrepHit, ServerGrepSpec, ServerReadSpec, SymbolEdgeData, SymbolSearchSpec, TreeNodeData,
     TypeEdgeData, TypeHierarchyData, TypeNodeData, UnusedItemData, UnusedPageData,
 };
+pub(crate) use sync_state::SyncStateData;
 
 use std::collections::{BTreeSet, HashMap};
 use std::time::Duration;

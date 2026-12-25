@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::Symbol;
+use super::{Symbol, SyncStateData};
 
 /// Normalized parameters for `search(query, opts)` (`POST /v1/search`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -408,20 +408,25 @@ pub(crate) struct CopyInfoData {
 }
 
 /// Combined codebase binding, stats, and copy status from `repo.status()`.
+///
+/// The fields before `copies` describe one copy: the copy of this checkout,
+/// else the canonical copy.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct RepoStatusData {
     /// Codebase identifier.
     pub(crate) codebase: String,
     /// Server URL.
     pub(crate) server: String,
+    /// Identifier of the copy that the fields describe.
+    pub(crate) copy: Option<String>,
     /// Indexed revision.
     pub(crate) revision: Option<String>,
-    /// Graph generation.
-    pub(crate) graph_generation: i64,
-    /// Materialized graph generation.
-    pub(crate) graph_materialized_generation: i64,
-    /// Whether the graph is fresh.
+    /// Whether the graph describes the last indexed files.
     pub(crate) graph_fresh: bool,
+    /// Graph generation. The server reports it for the canonical copy only.
+    pub(crate) graph_generation: Option<i64>,
+    /// Materialized graph generation, also for the canonical copy only.
+    pub(crate) graph_materialized_generation: Option<i64>,
     /// Embedded file count.
     pub(crate) embedded_files: u64,
     /// Skipped file count (for example build output).
@@ -430,6 +435,9 @@ pub(crate) struct RepoStatusData {
     pub(crate) failed_files: u64,
     /// Pending file count.
     pub(crate) pending_files: u64,
+    /// Sync state of this checkout. Absent when no coordinator serves it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) sync: Option<SyncStateData>,
     /// Indexed copies of this codebase.
     pub(crate) copies: Vec<CopyInfoData>,
 }

@@ -283,18 +283,39 @@ pub(super) async fn fetch_status(
 ) -> Result<RepoStatusData, ToolError> {
     let snapshot = client.available_snapshot();
     let summary_path = format!("/v1/codebases/{codebase}");
-    let stats_path = format!("/v1/codebases/{codebase}/stats");
-    let versions_path = format!("/v1/codebases/{codebase}/versions");
-
-    let (summary, stats, versions) = tokio::join!(
+    let versions_path = format!("{summary_path}/versions");
+    let (summary, versions) = tokio::join!(
         snapshot.get::<api::CodebaseSummary>(&summary_path),
-        snapshot.get::<api::CatalogStats>(&stats_path),
         snapshot.get::<Vec<api::CodebaseVersionSummary>>(&versions_path),
     );
     let summary = summary.map_err(|error| live_error(&error))?;
-    let stats = stats.ok();
+    let versions = versions.map_err(|error| live_error(&error))?;
+    let copy = client
+        .checkout_source_id()
+        .and_then(|source| versions.iter().find(|copy| copy.source_id == source))
+        .or_else(|| versions.iter().find(|copy| copy.is_canonical));
+
+    // Name the copy: without a name, the server counts the canonical copy, or
+    // refuses, until the copy of the checkout has published its first index.
+    let mut stats_path = format!("{summary_path}/stats");
+    if let Some(copy) = copy {
+        let _ = write!(stats_path, "?versionId={}", urlencode(&copy.id));
+    }
+    let stats: api::CatalogStats = snapshot
+        .get(&stats_path)
+        .await
+        .map_err(|error| live_error(&error))?;
+
+    // The summary describes the canonical copy only. Another copy is fresh when
+    // it is published and no index job of it is open.
+    let own = copy.filter(|copy| !copy.is_canonical);
+    let graph_fresh = own.map_or(summary.graph_fresh, |copy| {
+        copy.published != Some(false) && stats.active_job.is_none()
+    });
+    let revision = copy.map_or(summary.revision, |copy| copy.revision.clone());
+    let canonical = own.is_none();
+    let copy = copy.map(|copy| copy.id.clone());
     let copies = versions
-        .unwrap_or_default()
         .into_iter()
         .map(|copy| CopyInfoData {
             id: copy.id,
@@ -307,14 +328,16 @@ pub(super) async fn fetch_status(
     Ok(RepoStatusData {
         codebase: codebase.to_owned(),
         server: client.server_url().to_owned(),
-        revision: summary.revision,
-        graph_generation: summary.graph_generation,
-        graph_materialized_generation: summary.graph_materialized_generation,
-        graph_fresh: summary.graph_fresh,
-        embedded_files: stats.map_or(0, |s| s.embedded),
-        skipped_files: stats.map_or(0, |s| s.skipped),
-        failed_files: stats.map_or(0, |s| s.failed),
-        pending_files: stats.map_or(0, |s| s.pending),
+        copy,
+        revision,
+        graph_fresh,
+        graph_generation: canonical.then_some(summary.graph_generation),
+        graph_materialized_generation: canonical.then_some(summary.graph_materialized_generation),
+        embedded_files: stats.embedded,
+        skipped_files: stats.skipped,
+        failed_files: stats.failed,
+        pending_files: stats.pending,
+        sync: None,
         copies,
     })
 }

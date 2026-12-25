@@ -12,14 +12,17 @@ use std::time::Duration;
 
 use super::freshness::{Freshness, IndexState, ServerFreshness};
 use super::readiness::wait_for_gates;
+use super::test_host::{Host, text_of};
 use super::tool_types::CodeArgs;
 use super::{
     CallBudget, InitialIndexGate, McpServer, client, initial_gate_for_path, ready_for_codebases,
     registry,
 };
+use crate::client::stub::{Reply, Stub};
 use crate::engine::coordinator::{CheckoutCoordinator, IdleReconciler};
 use crate::session::SessionContext;
 use crate::{codebase::selector::is_path_like as selector_is_path_like, engine::Engine};
+use serde_json::json;
 
 /// An MCP server for one throwaway session.
 ///
@@ -197,10 +200,13 @@ async fn a_second_sessions_startup_bind_does_not_wait_for_another_first_index() 
         .expect("the startup bind must not wait for another session's first index");
 
     assert!(
-        tokio::time::timeout(
-            Duration::from_millis(50),
-            second.bound("code", &CallBudget::unbounded()),
-        )
+        tokio::time::timeout(Duration::from_millis(50), async {
+            let budget = CallBudget::unbounded();
+            let (client, dir) = second.resolve_client("code", None, &budget).await?;
+            second
+                .await_first_index("code", dir.as_deref(), &client, &budget)
+                .await
+        },)
         .await
         .is_err(),
         "a retrieval call still waits for the first index"
@@ -577,6 +583,63 @@ async fn first_index_gate_propagates_failure() {
     let gate = InitialIndexGate::pending();
     gate.finish(Err("embedding failed".into())).await;
     assert_eq!(gate.wait().await, Err("embedding failed".into()));
+}
+
+/// `repo.status()` reads no index, so it is the one lookup that answers during
+/// a first index.
+#[tokio::test]
+async fn a_status_program_answers_during_a_first_index_and_another_lookup_does_not() {
+    let stub = Stub::routes(vec![
+        (
+            "GET /v1/codebases/c/versions",
+            Reply::ok(r#"[{"id":"v-mine","sourceId":"mine","files":2,"published":false}]"#),
+        ),
+        (
+            "GET /v1/codebases/c/stats?versionId=v-mine",
+            Reply::ok(
+                r#"{"embeddedFiles":0,"skippedFiles":0,"failedFiles":0,"pendingFiles":2,"indexedBytes":0,"activeJob":{}}"#,
+            ),
+        ),
+        (
+            "GET /v1/codebases/c",
+            Reply::ok(r#"{"id":"c","slug":"c"}"#),
+        ),
+    ])
+    .await;
+    let root = PathBuf::from("first-index-checkout");
+    let client = client::Client::for_test_server(&stub.url)
+        .with_codebase("c".into())
+        .with_test_checkout(root.clone(), "mine");
+    let mut context = SessionContext::for_test();
+    // The wait for the gate ends before the deadline of the call.
+    context.tool_deadline = Duration::from_secs(1);
+    let server = McpServer::with_parts(
+        context,
+        client.clone(),
+        root.clone(),
+        true,
+        Engine::for_test(Arc::new(IdleReconciler)),
+    );
+    let gate = server
+        .watch_first_once(client.clone(), root)
+        .await
+        .expect("claim the first index");
+    gate.register_codebase("c".into()).await;
+    *server.shared.bound.lock().await = Some(client);
+    let mut host = Host::connect(server).await;
+
+    let status = host.call_tool("code", json!({"js": "repo.status()"})).await;
+    let text = text_of(&status);
+    assert_ne!(status["isError"], true, "{text}");
+    assert!(text.contains("\"pending_files\": 2"), "{text}");
+    assert!(text.contains("\"sync\": {"), "{text}");
+
+    let search = host
+        .call_tool("code", json!({"js": "repo.status(); find(\"alpha\")"}))
+        .await;
+    let text = text_of(&search);
+    assert_eq!(search["isError"], true, "{text}");
+    assert!(text.contains("first index"), "{text}");
 }
 
 #[test]
