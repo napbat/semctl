@@ -18,6 +18,9 @@ pub struct CatalogStats {
     pub pending: u64,
     #[serde(rename = "indexedBytes")]
     pub bytes: u64,
+    /// The index job of the copy that is queued or runs, if any.
+    #[serde(rename = "activeJob", default)]
+    pub active_job: Option<serde::de::IgnoredAny>,
 }
 
 impl CatalogStats {

@@ -86,7 +86,8 @@ Key primitives exposed in the REPL:
   analysis.
 - `repo.*` — `unused`, `cycles`, `duplicates`, `imports`, `externalLinks`,
   `symbolEdges`, `projects`, `domains`, `codebases`, `status`, `files`, `tree`,
-  `read`, and `grep`.
+  `read`, and `grep`. `repo.status()` describes the copy of this checkout and
+  its sync state, and it also answers during a first index.
 - Chainable `Places` navigators: `.callers()`, `.callees()`, `.refs()`,
   `.impls()`, `.members()`, `.parent()`, `.importers()`, `.imports()`,
   `.tests()`, `.supertypes()`, `.subtypes()`, `.hierarchy()`, `.callGraph()`,

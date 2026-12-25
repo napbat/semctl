@@ -42,5 +42,5 @@ changed("HEAD~1").callers().not("tests").lines()
 
 - Trust a result marked `complete`: do not re-check it with a text search. When unresolved uses exist, `code` reports how many so you know whether a text sweep is still needed.
 - Pass `codebase` with a linked worktree path or another indexed directory path when working outside the launch checkout. A previously indexed repository or linked worktree already has consent, so query it without asking again.
-- A first-ever `index_codebase` call runs in the background and returns at once. `code` waits at most 5 seconds, then reports that the first index is still running; use local reads until it finishes.
+- A first-ever `index_codebase` call runs in the background and returns at once. `code` waits at most 5 seconds, then reports that the first index is still running; use local reads until it finishes. Only `repo.status()` answers meanwhile, with the progress.
 - Current file bytes, compiler diagnostics, and tests outrank a stale snapshot when they disagree.

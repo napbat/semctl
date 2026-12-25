@@ -677,6 +677,10 @@ pub struct CodebaseVersionSummary {
     pub revision: Option<String>,
     #[serde(default)]
     pub files: i64,
+    /// Whether the copy has a snapshot that a read can answer from. `None`
+    /// from a server that does not report it.
+    #[serde(default)]
+    pub published: Option<bool>,
 }
 
 /// `POST /v1/codebases` body. `sourceKind` and `visibility` are omitted on

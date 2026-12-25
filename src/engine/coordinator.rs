@@ -61,10 +61,10 @@ mod status;
 use binding::{Admission, BindingState};
 pub(crate) use binding::{BindingEvidence, ReconcileError};
 
-pub(crate) use embedding::JobObserver;
 #[cfg(test)]
 pub(crate) use embedding::initial_job_result;
 use embedding::wait_for_embedding_job;
+pub(crate) use embedding::{EmbeddingState, JobObserver};
 pub(crate) use progress::ProgressSlot;
 use reconcile_loop::{ReconcileLoop, RunResult};
 #[cfg(test)]

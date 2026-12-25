@@ -138,6 +138,14 @@ impl Client {
         )
     }
 
+    /// The same client with `root` as its checkout, known to the server as
+    /// `source_id`. It does not read the installation identity.
+    #[cfg(test)]
+    pub(crate) fn with_test_checkout(mut self, root: PathBuf, source_id: &str) -> Self {
+        self.checkout_source_id = Some(source_id.to_owned());
+        self.with_test_local_root(root)
+    }
+
     /// The same client with `root` as its checkout, without a source identity.
     #[cfg(test)]
     pub(crate) fn with_test_local_root(mut self, root: PathBuf) -> Self {
@@ -290,6 +298,12 @@ impl Client {
     /// field docs for when this is `None`.
     pub fn local_root(&self) -> Option<&Path> {
         self.local_root.as_deref()
+    }
+
+    /// The source identity of the checkout that this client reads from. The
+    /// server names the copy of the checkout by it.
+    pub(crate) fn checkout_source_id(&self) -> Option<&str> {
+        self.checkout_source_id.as_deref()
     }
 
     /// Effective resource-server base URL. Contains no credentials.

@@ -542,3 +542,65 @@ async fn impls_refs_callees_and_large_type_lists_avoid_redundant_graph_fanout() 
     );
     assert!(out.text.contains("crate::work"), "{}", out.text);
 }
+
+const FULL_STATS: &str = r#"{"embeddedFiles":40,"skippedFiles":2,"failedFiles":1,"pendingFiles":0,"indexedBytes":8192,"activeJob":null}"#;
+const CANONICAL_SUMMARY: &str = r#"{"id":"c","slug":"c","revision":"old","graphGeneration":3,"graphMaterializedGeneration":2,"graphFresh":false}"#;
+const TWO_COPIES: &str = r#"[{"id":"v-main","sourceId":"server","isCanonical":true,"revision":"old","files":9,"published":true},{"id":"v-mine","sourceId":"mine","isCanonical":false,"revision":"new","files":43,"published":true}]"#;
+
+fn checkout_backend(stub: &Stub) -> LiveRestBackend<'static> {
+    let client = Client::for_test_server(&stub.url)
+        .with_codebase("c".into())
+        .with_test_checkout("status-checkout".into(), "mine");
+    LiveRestBackend::new(client, "c".into())
+}
+
+fn only(key: LookupKey) -> BatchQuery {
+    BatchQuery {
+        lookups: BTreeSet::from([key]),
+        ..BatchQuery::default()
+    }
+}
+
+#[tokio::test]
+async fn the_status_describes_the_copy_of_this_checkout() {
+    let stub = Stub::routes(vec![
+        ("GET /v1/codebases/c/versions", Reply::ok(TWO_COPIES)),
+        (
+            "GET /v1/codebases/c/stats?versionId=v-mine",
+            Reply::ok(FULL_STATS),
+        ),
+        ("GET /v1/codebases/c", Reply::ok(CANONICAL_SUMMARY)),
+    ])
+    .await;
+    let response = checkout_backend(&stub)
+        .fetch_batch(only(LookupKey::Status))
+        .await
+        .expect("the status answers");
+    let status = response.status.expect("status");
+    assert_eq!(status.copy.as_deref(), Some("v-mine"));
+    assert_eq!(status.revision.as_deref(), Some("new"));
+    assert!(status.graph_fresh);
+    assert_eq!(status.graph_generation, None, "it is of the other copy");
+    assert_eq!((status.embedded_files, status.failed_files), (40, 1));
+    assert_eq!(status.sync, None, "no coordinator serves the checkout");
+}
+
+#[tokio::test]
+async fn a_status_without_file_counts_or_copies_is_an_error() {
+    for missing in ["stats", "versions"] {
+        let mut routes = vec![("GET /v1/codebases/c", Reply::ok(CANONICAL_SUMMARY))];
+        let broken = Reply::gateway("500 Internal Server Error");
+        let (stats, versions) = if missing == "stats" {
+            (broken, Reply::ok(TWO_COPIES))
+        } else {
+            (Reply::ok(FULL_STATS), broken)
+        };
+        routes.insert(0, ("GET /v1/codebases/c/stats", stats));
+        routes.insert(0, ("GET /v1/codebases/c/versions", versions));
+        let stub = Stub::routes(routes).await;
+        let result = checkout_backend(&stub)
+            .fetch_batch(only(LookupKey::Status))
+            .await;
+        assert!(result.is_err(), "{missing}: {result:?}");
+    }
+}
