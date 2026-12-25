@@ -597,6 +597,7 @@ mod tests {
     /// fail here.
     #[test]
     fn a_context_round_trips_through_an_attach_body() {
+        let fixture = abs("/tmp/fixture.json");
         let context = SessionContext::build(
             abs("/work/checkout"),
             &cli(Some("https://example.invalid"), Some("acme"), Some("id")),
@@ -605,7 +606,7 @@ mod tests {
                 resync_secs: Some("45".to_string()),
                 tool_deadline_secs: Some("75".to_string()),
                 update_check: Some("0".to_string()),
-                code_fixture: Some("/tmp/fixture.json".to_string()),
+                code_fixture: Some(fixture.to_string_lossy().into_owned()),
                 code_simulate_rtt_ms: Some("25".to_string()),
             },
         );
@@ -620,10 +621,7 @@ mod tests {
         assert_eq!(restored.resync_secs, Some(45));
         assert_eq!(restored.tool_deadline, Duration::from_secs(75));
         assert!(!restored.update_check);
-        assert_eq!(
-            restored.code_fixture,
-            Some(PathBuf::from("/tmp/fixture.json"))
-        );
+        assert_eq!(restored.code_fixture, Some(fixture));
         assert_eq!(restored.code_simulate_rtt, Duration::from_millis(25));
         assert_eq!(restored.credentials.scope(), context.credentials.scope());
     }
