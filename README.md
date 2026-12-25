@@ -9,8 +9,8 @@ One binary provides four roles:
 - **Command-line interface (CLI)**: sign in, index repositories, run `code`
   programs, query the graph, read revision-pinned source, and apply verified
   symbolic edits.
-- **MCP server** (`semctl mcp`): exposes `code` and `index_codebase` to AI
-  coding tools over stdio.
+- **MCP server** (`semctl mcp`): exposes `code`, `refactor`, and
+  `index_codebase` to AI coding tools over stdio.
 - **Shared local daemon**: serves every MCP session and `semctl code` call for
   one operating-system user and configuration directory.
 - **Agent hooks** (`semctl hook`): feeds compact orientation, prompt context,
@@ -86,7 +86,11 @@ Key primitives exposed in the REPL:
   analysis.
 - `repo.*` — `unused`, `cycles`, `duplicates`, `imports`, `externalLinks`,
   `symbolEdges`, `projects`, `domains`, `codebases`, `status`, `files`, `tree`,
-  `read`, and `grep`.
+  `read`, and `grep`. `repo.status()` describes the copy of this checkout and
+  its sync state, and it also answers during a first index.
+- `plan.rename(target, newName, opts?)`, `plan.delete(target, opts?)` — a
+  preview of a refactoring: whether it applies, why not, the uncertain sites,
+  the files, and the diff. One program can ask for 16 plans.
 - Chainable `Places` navigators: `.callers()`, `.callees()`, `.refs()`,
   `.impls()`, `.members()`, `.parent()`, `.importers()`, `.imports()`,
   `.tests()`, `.supertypes()`, `.subtypes()`, `.hierarchy()`, `.callGraph()`,
@@ -107,7 +111,7 @@ unnamed hosts; `--all` and `--none` toggle every available host):
 | --- | --- | --- |
 | Claude Code | `claude` | Marketplace plugin: MCP server (`code` preloaded), `codebase-retrieval` skill, and lifecycle hooks. |
 | Codex CLI | `codex` | Marketplace plugin: MCP server, skill, and lifecycle hooks (run `/hooks` in Codex to trust hooks). |
-| Oh My Pi | `omp` | Native extension: native `code` tool, MCP `index_codebase`, hooks, live sync status, and `/semctl graph`. |
+| Oh My Pi | `omp` | Native extension: native `code` tool, the other MCP tools, hooks, live sync status, and `/semctl graph`. |
 | Antigravity | `agy` | Plugin via `agy plugin install`: MCP server, skill, and protojson lifecycle hooks. |
 | Cursor | `cursor` | MCP server configuration. |
 | VS Code | `vscode` | MCP server configuration. |
@@ -120,10 +124,14 @@ plugin layout, the hook wire contract, and the Oh My Pi extension and
 
 ### MCP tools and hooks
 
-`semctl mcp` exposes two tools:
+`semctl mcp` exposes three tools:
 
 - `code` — read-only TypeScript/JavaScript REPL over the local working tree and
   the semctx graph and search APIs.
+- `refactor` — renames a declaration with every reference to it, deletes one
+  that nothing uses, or undoes such a change. It is the only tool that writes
+  files. It plans the change, checks every local file, writes all files or
+  none, and returns the diff and an undo id.
 - `index_codebase` — registers a local directory after user opt-in, starts the
   scan and upload in the background, and returns immediately with the codebase
   id.
@@ -173,9 +181,11 @@ the active prompt; a new prompt or context reset re-arms guidance.
 The server's edit operations (`rename`, `safe-delete`, `replace-body`,
 `insert-before`, `insert-after`) plan edits against the grammar graph and print
 a JSON `WorkspaceEditPlan`. They never modify files directly. `semctl edit
-apply` verifies checkout identity, graph generation, and every file preimage
-hash before staging and swapping files; `semctl edit undo <plan-id>` restores
+apply` verifies checkout identity, graph generation, every file preimage hash,
+and that the plan read each file as it is now, before staging and swapping files; `semctl edit undo <plan-id>` restores
 the retained preimages from `edit-history/` while postimage hashes still match.
+The MCP tool `refactor` uses the same path for `rename` and `safe-delete`;
+`replace-body` and the insertions are in the CLI only.
 
 ```sh
 semctl edit rename --path src/lib.rs --line 42 --column 8 NewName > plan.json

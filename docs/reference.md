@@ -90,13 +90,20 @@ checkout's; codebase graph state does not prove per-copy freshness.
 
 ## Grammar-native edit guarantees
 
-`semctl edit apply` and `semctl edit undo` share one local transaction engine
-(`src/editing.rs`):
+`semctl edit apply`, `semctl edit undo`, and the `refactor` MCP tool share one
+local transaction engine (`src/editing.rs`):
 
 - `apply` verifies checkout identity, current server graph generation, every
   planned path, preimage hash, edit range, and expected postimage before
   staging files. Open directory handles keep mutations bound to the verified
-  checkout. Reapplying an unchanged completed plan is idempotent.
+  checkout. Reapplying an unchanged completed plan is idempotent. The server
+  reports the graph generation of the canonical copy only, so the plan of
+  another copy rests on the other checks.
+- `apply` compares every source that the plan read with a scan of the checkout
+  as its last step before the commit. A changed, new, or missing file refuses
+  the plan with `unsynced_checkout`. Files that the index skips, binary files,
+  and the plan file itself do not count. `refactor` syncs the checkout and
+  waits for its job before it plans.
 - `undo` restores retained preimages from `edit-history/` in the configuration
   directory only while every current file still matches its postimage hash.
 - Every swap verifies the bytes it displaced and never overwrites a file
@@ -181,7 +188,8 @@ checkout's; codebase graph state does not prove per-copy freshness.
   `index_codebase` call occurs.
 - `semctl mcp` tool calls retry a transient gateway failure or refused
   connection once after 1 second within the tool deadline, for read-only
-  operations only.
+  operations only. A `503` with `Retry-After` is retried after that delay until
+  the deadline.
 
 ### Environment inheritance and endpoint security
 
