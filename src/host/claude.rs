@@ -8,16 +8,16 @@ use super::plugin_cli::{CliStdio, HostCli};
 use super::{
     HookEnvironment, Host, HostStatus, Integration, MARKETPLACE_NAME, MARKETPLACE_SLUG, PLUGIN,
 };
+use crate::commands::hook::event::HookProtocol;
 use crate::mcp::presentation::{Preload, Presentation};
-use crate::mcp::profile::Profile;
 
 pub(super) static HOST: Host = Host {
     id: "claude",
     is_client: |name| name.starts_with("claude-code"),
     presentation: Presentation {
         host: "Claude Code",
-        // Claude Code defers MCP schemas, so an unused tool costs only its name.
-        profile: Profile::Standard,
+        // Claude Code defers MCP schemas, so preloading `code` makes it a
+        // top-level function without a ToolSearch round trip.
         preload: Some(Preload {
             key: "anthropic/alwaysLoad",
             loader: "ToolSearch",
@@ -32,6 +32,7 @@ pub(super) static HOST: Host = Host {
         set: "CLAUDE_PLUGIN_ROOT",
         unset: Some("PLUGIN_ROOT"),
     }),
+    hook_protocol: HookProtocol::HookSpecificOutput,
     integration: || Box::new(ClaudeCode),
 };
 

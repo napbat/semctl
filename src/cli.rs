@@ -54,6 +54,9 @@ pub enum Command {
     /// Cross-domain semantic search.
     Search(commands::search::SearchArgs),
 
+    /// Run a short JavaScript program over the local working tree and code graph.
+    Code(commands::code::CodeArgs),
+
     /// Register the folder as a local codebase (if needed) and sync its files to
     /// the server for indexing. Run it in a project directory; the codebase is
     /// created as a local working copy and cached so `semctl mcp` resolves it.
@@ -91,7 +94,7 @@ pub enum Command {
     Agents(commands::agents::AgentsCommand),
 
     /// Check this installation: the login, and for each agent host its
-    /// integration state, tool profile, and tool count.
+    /// integration state and tool count.
     Doctor,
 
     /// The agent-context block of AGENTS.md or CLAUDE.md: `write` renders it
@@ -109,13 +112,11 @@ pub enum Command {
     /// the installed binary. Add `--purge` to also delete config + credentials.
     Uninstall(commands::install::UninstallArgs),
 
-    /// Run as an MCP stdio server — exposes the code-retrieval tools to an
-    /// editor / agent. Launched by the host, not run
-    /// interactively; reads auth from the credentials file (`semctl auth login`
-    /// first). Speaks JSON-RPC over stdin/stdout — don't redirect them. The
-    /// tool set follows the host unless `--profile`, `--tools`, or the
-    /// `[mcp]` table of config.toml selects one.
-    Mcp(crate::mcp::profile::McpToolFlags),
+    /// Run as an MCP stdio server — exposes the `code` and `index_codebase`
+    /// tools to an editor / agent. Launched by the host, not run interactively;
+    /// reads auth from the credentials file (`semctl auth login` first). Speaks
+    /// JSON-RPC over stdin/stdout — don't redirect them.
+    Mcp,
 
     /// The shared local daemon: `status`, `stop`. One daemon serves every
     /// `semctl mcp` session of this user and configuration directory.
@@ -140,6 +141,7 @@ impl Cli {
         let result = match command {
             Command::Auth(cmd) => commands::auth::run(cmd, &self).await,
             Command::Search(args) => commands::search::run(args, &self).await,
+            Command::Code(args) => commands::code::run(args, &self).await,
             Command::Index(args) => commands::index::run(args, &self).await,
             Command::Graph(cmd) => commands::graph::run(cmd, &self).await,
             Command::Edit(cmd) => commands::edit::run(cmd, &self).await,
@@ -162,7 +164,7 @@ impl Cli {
                     .context("uninstallation task failed")?;
                 Ok(())
             }
-            Command::Mcp(flags) => crate::mcp::run(&self, flags).await,
+            Command::Mcp => crate::mcp::run(&self).await,
             Command::Daemon(cmd) => commands::daemon::run(cmd).await,
             Command::Hook(args) => commands::hook::run(args, &self).await,
         };

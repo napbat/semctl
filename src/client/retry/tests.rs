@@ -212,7 +212,7 @@ async fn a_loading_answer_that_outlasts_the_deadline_returns_before_it() {
     );
     let text = ToolError::from_client("trace", &error).to_string();
     assert!(
-        text.contains("Try graph tools again in about 15 s."),
+        text.contains("Try graph lookups again in about 15 s."),
         "the typed failure must give the loading window: {text}"
     );
 }

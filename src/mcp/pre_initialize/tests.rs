@@ -107,10 +107,7 @@ impl Host {
         let tools = answer["result"]["tools"]
             .as_array()
             .unwrap_or_else(|| panic!("tools/list returns tools: {answer}"));
-        assert!(
-            tools.iter().any(|tool| tool["name"] == "search_codebase"),
-            "{answer}"
-        );
+        assert!(tools.iter().any(|tool| tool["name"] == "code"), "{answer}");
     }
 }
 

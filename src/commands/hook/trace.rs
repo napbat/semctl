@@ -43,8 +43,6 @@ pub(super) enum Outcome {
     Counted,
     /// A reminder was due, but semctl is logged out, unindexed, or unreachable.
     Unavailable,
-    /// A reminder was due, but the session lists none of the tools it names.
-    NoVisibleTool,
     /// The hook emitted a reminder.
     Nudged,
     /// The working directory is not a checkout that semctl has indexed.

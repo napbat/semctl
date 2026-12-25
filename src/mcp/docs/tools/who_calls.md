@@ -1,1 +1,0 @@
-Find the direct callers of a function by exact name or qualified identity. Returns the calling definitions as locations. An empty result means the graph has no call edge, not that no caller exists: dynamic calls and other languages leave no edge, so confirm with `grep`.

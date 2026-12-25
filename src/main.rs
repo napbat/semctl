@@ -16,6 +16,7 @@
 mod auth;
 mod cli;
 mod client;
+mod code;
 mod codebase;
 mod commands;
 mod config;

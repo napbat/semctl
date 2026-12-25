@@ -3,16 +3,11 @@
 //! The server reads these facts and never asks which host it serves. The host
 //! layer (`crate::host`) states them for each host that it knows.
 
-use super::profile::Profile;
-
 /// The facts of one session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Presentation {
     /// The name of the host, for a person.
     pub(crate) host: &'static str,
-    /// The tools that the session lists when neither the configuration file nor
-    /// a flag selects them.
-    pub(crate) profile: Profile,
     /// How the host loads some schemas with the session when it defers the
     /// others. `None` for a host that has no such choice.
     pub(crate) preload: Option<Preload>,
@@ -24,6 +19,24 @@ pub(crate) struct Presentation {
     pub(crate) directory_mark: Option<DirectoryMark>,
     /// Whether the host reads `notifications/semctl/sync_status`.
     pub(crate) sync_events: bool,
+    /// Whether the host plugin registers a native `code` tool directly. When
+    /// true, the MCP server omits `code` from its tool list so the model does
+    /// not see duplicate `code` tools, while keeping `index_codebase`, the
+    /// shared daemon, and sync notifications.
+    pub(crate) native_code_tool: bool,
+    /// Whether the host shows MCP tool schemas to the model directly or hides
+    /// them behind a generic wrapper tool.
+    pub(crate) tool_schemas: ToolSchemas,
+}
+
+/// How a host exposes MCP tool descriptions and input schemas to the model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToolSchemas {
+    /// The host passes MCP tool descriptions and input schemas directly.
+    Visible,
+    /// The host hides MCP tool schemas behind a generic wrapper tool, so the
+    /// session manual appends tool argument shapes and the `code` API.
+    Hidden,
 }
 
 /// How a host that defers tool schemas loads one of them with the session.
@@ -46,15 +59,15 @@ pub(crate) struct DirectoryMark {
 }
 
 impl Presentation {
-    /// A host that semctl does not know. It can send every schema with every
-    /// model request, so it gets the smallest tool set, and nothing that needs
-    /// support of the host.
+    /// A host that semctl does not know. It gets standard tool schemas with no
+    /// host-specific metadata keys.
     pub(crate) const UNKNOWN: Self = Self {
         host: "unknown host",
-        profile: Profile::Core,
         preload: None,
         reads_instructions: false,
         directory_mark: None,
         sync_events: false,
+        native_code_tool: false,
+        tool_schemas: ToolSchemas::Visible,
     };
 }

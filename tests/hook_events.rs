@@ -206,8 +206,8 @@ async fn a_missing_read_path_names_the_one_indexed_file_with_that_name() {
 }
 
 #[tokio::test]
-async fn a_subagent_steer_names_only_the_tools_of_the_session() {
-    let fixture = Fixture::new("[mcp.tools]\ndeny = [\"who_calls\"]\n");
+async fn a_subagent_steer_names_code_as_the_session_calls_it() {
+    let fixture = Fixture::new("");
     // Codex sets the variables of both hosts. A new harness sets none, and states
     // how its sessions call the tools.
     let claude = ("CLAUDE_PLUGIN_ROOT", "/plugin");
@@ -217,20 +217,20 @@ async fn a_subagent_steer_names_only_the_tools_of_the_session() {
             &[claude][..],
             json!({}),
             "claude",
-            "mcp__plugin_semctx_semctx__search_codebase",
+            "mcp__plugin_semctx_semctx__code",
         ),
         (
             &[claude, codex][..],
             json!({}),
             "codex",
-            "mcp__semctx__search_codebase",
+            "mcp__semctx__code",
         ),
-        (&[][..], json!({}), "", "search_codebase"),
+        (&[][..], json!({}), "", "code"),
         (
             &[][..],
             json!({"prefix": "my-semctx ", "shell": true}),
             "",
-            "my-semctx search_codebase",
+            "my-semctx code",
         ),
     ] {
         let input = fixture.event("SubagentStart", &json!({"tools": tools}));
@@ -241,10 +241,6 @@ async fn a_subagent_steer_names_only_the_tools_of_the_session() {
 
         let text = context(&stdout);
         assert!(text.contains(&format!("`{name}`")), "{name}: {text}");
-        assert!(
-            !text.contains("who_calls"),
-            "a denied tool is never named: {text}"
-        );
         let records = fixture.records();
         let record = records.last().expect("a record of the run");
         assert_eq!(record["outcome"], "steered", "{name}");
@@ -289,7 +285,7 @@ async fn hook_stats_summarizes_fires_and_follow_through() {
     let records = [
         json!({"event": "PreToolUse", "host": "", "tool": "Grep", "session": "s",
                "outcome": "nudged", "context": true}),
-        json!({"event": "PreToolUse", "host": "", "tool": "mcp__semctx__grep", "session": "s",
+        json!({"event": "PreToolUse", "host": "", "tool": "mcp__semctx__code", "session": "s",
                "outcome": "semctx_use", "context": false}),
     ];
     let text: Vec<String> = records.iter().map(Value::to_string).collect();

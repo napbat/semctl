@@ -1,1 +1,0 @@
-Get the indexed chunks that overlap an inclusive line range of a file (1-based). Returns the chunks in source order, so you see the declarations around a hit without reading the whole file. An empty result means nothing indexed overlaps the range.

@@ -149,15 +149,15 @@ fn input_that_is_no_event_gives_none() {
 #[test]
 fn a_semctx_tool_is_recognized_under_the_name_of_any_host() {
     for name in [
-        "mcp__semctx__search_codebase",
-        "mcp__plugin_semctx_semctx__search_codebase",
-        "mcp__semctx_semctx_find_definition",
-        "mcp_semctx_find_definition",
-        "semctx-who_calls",
+        "mcp__semctx__code",
+        "mcp__plugin_semctx_semctx__code",
+        "mcp__semctx_semctx_code",
+        "mcp_semctx_index_codebase",
+        "semctx-code",
     ] {
         assert_eq!(before(name, &json!({})), ToolUse::Semctx, "{name}");
     }
-    for name in ["Grep", "mcp__other__search_codebase", "semctx", "grep"] {
+    for name in ["Grep", "mcp__other__code", "semctx", "code"] {
         assert_ne!(before(name, &json!({})), ToolUse::Semctx, "{name}");
     }
 }
@@ -261,7 +261,12 @@ fn a_patch_names_each_file_and_each_run_of_added_lines() {
 /// command, and a host can show another field to the user as a warning.
 #[test]
 fn the_answer_holds_only_text_for_the_model() {
-    let answer = reply("PreToolUse", "prefer semctl").expect("the answer serializes");
+    let pre_tool = event(&json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Grep",
+        "tool_input": {"pattern": "x"},
+    }));
+    let answer = reply(&pre_tool, "prefer semctl").expect("the answer serializes");
     let answer: Value = serde_json::from_str(&answer).expect("the answer is JSON");
     assert_eq!(
         answer,
@@ -270,6 +275,162 @@ fn the_answer_holds_only_text_for_the_model() {
             "additionalContext": "prefer semctl",
         }})
     );
+}
+
+#[test]
+fn antigravity_session_and_nested_terminals_keep_their_host_and_reply_envelope() {
+    use crate::mcp::presentation::ToolSchemas;
+
+    let agy_env = ["ANTIGRAVITY_CONVERSATION_ID", "PLUGIN_ROOT"];
+    let nested_codex_env = [
+        "PLUGIN_ROOT",
+        "CLAUDE_PLUGIN_ROOT",
+        "ANTIGRAVITY_CONVERSATION_ID",
+    ];
+    let nested_agy_env = [
+        "ANTIGRAVITY_CONVERSATION_ID",
+        "PLUGIN_ROOT",
+        "CLAUDE_PLUGIN_ROOT",
+    ];
+
+    // Codex running inside an Antigravity shell still identifies as Codex.
+    let codex_start = read_with(
+        &json!({"hook_event_name": "SessionStart", "source": "startup"}),
+        None,
+        &nested_codex_env,
+    );
+    assert_eq!(codex_start.host, "codex");
+    assert_eq!(codex_start.hook_protocol, HookProtocol::HookSpecificOutput);
+
+    // Antigravity running inside a Claude/Codex shell still identifies as agy.
+    let agy_start = read_with(
+        &json!({
+            "hookEventName": "SessionStart",
+            "conversationId": "conv-1",
+            "workspacePaths": ["/repo"],
+            "lastUserInput": "find main",
+        }),
+        None,
+        &nested_agy_env,
+    );
+    assert_eq!(agy_start.host, "agy");
+    assert_eq!(agy_start.session, "conv-1");
+    assert_eq!(agy_start.cwd, "/repo");
+    assert_eq!(agy_start.presentation.tool_schemas, ToolSchemas::Hidden);
+    assert_eq!(agy_start.hook_protocol, HookProtocol::ProtoJsonSteps);
+
+    let start_reply: Value =
+        serde_json::from_str(&reply(&agy_start, "manual text").expect("SessionStart reply"))
+            .expect("valid JSON");
+    assert_eq!(
+        start_reply,
+        json!({"injectSteps": [{"systemMessage": {"systemMessage": "manual text"}}]})
+    );
+
+    // PreInvocation fires only on invocationNum == 0 (or omitted zero).
+    let first_inv = read_with(
+        &json!({
+            "hookEventName": "PreInvocation",
+            "conversationId": "conv-1",
+            "invocationNum": 0,
+            "lastUserInput": "where is auth",
+        }),
+        None,
+        &agy_env,
+    );
+    assert_eq!(first_inv.moment, Moment::Prompt("where is auth".into()));
+    assert!(reply(&first_inv, "candidates").is_some());
+    assert!(
+        read(
+            &json!({
+                "hookEventName": "PreInvocation",
+                "conversationId": "conv-1",
+                "invocationNum": 1,
+                "lastUserInput": "where is auth",
+            })
+            .to_string(),
+            None,
+            &|name| agy_env.contains(&name),
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn antigravity_tool_hooks_parse_calls_and_emit_no_stdout() {
+    let agy_env = ["ANTIGRAVITY_CONVERSATION_ID", "PLUGIN_ROOT"];
+
+    // PreToolUse parses Antigravity toolCall payloads and NEVER emits stdout
+    // (avoiding permission bypasses via `decision: "allow"`).
+    let grep = read_with(
+        &json!({
+            "hookEventName": "PreToolUse",
+            "conversationId": "conv-1",
+            "cwd": "/repo",
+            "lastUserInput": "find main",
+            "toolCall": {
+                "id": "call-1",
+                "name": "grep_search",
+                "args": {"Query": "needle", "SearchPath": "src"}
+            }
+        }),
+        None,
+        &agy_env,
+    );
+    assert_eq!(grep.host, "agy");
+    assert_ne!(grep.turn, "");
+    assert_eq!(
+        grep.moment,
+        Moment::BeforeTool(ToolUse::Search(Search {
+            kind: SearchKind::Content,
+            pattern: "needle".into(),
+            path: Some("src".into()),
+        }))
+    );
+    assert_eq!(reply(&grep, "do not emit on tool hooks"), None);
+
+    let mcp_call = read_with(
+        &json!({
+            "hookEventName": "PreToolUse",
+            "conversationId": "conv-1",
+            "lastUserInput": "find main",
+            "toolCall": {
+                "id": "call-2",
+                "name": "call_mcp_tool",
+                "args": {"ServerName": "semctx_semctx", "ToolName": "code", "Arguments": {"js": "find(\"main\")"}}
+            }
+        }),
+        None,
+        &agy_env,
+    );
+    assert_eq!(mcp_call.tool, "semctx_semctx/code");
+    assert_eq!(mcp_call.moment, Moment::BeforeTool(ToolUse::Semctx));
+    assert_eq!(mcp_call.turn, grep.turn, "same user turn shares turn key");
+
+    let edit = read_with(
+        &json!({
+            "hookEventName": "PostToolUse",
+            "conversationId": "conv-1",
+            "toolCall": {
+                "id": "call-3",
+                "name": "multi_replace_file_content",
+                "args": {
+                    "TargetFile": "src/lib.rs",
+                    "ReplacementChunks": [{"ReplacementContent": "fn a() {}"}, {"ReplacementContent": "fn b() {}"}]
+                }
+            }
+        }),
+        None,
+        &agy_env,
+    );
+    assert_eq!(
+        edit.moment,
+        Moment::AfterTool(ToolUse::Edit(vec![snippets(
+            "src/lib.rs",
+            &["fn a() {}", "fn b() {}"]
+        )]))
+    );
+    assert_eq!(reply(&edit, "do not overwrite tool result"), None);
 }
 
 /// The matchers of the packaged hooks select the tools that semctl reacts to.

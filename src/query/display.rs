@@ -6,7 +6,6 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::client::{Client, api};
-use crate::engine::coordinator::CoordinatorStatus;
 
 use super::render::{HitContext, strip_verbatim_prefix};
 use super::source::HitSource;
@@ -33,54 +32,11 @@ pub enum QueryPresentation {
 pub struct QueryOutput {
     pub text: String,
     pub(crate) display: Option<Value>,
-    /// What the query learned about the completeness of its own answer.
-    #[serde(skip)]
-    pub(crate) evidence: Evidence,
-    /// The subject that a graph tool can answer next questions about.
-    #[serde(skip)]
-    pub(crate) follow_up: Option<FollowUp>,
-}
-
-/// The subject of a result that a graph tool can take next. The MCP result
-/// renderer names the tools; a command-line query ignores it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum FollowUp {
-    /// A symbol that the result defined or ranked first.
-    Symbol(String),
-    /// A file that the result showed part of.
-    File(String),
-}
-
-/// Completeness facts that only the query knows. The MCP result renderer
-/// reports them with the index freshness of the call.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Evidence {
-    /// Distinct paths of the result whose local bytes or ranges differ from the
-    /// index, or could not be verified. `None` when the query does not verify
-    /// sources.
-    pub(crate) stale_paths: Option<usize>,
-    /// The server or the query cut the result to a budget or a bound.
-    pub(crate) truncated: bool,
 }
 
 impl QueryOutput {
     pub(crate) fn new(text: String, display: Option<Value>) -> Self {
-        Self {
-            text,
-            display,
-            evidence: Evidence::default(),
-            follow_up: None,
-        }
-    }
-
-    pub(crate) fn with_evidence(mut self, evidence: Evidence) -> Self {
-        self.evidence = evidence;
-        self
-    }
-
-    pub(crate) fn with_follow_up(mut self, follow_up: Option<FollowUp>) -> Self {
-        self.follow_up = follow_up;
-        self
+        Self { text, display }
     }
 
     /// Finalize search freshness after the query without bypassing the display cap.
@@ -95,10 +51,11 @@ impl QueryOutput {
 
 /// `display` with its `indexWarning` set, or `None` when the warning would put
 /// the display over its encoded cap. The native text never depends on it.
-pub(crate) fn with_index_warning(mut display: Value, warning: Option<&str>) -> Option<Value> {
+#[cfg(test)]
+fn with_index_warning(mut display: Value, warning: Option<&str>) -> Option<Value> {
     display["indexWarning"] = warning.map_or(Value::Null, |warning| Value::String(warning.into()));
     let mut limit = BoundedWriter {
-        inner: io::sink(),
+        inner: std::io::sink(),
         written: 0,
         max: MAX_DISPLAY_BYTES,
     };
@@ -183,17 +140,6 @@ enum Data<'a> {
     Affinity {
         #[serde(flatten)]
         affinity: affinity::Affinity<'a>,
-    },
-    Status {
-        coordinator: Option<&'a CoordinatorStatus>,
-        catalog: Option<Catalog>,
-        #[serde(rename = "catalogError")]
-        catalog_error: Option<String>,
-        #[serde(rename = "jobId")]
-        job_id: Option<&'a str>,
-        job: Option<Job<'a>>,
-        #[serde(rename = "jobError")]
-        job_error: Option<String>,
     },
 }
 
@@ -332,37 +278,6 @@ impl<'a> Hit<'a> {
 struct Symbol<'a> {
     symbol: &'a str,
     hits: Vec<Hit<'a>>,
-}
-
-#[derive(Serialize)]
-struct Catalog {
-    files: u64,
-    bytes: u64,
-    embedded: u64,
-    skipped: u64,
-    failed: u64,
-    pending: u64,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct Job<'a> {
-    files_to_embed: i64,
-    files_to_delete: i64,
-    files_embedded: i64,
-    files_deleted: i64,
-    files_failed: i64,
-    files_skipped: i64,
-    files_pending: i64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    chunk_count: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    current_stage: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    operations_per_second: Option<f64>,
-    error: Option<&'a str>,
-    started_at: Option<&'a str>,
-    completed_at: Option<&'a str>,
 }
 
 /// Enforce the same encoded-byte cap during construction and late metadata additions.
@@ -594,56 +509,6 @@ pub(super) fn batch(client: &Client, symbols: &[api::SymbolHits]) -> Option<Valu
                     hits: symbol.hits.iter().map(Hit::graph).collect(),
                 })
                 .collect(),
-        },
-    })
-}
-
-pub(super) fn status(
-    client: &Client,
-    checkout: Option<&CoordinatorStatus>,
-    totals: &anyhow::Result<api::CatalogStats>,
-    job: Option<(&str, &anyhow::Result<api::JobStatus>)>,
-) -> Option<Value> {
-    // Never attach a coordinator root to a canonical or differently-bound copy.
-    let coordinator = checkout.filter(|status| {
-        status.codebase_id.as_deref() == client.codebase_raw()
-            && client.codebase_raw().is_some()
-            && client.local_root() == Some(status.root.as_path())
-    });
-    let job_status = job.and_then(|(_, result)| result.as_ref().ok());
-    bounded(&Display {
-        version: 1,
-        identity: Identity::new(client, coordinator.is_some()),
-        data: Data::Status {
-            coordinator,
-            catalog: totals.as_ref().ok().map(|totals| Catalog {
-                files: totals.files(),
-                bytes: totals.bytes,
-                embedded: totals.embedded,
-                skipped: totals.skipped,
-                failed: totals.failed,
-                pending: totals.pending,
-            }),
-            catalog_error: totals.as_ref().err().map(ToString::to_string),
-            job_id: job.map(|(id, _)| id),
-            job: job_status.map(|status| Job {
-                files_to_embed: status.files_to_embed,
-                files_to_delete: status.files_to_delete,
-                files_embedded: status.files_embedded,
-                files_deleted: status.files_deleted,
-                files_failed: status.files_failed,
-                files_skipped: status.files_skipped,
-                files_pending: status.files_pending(),
-                chunk_count: status.chunk_count,
-                current_stage: status.current_stage.as_deref(),
-                operations_per_second: status.operations_per_second,
-                error: status.error.as_deref(),
-                started_at: status.started_at.as_deref(),
-                completed_at: status.completed_at.as_deref(),
-            }),
-            job_error: job
-                .and_then(|(_, result)| result.as_ref().err())
-                .map(ToString::to_string),
         },
     })
 }

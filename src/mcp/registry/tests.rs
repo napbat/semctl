@@ -5,12 +5,12 @@ use std::collections::BTreeSet;
 
 use super::{TOOLS, ToolEffect, spec};
 use crate::mcp::presentation::{Preload, Presentation};
-use crate::mcp::profile::Profile;
 use crate::mcp::tools;
 
-/// The longest tool description. A host sends every listed description with
-/// every model request, so routing prose belongs in the server instructions.
-const MAX_DESCRIPTION_CHARS: usize = 500;
+/// The longest tool description. `code` carries its self-contained ~440-token
+/// DSL manual inline so the model can call it immediately without reading a
+/// separate skill document.
+const MAX_DESCRIPTION_CHARS: usize = 2_000;
 
 #[test]
 fn the_registry_and_the_router_hold_the_same_tools() {
@@ -21,19 +21,21 @@ fn the_registry_and_the_router_hold_the_same_tools() {
         .collect();
     let registered: BTreeSet<String> = TOOLS.iter().map(|spec| spec.name.to_string()).collect();
     assert_eq!(routed, registered);
-    assert_eq!(registered.len(), TOOLS.len(), "a tool is registered twice");
+    assert_eq!(
+        registered,
+        BTreeSet::from(["code".into(), "index_codebase".into()])
+    );
 }
 
 #[test]
-fn every_description_is_short_imperative_and_says_what_it_returns() {
+fn every_description_is_compact_imperative_and_says_what_it_returns() {
     for spec in TOOLS {
         let doc = spec.doc.trim();
         let chars = doc.chars().count();
         assert!(!doc.is_empty(), "{} has no description", spec.name);
         assert!(
             chars <= MAX_DESCRIPTION_CHARS,
-            "the description of {} has {chars} characters; the limit is {MAX_DESCRIPTION_CHARS}. \
-             Move routing prose to docs/instructions/server.md",
+            "the description of {} has {chars} characters; limit is {MAX_DESCRIPTION_CHARS}",
             spec.name
         );
         assert!(
@@ -56,69 +58,19 @@ fn every_description_is_short_imperative_and_says_what_it_returns() {
 }
 
 #[test]
-fn the_core_profile_holds_the_lookup_context_lifecycle_and_edit_tools() {
-    let core: BTreeSet<&str> = TOOLS
-        .iter()
-        .filter(|spec| spec.profile == Profile::Core)
-        .map(|spec| spec.name)
-        .collect();
-    let expected: BTreeSet<&str> = [
-        "search_codebase",
-        "search_symbols",
-        "grep",
-        "find_definition",
-        "find_references",
-        "who_calls",
-        "file_outline",
-        "read_source",
-        "file_context",
-        "index_codebase",
-        "sync_status",
-        "rename_symbol",
-        "safe_delete_symbol",
-        "replace_symbol_body",
-        "insert_before_symbol",
-        "insert_after_symbol",
-        "undo_edit",
-    ]
-    .into_iter()
-    .collect();
-    assert_eq!(core, expected);
-}
-
-#[test]
-fn only_the_edit_tools_change_files_and_have_no_deadline() {
-    for spec in TOOLS {
-        let edits = matches!(spec.effect, ToolEffect::Edit { .. });
-        assert_eq!(edits, spec.group == super::ToolGroup::Edit, "{}", spec.name);
-        assert_eq!(spec.unbounded(), edits, "{}", spec.name);
-    }
-    assert!(spec("index_codebase").is_some_and(|spec| spec.effect == ToolEffect::Index));
-    assert!(spec("no_such_tool").is_none());
-}
-
-/// A host sends a preloaded schema with every model request, so the
-/// preloaded set stays at the tools that answer the most common questions.
-#[test]
-fn the_preloaded_tools_are_the_four_read_only_core_lookups() {
+fn only_code_is_preloaded_and_read_only() {
     let preloaded: Vec<&str> = TOOLS
         .iter()
         .filter(|spec| spec.preload)
         .map(|spec| spec.name)
         .collect();
+    assert_eq!(preloaded, ["code"]);
+    assert_eq!(spec("code").expect("code").effect, ToolEffect::ReadOnly);
     assert_eq!(
-        preloaded,
-        [
-            "search_codebase",
-            "find_definition",
-            "find_references",
-            "who_calls"
-        ]
+        spec("index_codebase").expect("index_codebase").effect,
+        ToolEffect::Index
     );
-    for spec in TOOLS.iter().filter(|spec| spec.preload) {
-        assert_eq!(spec.profile, Profile::Core, "{}", spec.name);
-        assert_eq!(spec.effect, ToolEffect::ReadOnly, "{}", spec.name);
-    }
+    assert!(spec("no_such_tool").is_none());
 }
 
 #[test]
@@ -142,8 +94,7 @@ fn only_a_preloaded_tool_of_a_preloading_session_carries_the_key() {
             .meta
             .and_then(|meta| meta.get("test/load").cloned())
     };
-    assert_eq!(loads("find_definition", &preloading), Some(true.into()));
-    assert_eq!(loads("find_definition", &Presentation::UNKNOWN), None);
-    assert_eq!(loads("call_path", &preloading), None);
-    assert_eq!(loads("grep", &preloading), None);
+    assert_eq!(loads("code", &preloading), Some(true.into()));
+    assert_eq!(loads("code", &Presentation::UNKNOWN), None);
+    assert_eq!(loads("index_codebase", &preloading), None);
 }

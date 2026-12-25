@@ -1,1 +1,0 @@
-Show the neighbourhood of a symbol: its definition, its direct callers, and its direct callees. `depth` (1-10, default 1) adds hops. Returns the definition and compact `callers` and `callees` lists. A missing symbol returns "Did you mean" names.

@@ -1,14 +1,12 @@
 import * as path from "node:path";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { getAgentDir } from "@oh-my-pi/pi-coding-agent";
-import { MCPTool } from "@oh-my-pi/pi-coding-agent/mcp";
 import { createRoot, nativeRendering, nativeSupports, signal, UiNode, type UiKind, untrack } from "@oh-my-pi/pi-tui";
 import { writeTerminalSequence } from "@oh-my-pi/pi-tui/driver/session";
 import { encodeTspJson } from "@oh-my-pi/pi-tui/native/apc";
 import { truncate, wrap } from "@oh-my-pi/pi-tui/text/width";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { createSemctxExtension } from "./extension";
-import { installMcpPresentation } from "./mcp-presentation";
 import { createNativeHost } from "./native-host";
 import { NATIVE_STYLES } from "./native-styles";
 import { GraphAppearanceStore } from "./graph-appearance";
@@ -29,7 +27,5 @@ const host = createNativeHost({
 }, NATIVE_STYLES);
 
 export default function semctxExtension(pi: ExtensionAPI): void {
-	// OMP copies the members of an MCP tool when it mounts the tool. Install before the session mounts its MCP tools.
-	installMcpPresentation(pi, MCPTool.prototype, host);
 	createSemctxExtension(host, undefined, new GraphAppearanceStore(path.join(getAgentDir(), "semctl", "graph-appearance.json")))(pi);
 }

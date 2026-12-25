@@ -2,8 +2,8 @@
 //!
 //! The tool registers a checkout, hands it to the engine, and returns as soon
 //! as the codebase exists. The first index then runs in the checkout's
-//! coordinator, so no `index_codebase` call waits for it. Retrieval tools wait
-//! on the checkout's first-index gate, and `sync_status` reports its phase.
+//! coordinator, so no `index_codebase` call waits for it. `code` waits on the
+//! checkout's first-index gate.
 
 use std::{
     future::Future,
@@ -19,13 +19,11 @@ use super::{
 };
 use crate::client::Client;
 
-/// What every report of a running first index ends with. The agent can follow
-/// the first index through `sync_status`, and it can use its own tools until
-/// retrieval serves the new index.
-const FOLLOW_PROGRESS: &str = "retrieval tools for this path report that the first index is \
-     still running until it completes\n\
-     call sync_status every 60 seconds to follow progress, and use local Read/Grep \
-     meanwhile";
+/// What every report of a running first index ends with. `code` reports that
+/// the first index is still running until it finishes, and the agent can use
+/// local tools meanwhile.
+const FOLLOW_PROGRESS: &str = "`code` reports that the first index is still running until it completes\n\
+     use local Read/Grep meanwhile, or retry `index_codebase` if it fails";
 
 impl McpServer {
     /// Index the checkout that `args` names, or the launch checkout.
@@ -241,7 +239,7 @@ fn first_index_report(
 ) -> Result<String, ToolError> {
     match phase {
         FirstIndexPhase::Ready => Ok(format!(
-            "first index complete\n{}path {}\nretrieval tools are available",
+            "first index complete\n{}path {}\n`code` is available",
             codebase_line(codebase),
             dir.display()
         )),

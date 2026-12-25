@@ -23,6 +23,7 @@ use crate::client::{ApiFailure, Client, api};
 use git::{git_head, git_main_worktree, git_remote, git_working_copy_root};
 
 pub(crate) use checkout_path::relative_path;
+pub(crate) use git::git_std_command;
 pub(crate) use identity::{path_from_key, path_key, source_id as checkout_source_id};
 
 /// Where the checkout at `dir` is standing: its branch, its revision, the

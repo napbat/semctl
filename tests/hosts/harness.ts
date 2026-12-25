@@ -42,7 +42,7 @@ export function hostCommand(adapter: HostAdapter): string[] {
 let semctlDir: string | undefined;
 
 /** Build `semctl` once per test process and return the directory that holds it. */
-function buildSemctl(): string {
+export function buildSemctl(): string {
 	if (semctlDir !== undefined) return semctlDir;
 	const build = Bun.spawnSync(["cargo", "build", "--locked", "--quiet"], {
 		cwd: REPO_ROOT,
@@ -117,6 +117,11 @@ export class HostSuite {
 			SEMCTX_MCP_DAEMON: "off",
 			// A due reminder is observable on the first broad search.
 			SEMCTX_NUDGE_GRACE: "0",
+			// Isolate from any enclosing agent shell.
+			ANTIGRAVITY_AGENT: undefined,
+			ANTIGRAVITY_CONVERSATION_ID: undefined,
+			CLAUDE_PLUGIN_ROOT: undefined,
+			PLUGIN_ROOT: undefined,
 		});
 		const context: HostContext = {
 			command,

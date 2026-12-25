@@ -18,38 +18,34 @@ pub(crate) mod choices;
 mod completeness;
 mod display;
 mod error;
-mod file_context;
 mod inspection;
-mod listing;
+pub(crate) mod listing;
 mod overview;
 mod render;
 mod search;
 mod source;
 
 pub use affinity::affinity;
-pub(crate) use display::{Evidence, FollowUp, with_index_warning};
 pub use display::{QueryOutput, QueryPresentation};
+pub(crate) use error::ToolErrorWire;
 pub use error::{FailureKind, ToolError};
-pub(crate) use file_context::{FileContextRequest, file_context};
 pub use overview::overview;
 
 pub(crate) use inspection::catalog_paths_named;
-#[cfg(test)]
-use inspection::human_bytes;
 pub use inspection::{
-    batch_lookup, external_links, file_tree, imports, list_domains, list_files, list_projects,
-    symbol_at_position, symbol_edges, sync_status,
+    batch_lookup, external_links, file_tree, imports, list_files, list_projects,
+    symbol_at_position, symbol_edges,
 };
 pub use search::{SearchOpts, search};
 pub(crate) use source::{HitSource, hit_sources};
 
+pub(crate) use advanced::fetch_codebases;
 pub use advanced::{
     SymbolSearchOptions, call_graph, current_context, cycles, duplicates, list_codebases,
     plan_insert, plan_rename, plan_replace_body, plan_safe_delete, read_source, render_edit_plan,
     search_symbols, type_hierarchy, unused,
 };
 
-use completeness::{BudgetedResult, budget_note};
 pub use render::render_projects;
 pub(crate) use render::{hit_location, render_source_diagnostic};
 use render::{markdown_code, render_boundaries, render_compact, render_hits, render_outline};
@@ -146,8 +142,7 @@ pub async fn find_definition(
             None,
         ));
     }
-    Ok(lookup_output(client, symbol, &hits, "", presentation)
-        .with_follow_up(Some(FollowUp::Symbol(symbol.to_string()))))
+    Ok(lookup_output(client, symbol, &hits, "", presentation))
 }
 
 /// Symbol-graph: references to `symbol` in the codebase.
@@ -360,71 +355,6 @@ pub async fn flows_between(
     ))
 }
 
-/// Literal / regex code search over the codebase's indexed file content — the
-/// exact-match counterpart to semantic `search`. Renders `path:line: text`.
-pub async fn grep(
-    client: &Client,
-    pattern: &str,
-    regex: bool,
-    ignore_case: bool,
-    path: Option<&str>,
-    max: u32,
-) -> Result<QueryOutput, ToolError> {
-    let max = result_limit("grep", "max", max)?;
-    let cb = bound_codebase(client, "grep")?;
-    let mut url = format!(
-        "/v1/codebases/{cb}/grep?pattern={}&regex={regex}&ignoreCase={ignore_case}&max={max}",
-        urlencode(pattern)
-    );
-    if let Some(p) = path.filter(|p| !p.is_empty()) {
-        write!(url, "&path={}", urlencode(p)).expect("writing to a String cannot fail");
-    }
-    let (matches, headers) = client
-        .get_budgeted::<Vec<api::GrepMatch>>(&url)
-        .await
-        .map_err(|e| ToolError::from_client("grep", &e))?;
-    let truncation = headers.truncation;
-    let evidence = Evidence {
-        stale_paths: None,
-        truncated: truncation.is_some(),
-    };
-    let mut out =
-        truncation.map_or_default(|truncation| budget_note(BudgetedResult::Grep, &truncation));
-    if matches.is_empty() {
-        write!(out, "no matches for `{pattern}`").expect("writing to a String cannot fail");
-        return Ok(QueryOutput::new(out, None).with_evidence(evidence));
-    }
-    if let Some(file) = single_file_target(path, &matches)
-        && client
-            .local_root()
-            .is_some_and(|root| root.join(file).is_file())
-    {
-        out.push_str(
-            "note: for one local file, host Grep is current; this searched the indexed snapshot.\n",
-        );
-    }
-    for m in &matches {
-        writeln!(out, "{}:{}: {}", m.path, m.line_number, m.line.trim_end())
-            .expect("writing to a String cannot fail");
-    }
-    writeln!(
-        out,
-        "({} match{})",
-        matches.len(),
-        if matches.len() == 1 { "" } else { "es" }
-    )
-    .expect("writing to a String cannot fail");
-    Ok(QueryOutput::new(out, None).with_evidence(evidence))
-}
-
-/// The one file a grep targeted: `path` names a file (not a directory), and
-/// every match is in one file whose path ends with it.
-fn single_file_target<'a>(path: Option<&str>, matches: &'a [api::GrepMatch]) -> Option<&'a str> {
-    let filter = path.filter(|p| !p.is_empty() && !p.ends_with('/'))?;
-    let file = matches.first()?.path.as_str();
-    (file.ends_with(filter) && matches.iter().all(|m| m.path == file)).then_some(file)
-}
-
 /// A file's table of contents — every indexed chunk (kind, symbol, line range)
 /// in source order. Cheaper than reading the file when you only want its shape.
 pub async fn file_outline(
@@ -591,38 +521,9 @@ pub(crate) fn urlencode(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        QueryPresentation, SearchOpts, bound_codebase, grep, human_bytes, search,
-        single_file_target,
-    };
+    use super::{QueryPresentation, SearchOpts, bound_codebase, search};
+    use crate::client::Client;
     use crate::client::stub::{Reply, Stub};
-    use crate::client::{Client, api};
-
-    fn at(path: &str) -> api::GrepMatch {
-        api::GrepMatch {
-            path: path.into(),
-            line_number: 1,
-            line: String::new(),
-        }
-    }
-
-    #[test]
-    fn a_grep_is_single_file_only_when_its_path_names_the_one_matched_file() {
-        let one = [
-            at("crates/a/src/simplify.rs"),
-            at("crates/a/src/simplify.rs"),
-        ];
-        assert_eq!(
-            single_file_target(Some("a/src/simplify.rs"), &one),
-            Some("crates/a/src/simplify.rs")
-        );
-        // A directory filter, no filter, or matches in two files are broad.
-        assert_eq!(single_file_target(Some("crates/a/"), &one), None);
-        assert_eq!(single_file_target(Some("crates/a/src"), &one), None);
-        assert_eq!(single_file_target(None, &one), None);
-        let two = [at("x/simplify.rs"), at("y/simplify.rs")];
-        assert_eq!(single_file_target(Some("simplify.rs"), &two), None);
-    }
 
     const CORRECT_THE_ARGUMENT: &str = "next: correct the argument and call again.";
 
@@ -694,38 +595,8 @@ mod tests {
         assert_eq!(stub.requests(), 2);
     }
 
-    #[tokio::test]
-    async fn a_grep_max_outside_1_to_1000_is_an_invalid_argument_and_sends_nothing() {
-        let (stub, client) = empty_list_stub().await;
-        for max in [0, 1001] {
-            let message = grep(&client, "needle", false, false, None, max)
-                .await
-                .unwrap_err()
-                .to_string();
-            assert!(
-                message.starts_with(&format!(
-                    "grep failed: max must be between 1 and 1000, not {max}"
-                )),
-                "{message}"
-            );
-            assert!(message.ends_with(CORRECT_THE_ARGUMENT), "{message}");
-        }
-        assert_eq!(stub.requests(), 0);
-
-        for max in [1, 1000] {
-            grep(&client, "needle", false, false, None, max)
-                .await
-                .expect("a max from 1 to 1000 reaches the server");
-        }
-        let lines = stub.request_lines();
-        assert_eq!(lines.len(), 2);
-        assert!(lines[0].contains("&max=1 "), "{}", lines[0]);
-        assert!(lines[1].contains("&max=1000 "), "{}", lines[1]);
-    }
-
     const ONE_HIT: &str = r#"[{"domainId":"code","id":"x","score":1.0,"path":"a.rs",
         "chunk":{"lineStart":1,"lineEnd":2,"byteStart":0,"byteEnd":1},"kind":"block","snippet":"s"}]"#;
-    const ONE_MATCH: &str = r#"[{"path":"a.rs","lineNumber":1,"line":"needle"}]"#;
 
     /// A stub whose every answer is `data` with `X-Semctx-Result-Truncated:
     /// value`, or without the header when `value` is `None`.
@@ -819,53 +690,5 @@ mod tests {
             empty.text.lines().next()
         );
         assert!(empty.text.ends_with("no results"));
-    }
-
-    #[tokio::test]
-    async fn a_grep_that_the_server_cut_names_the_budget_and_the_next_step() {
-        let next = "next: narrow path or the pattern, or lower max.";
-        let (_stub, client) = truncated_stub(Some("content-budget"), ONE_MATCH).await;
-        let output = grep(&client, "needle", false, false, None, 100)
-            .await
-            .expect("a cut result is a success");
-        assert!(output.evidence.truncated, "a cut result is not complete");
-        let out = output.text;
-        assert!(
-            out.starts_with(&format!(
-                "note: the server cut this result to its content budget (32 KiB of path and \
-                 line text, and 512 bytes for each line, by default). A line is cut, or later \
-                 matches are dropped. {next}\n"
-            )),
-            "{out}"
-        );
-        assert!(out.contains("a.rs:1: needle"), "the matches stay: {out}");
-
-        let (_stub, client) = truncated_stub(Some("other-budget"), ONE_MATCH).await;
-        let out = grep(&client, "needle", false, false, None, 100)
-            .await
-            .expect("a cut result is a success")
-            .text;
-        assert!(
-            out.starts_with(&format!(
-                "note: the server shortened this result \
-                 (X-Semctx-Result-Truncated: other-budget). {next}\n"
-            )),
-            "{out}"
-        );
-
-        let (_stub, client) = truncated_stub(None, ONE_MATCH).await;
-        let output = grep(&client, "needle", false, false, None, 100)
-            .await
-            .expect("a complete result is a success");
-        assert!(!output.evidence.truncated);
-        let out = output.text;
-        assert!(!out.contains("note:"), "{out}");
-    }
-
-    #[test]
-    fn total_source_bytes_are_human_readable_without_losing_exactness() {
-        assert_eq!(human_bytes(0), "0 B");
-        assert_eq!(human_bytes(1536), "1.5 KiB");
-        assert_eq!(human_bytes(2 * 1024 * 1024), "2.0 MiB");
     }
 }

@@ -1,5 +1,6 @@
 import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import { type CodeToolRunner, defaultCodeToolRunner, registerCodeTool } from "./code-tool";
 import { createSemctlHookInvoker } from "./hook-process";
 import { type OmpToolResult, type PostToolEventName, postToolCall } from "./post-tool";
 import { type HookToolCall, isObject, LINE_SELECTOR, URL_PATH } from "./tool-input";
@@ -14,11 +15,8 @@ export { extractAdditionalContext } from "./hook-process";
 
 const HOST = "omp";
 /** The names of the semctx server in OMP: from the marketplace, and from a linked or npm package. */
-const MARKETPLACE_SERVER = { prefix: "mcp__semctx_semctx_", command: "mcp-semctx_semctx" };
-const PACKAGE_SERVER = { prefix: "mcp__semctx_", command: "mcp-semctx" };
-// OMP presents an MCP server with more tools than `mcp.namespaceThreshold` (12
-// by default) as one shell command with a subcommand for each tool.
-const COMMAND_THRESHOLD = 12;
+const MARKETPLACE_SERVER = { prefix: "mcp__semctx_semctx_" };
+const PACKAGE_SERVER = { prefix: "mcp__semctx_" };
 const SESSION_TIMEOUT_MS = 8_000;
 const PROMPT_TIMEOUT_MS = 12_000;
 const TOOL_TIMEOUT_MS = 6_000;
@@ -106,6 +104,7 @@ const CONTENT_SEARCH_PATTERN: Record<string, string> = {
  */
 function hookToolCall(toolName: string, input: unknown, cwd: string): HookToolCall | undefined {
 	if (!isObject(input)) return undefined;
+	if (toolName === "code") return { tool_name: `${PACKAGE_SERVER.prefix}code`, tool_input: input, cwd };
 	if (toolName.startsWith(PACKAGE_SERVER.prefix)) return { tool_name: toolName, tool_input: input, cwd };
 	const patternField = CONTENT_SEARCH_PATTERN[toolName];
 	if (patternField !== undefined) {
@@ -136,23 +135,23 @@ function hookToolCall(toolName: string, input: unknown, cwd: string): HookToolCa
 	}
 }
 
-/** Read the mounted server from the live tool registry. */
+/** Read the mounted `code` tool from the live tool registry. */
 function sessionTools(pi: ExtensionAPI): SessionTools {
 	const names = pi.getAllTools().map(tool => tool.name);
-	const server = [PACKAGE_SERVER, MARKETPLACE_SERVER].find(({ prefix }) => names.includes(`${prefix}search_codebase`));
+	if (names.includes("code")) return { mounted: true, prefix: "" };
+	const server = [PACKAGE_SERVER, MARKETPLACE_SERVER].find(({ prefix }) => names.includes(`${prefix}code`));
 	if (server === undefined) return { mounted: false };
-	const mounted = names.filter(
-		name =>
-			name.startsWith(server.prefix) &&
-			(server === MARKETPLACE_SERVER || !name.startsWith(MARKETPLACE_SERVER.prefix)),
-	);
-	return mounted.length > COMMAND_THRESHOLD
-		? { mounted: true, prefix: `${server.command} `, shell: true }
-		: { mounted: true, prefix: server.prefix };
+	return { mounted: true, prefix: server.prefix };
 }
 
-export function createSemctxExtension(host: NativeHost, invoker: HookInvoker = createSemctlHookInvoker(), appearance?: GraphAppearanceStore) {
+export function createSemctxExtension(
+	host: NativeHost,
+	invoker: HookInvoker = createSemctlHookInvoker(),
+	appearance?: GraphAppearanceStore,
+	codeRunner: CodeToolRunner = defaultCodeToolRunner,
+) {
 	return function semctxExtension(pi: ExtensionAPI): void {
+		registerCodeTool(pi, codeRunner);
 		const stopAppearance = appearance?.subscribe(() => setGraphColorMode(appearance.state.value.color));
 		if (appearance) {
 			setGraphColorMode(appearance.state.value.color);

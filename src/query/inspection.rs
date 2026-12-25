@@ -9,21 +9,13 @@ use super::render::{
 };
 use super::{Client, ToolError, api, bound_codebase, urlencode};
 
-mod sync_status;
-
-pub use sync_status::sync_status;
-#[cfg(test)]
-use sync_status::{
-    JobPhase, current_sync_line, first_index_line, job_phase, render_job, sync_summary,
-};
-
 /// Shown when the catalog has zero rows — distinct from "this page is empty"
 /// (scrolled past the end). Legitimately empty only while indexing is in flight
 /// or nothing has been synced.
 const EMPTY_CATALOG: &str = "(no files in the catalog for this codebase — \
-    indexing is probably still running (check `sync_status`) or nothing has been synced yet. \
-    The catalog and the search index are filled by the same sync, so this should not stay \
-    empty while `search_codebase` returns hits — if it does, that's an inconsistency to \
+    indexing is probably still running (check `semctl status` or `repo.status()`) or nothing has \
+    been synced yet. The catalog and the search index are filled by the same sync, so this should \
+    not stay empty while search returns hits — if it does, that's an inconsistency to \
     investigate, not an expected state.)";
 
 /// The file counts and the bytes of the catalog of `codebase`.
@@ -102,27 +94,6 @@ pub async fn list_files(
     }
     out.push_str(")\n");
     Ok(out)
-}
-
-pub(super) fn human_bytes(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
-    let mut unit = 0;
-    let mut divisor = 1u64;
-    while bytes / divisor >= 1024 && unit + 1 < UNITS.len() {
-        divisor *= 1024;
-        unit += 1;
-    }
-    if unit == 0 {
-        format!("{bytes} {}", UNITS[unit])
-    } else {
-        let mut whole = bytes / divisor;
-        let mut tenth = ((bytes % divisor) * 10 + divisor / 2) / divisor;
-        if tenth == 10 {
-            whole += 1;
-            tenth = 0;
-        }
-        format!("{whole}.{tenth} {}", UNITS[unit])
-    }
 }
 
 /// The detected project graph for the codebase.
@@ -411,31 +382,6 @@ pub async fn file_tree(client: &Client) -> Result<String, ToolError> {
             Ok(rendered)
         }
         Err(e) => Err(ToolError::from_client("file_tree", &e)),
-    }
-}
-
-/// List the engine's registered domains + their tag schema.
-pub async fn list_domains(client: &Client) -> Result<String, ToolError> {
-    match client
-        .get::<Vec<api::DomainDescriptor>>("/v1/domains")
-        .await
-    {
-        Ok(domains) if domains.is_empty() => Ok("(no domains registered)".into()),
-        Ok(domains) => {
-            let mut out = String::new();
-            for d in &domains {
-                writeln!(out, "{}  ({})", d.id, d.display_name)
-                    .expect("writing to a String cannot fail");
-                for t in &d.tag_schema {
-                    writeln!(out, "    {} [{}]: {}", t.name, t.data_type, t.description)
-                        .expect("writing to a String cannot fail");
-                }
-            }
-            let mut rendered = String::new();
-            render_fenced(&mut rendered, &out, None);
-            Ok(rendered)
-        }
-        Err(e) => Err(ToolError::from_client("list_domains", &e)),
     }
 }
 

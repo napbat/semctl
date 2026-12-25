@@ -69,6 +69,14 @@ impl CheckoutKey {
     pub(crate) fn uses_stored_login(&self) -> bool {
         self.credential_scope == CredentialScope::Stored
     }
+
+    /// Whether `other` targets the same server, tenant, and credential scope
+    /// regardless of working-copy root.
+    pub(crate) fn same_scope_as(&self, other: &Self) -> bool {
+        self.server_url == other.server_url
+            && self.tenant == other.tenant
+            && self.credential_scope == other.credential_scope
+    }
 }
 
 /// One session's claim on one coordinator.
@@ -255,7 +263,7 @@ impl CheckoutRegistry {
     /// coordinator handed out here can never be swept between the lookup and
     /// the lease. Taking the lease is one atomic increment, so nothing waits
     /// under the lock.
-    fn lease_existing(&self, key: &CheckoutKey) -> Option<CoordinatorLease> {
+    pub(crate) fn lease_existing(&self, key: &CheckoutKey) -> Option<CoordinatorLease> {
         lock(&self.coordinators)
             .get(key)
             .cloned()

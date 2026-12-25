@@ -9,7 +9,6 @@
     reason = "wire fields mirror the server records before a command reads them"
 )]
 
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 mod position;
@@ -544,7 +543,7 @@ pub struct CodebaseSummary {
 /// The declaration that a symbolic edit targets: a qualified name, or a
 /// position. The server takes the character column that every output prints
 /// and converts it to bytes itself.
-#[derive(Debug, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SymbolTargetRequest {
     /// Qualified identity of the declaration.
@@ -602,7 +601,7 @@ pub struct InsertSymbolRequest {
 }
 
 /// One occurrence that a plan did not rewrite, and why.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EditSite {
     /// Empty for an issue of the whole plan.
@@ -614,7 +613,7 @@ pub struct EditSite {
     pub reason: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ByteEdit {
     pub start: u64,
@@ -622,7 +621,7 @@ pub struct ByteEdit {
     pub replacement: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileEditPlan {
     pub path: String,
@@ -631,7 +630,7 @@ pub struct FileEditPlan {
     pub expected_postimage_hash: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FormatterStep {
     pub program: String,
@@ -639,7 +638,7 @@ pub struct FormatterStep {
     pub paths: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceEditPlan {
     pub schema_version: u32,

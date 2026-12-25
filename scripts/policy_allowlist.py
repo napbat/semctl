@@ -15,9 +15,7 @@ from __future__ import annotations
 # Rule 1: the Rust files above 1,000 lines, with their line count. Each is
 # within 6% of the limit; the next change that touches one splits it by
 # responsibility.
-FILE_SIZE: dict[str, int] = {
-    "src/mcp/tests.rs": 1028,
-}
+FILE_SIZE: dict[str, int] = {}
 
 # Rules 3 to 5: the re-exports, as `(file, "<kind> <module>")`, where the kind
 # is `outside`, `public` or `glob`.

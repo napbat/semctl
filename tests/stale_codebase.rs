@@ -385,13 +385,12 @@ async fn the_background_sync_looks_up_once_and_stops_without_registering() {
 
     send(json!({
         "jsonrpc": "2.0", "id": 2, "method": "tools/call",
-        "params": {"name": "sync_status", "arguments": {}}
+        "params": {"name": "code", "arguments": {"js": "find(\"src/lib.rs\")"}}
     }))
     .await;
-    let (status, _) = mcp::response(&mut stdout, Duration::from_secs(30), "sync_status").await;
+    let (status, _) = mcp::response(&mut stdout, Duration::from_secs(30), "code").await;
 
-    assert!(status.contains("Local sync stopped"), "{status}");
-    assert!(status.contains("semctl index"), "{status}");
+    assert!(status.contains("last local sync FAILED"), "{status}");
     assert_eq!(
         server.count(&format!("POST /v1/codebases/{STALE}/sync ")),
         1,

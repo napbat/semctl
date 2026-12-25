@@ -7,6 +7,8 @@ export type WireFormat = "openai-chat" | "anthropic-messages" | "openai-response
 export interface ScriptedToolCall {
 	name: string;
 	arguments: Record<string, unknown>;
+	/** Optional namespace for Responses API namespaced MCP tool calls. */
+	namespace?: string;
 }
 
 /** One assistant reply: a single tool call, or final text. */
@@ -124,6 +126,7 @@ function openAiResponses(turn: ScriptedTurn): Response {
 					type: "function_call",
 					id: "fc_scripted",
 					call_id: CALL_ID,
+					...(turn.toolCall.namespace === undefined ? {} : { namespace: turn.toolCall.namespace }),
 					name: turn.toolCall.name,
 					arguments: JSON.stringify(turn.toolCall.arguments),
 					status: "completed",

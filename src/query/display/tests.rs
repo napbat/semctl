@@ -32,21 +32,13 @@ fn name() -> Value {
 fn search_projects_only_the_expansion_state_reported_for_each_hit() {
     let client = Client::for_test("A", None);
     let scope = HitContext::search(None, Some("A"), true);
-    let unexpanded = hit(Some("A"), "chunk");
+    let legacy = hit(Some("A"), "chunk");
     let mut body = hit(Some("A"), "symbol body");
     body.expanded = Some(true);
     let mut chunk = hit(Some("A"), "chunk");
     chunk.expanded = Some(false);
     chunk.expansion_reason = Some(api::ExpansionReason::GraphLoading);
-    let wire = search(
-        &client,
-        "query",
-        &[unexpanded, body, chunk],
-        &[],
-        scope,
-        None,
-    )
-    .unwrap();
+    let wire = search(&client, "query", &[legacy, body, chunk], &[], scope, None).unwrap();
     assert!(wire.get("budgetNote").is_none());
     let hits = wire["hits"].as_array().unwrap();
     assert!(hits[0].get("expanded").is_none() && hits[0].get("expansionReason").is_none());
@@ -78,7 +70,7 @@ fn symbol_hit() -> api::SymbolSearchHit {
 }
 
 #[test]
-fn graph_lookup_preserves_reported_and_absent_provenance_without_relevance_scores() {
+fn graph_lookup_preserves_current_and_legacy_provenance_without_relevance_scores() {
     let client = Client::for_test("A", None);
     let query = "  crate::run \"exact\"\n雪  ";
     let snippet = "\r\n    target = target + 1;\t\n";
@@ -122,11 +114,11 @@ fn graph_lookup_preserves_reported_and_absent_provenance_without_relevance_score
         assert!(row["score"].is_null());
         assert_eq!(row["binding"]["state"], "not-probed");
     }
-    let bare: api::SearchHit = serde_json::from_value(serde_json::json!({
-        "domainId": "code", "id": "bare", "score": 0.0, "snippet": ""
+    let legacy: api::SearchHit = serde_json::from_value(serde_json::json!({
+        "domainId": "code", "id": "legacy", "score": 0.0, "snippet": ""
     }))
     .unwrap();
-    let display = lookup(&client, query, &[bare]).unwrap();
+    let display = lookup(&client, query, &[legacy]).unwrap();
     let row = &display["symbols"][0]["hits"][0];
     for field in [
         "qualifiedName",
@@ -449,10 +441,10 @@ fn search_preserves_coordinates_and_binding_without_cross_copy_roots() {
         search(&client, "query", &mixed, &[], scope, None).unwrap()["identity"]["localRoot"]
             .is_null()
     );
-    let unnamed = [hit(None, "")];
+    let legacy = [hit(None, "")];
     let broad = HitContext::search(client.local_root(), Some("A"), false);
     assert!(
-        search(&client, "query", &unnamed, &[], broad, None).unwrap()["identity"]["localRoot"]
+        search(&client, "query", &legacy, &[], broad, None).unwrap()["identity"]["localRoot"]
             .is_null()
     );
     let canonical = client.for_canonical();
@@ -516,51 +508,4 @@ fn batch_retains_misses_order_and_aggregate_bound_without_probing() {
         hits: vec![hit(Some("A"), "")],
     });
     assert!(batch(&client, &symbols).is_none());
-}
-
-#[test]
-fn status_preserves_unknown_counters_failures_and_snapshot_copy_identity() {
-    let root = tempfile::tempdir().unwrap();
-    let client = Client::for_test("A", Some(root.path().to_path_buf()));
-    let coordinator: CoordinatorStatus = serde_json::from_value(serde_json::json!({
-        "root": root.path(), "codebase_id": "A", "leases": 1, "watcher": "active",
-        "last_job_id": "job", "running": false, "pending_triggers": 0,
-        "trigger_overflow": false, "last_outcome": null, "last_error": "upload failed",
-        "first_index": null, "sync_progress": null
-    }))
-    .unwrap();
-    let job = Ok(serde_json::from_value::<api::JobStatus>(serde_json::json!({
-        "filesToEmbed": 10, "filesToDelete": 0, "filesEmbedded": 7, "filesDeleted": 0,
-        "filesSkipped": 0, "filesFailed": 2, "error": "embedding failed",
-        "currentStage": "Deriving", "operationsPerSecond": 1.5
-    }))
-    .unwrap());
-    let totals = Ok(api::CatalogStats {
-        embedded: 97,
-        skipped: 3,
-        failed: 0,
-        pending: 0,
-        bytes: 4096,
-    });
-    let display = status(&client, Some(&coordinator), &totals, Some(("job", &job))).unwrap();
-    assert_eq!(display["catalog"]["skipped"], 3);
-    assert_eq!(display["catalog"]["pending"], 0);
-    assert_eq!(display["coordinator"]["last_error"], "upload failed");
-    assert_eq!(display["catalog"]["files"], 100);
-    assert_eq!(display["job"]["filesEmbedded"], 7);
-    assert_eq!(display["job"]["filesFailed"], 2);
-    assert_eq!(display["job"]["currentStage"], "Deriving");
-    assert_eq!(display["job"]["operationsPerSecond"], 1.5);
-    assert_eq!(display["job"]["filesPending"], 1);
-    assert!(display["job"].get("chunkCount").is_none());
-    let canonical = status(&client.for_canonical(), Some(&coordinator), &totals, None).unwrap();
-    assert!(canonical["coordinator"].is_null());
-    assert!(canonical["identity"]["localRoot"].is_null());
-    let failed_totals = Err(anyhow::anyhow!("catalog unavailable"));
-    let failed_job = Err(anyhow::anyhow!("job unavailable"));
-    let display = status(&client, None, &failed_totals, Some(("job", &failed_job))).unwrap();
-    assert!(display["catalog"].is_null());
-    assert!(display["job"].is_null());
-    assert_eq!(display["catalogError"], "catalog unavailable");
-    assert_eq!(display["jobError"], "job unavailable");
 }

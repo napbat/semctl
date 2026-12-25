@@ -1,15 +1,9 @@
 //! `semctl mcp` — MCP stdio server.
 //!
-//! Exposes the server's code-retrieval endpoints as MCP tools so an
-//! editor / agent can search and navigate the
-//! indexed codebase. Each tool is a thin shim over [`crate::query`], which
-//! delegates to the shared HTTP [`Client`]. Auth is whatever
-//! `semctl auth login` stashed in the credentials file — the MCP host launches
-//! `semctl mcp` and inherits that session.
-//!
-//! Retrieval bodies live in [`crate::query`]. Symbolic edit tools also consume
-//! the server's immutable plan through [`crate::editing`] and apply it to the
-//! bound checkout in the same approved MCP action.
+//! Exposes the `code` and `index_codebase` MCP tools so a coding agent can
+//! query and index the codebase. Auth is whatever `semctl auth login` stashed
+//! in the credentials file — the MCP host launches `semctl mcp` and inherits
+//! that session.
 //!
 //! Nothing here owns a checkout. Keeping a working copy indexed belongs to
 //! [`crate::engine`], which owns one coordinator per checkout for the whole
@@ -29,21 +23,19 @@ use tracing::{debug, info, warn};
 use crate::cli::Cli;
 use crate::client::{self, Client};
 use crate::codebase::selector::{self, Selector, SelectorError};
-use crate::engine::coordinator::{CoordinatorStatus, Trigger};
+use crate::engine::coordinator::{CheckoutCoordinator, CoordinatorStatus};
 use crate::engine::registry::CheckoutKey;
 use crate::engine::{Engine, EngineSettings};
-use crate::query::{self, FailureKind, ToolError};
+use crate::query::{FailureKind, ToolError};
 use crate::session::SessionContext;
 
-mod budget;
-mod edit_tools;
-mod envelope;
-mod freshness;
+pub(crate) mod budget;
+pub(crate) mod envelope;
+pub(crate) mod freshness;
 mod handler;
 mod indexing;
 mod pre_initialize;
 pub(crate) mod presentation;
-pub(crate) mod profile;
 pub(crate) mod readiness;
 pub(crate) mod registry;
 pub(crate) mod steering;
@@ -52,8 +44,6 @@ mod tool_types;
 mod tools;
 
 use budget::CallBudget;
-use freshness::FreshnessCache;
-use profile::ToolSelection;
 use readiness::{
     InitialIndexGate, SessionLeases, initial_gate_for_path, ready_for_codebases, wait_for_gate,
 };
@@ -79,8 +69,8 @@ struct Shared {
     /// directory, credentials, re-sync interval, update-check choice — is read
     /// from here, never from the process.
     context: SessionContext,
-    /// Client with no codebase bound (or the pinned one). Serves `list_domains`
-    /// and is the template selected codebase clients are derived from.
+    /// Client with no codebase bound (or the pinned one). Serves as the
+    /// template selected codebase clients are derived from.
     base: Client,
     /// Launch working-copy root we resolve the current codebase against, derived
     /// from `context.cwd`. Registration occurs only through the explicit
@@ -104,23 +94,14 @@ struct Shared {
     /// The coordinators this session keeps alive. Dropping the map releases
     /// them, and the engine frees a coordinator no session holds any more.
     ///
-    /// It is also this session's readiness scope: retrieval tools await the
-    /// first-index gates of these checkouts and of no others. `sync_status`
-    /// deliberately bypasses the gates so progress remains observable.
+    /// It is also this session's readiness scope: `code` awaits the
+    /// first-index gates of these checkouts and of no others.
     leases: SessionLeases,
-    /// Cached server freshness of the last terminal sync job. See
-    /// [`McpServer::freshness`].
-    freshness: FreshnessCache,
     sync_notifications: Arc<SyncNotifications>,
-    /// The tools of this session, decided once when `initialize` names the
-    /// client. See [`profile`].
-    selection: OnceLock<ToolSelection>,
     /// How this session shows its tools, set once by `initialize`. A session
     /// whose launch checkout has no known index gets no preloaded schema and no
     /// instructions, so an unindexed repository costs it no context.
     presentation: OnceLock<presentation::Presentation>,
-    /// The follow-up kinds that this session's results have named.
-    follow_ups: steering::FollowUpsNamed,
 }
 
 impl McpServer {
@@ -183,11 +164,8 @@ impl McpServer {
                 bound: Mutex::new(None),
                 engine,
                 leases: RwLock::new(HashMap::new()),
-                freshness: Arc::new(Mutex::new(None)),
                 sync_notifications: Arc::new(SyncNotifications::default()),
-                selection: OnceLock::new(),
                 presentation: OnceLock::new(),
-                follow_ups: steering::FollowUpsNamed::default(),
             }),
             tool_router: tools::router(),
         }
@@ -225,22 +203,6 @@ impl McpServer {
     /// without a deadline or a record.
     fn base_for(&self, budget: &CallBudget) -> Client {
         budget.for_call(self.shared.base.clone())
-    }
-
-    fn resolution_for(&self, op: &'static str, budget: &CallBudget) -> Client {
-        if op == "current_context" {
-            // Selector validation is part of the status probe, not a graph query.
-            budget.for_call(self.shared.base.available_snapshot())
-        } else {
-            self.base_for(budget)
-        }
-    }
-
-    /// The bound client when this session has one, else the base client, for
-    /// this call only. Tools that list or search without a codebase use it.
-    async fn bound_or_base(&self, budget: &CallBudget) -> Client {
-        let bound = self.shared.bound.lock().await.clone();
-        budget.for_call(bound.unwrap_or_else(|| self.shared.base.clone()))
     }
 
     /// Ask the engine for its one update check, on this session's behalf.
@@ -282,19 +244,6 @@ impl McpServer {
                 warn!(%reason, "codebase not bound at startup; code tools will retry on demand");
             }
         }
-    }
-
-    /// The one-line "a newer semctl is published" prompt, if this session asked
-    /// for the check and the engine found one.
-    ///
-    /// Taken once: it is a nudge, and repeated search results must not spend
-    /// tokens on it. A session that turned the check off never reads it, so it
-    /// cannot receive a notice another session asked for.
-    async fn update_note(&self) -> Option<String> {
-        if !self.shared.context.update_check {
-            return None;
-        }
-        self.shared.engine.update_note().lock().await.take()
     }
 
     /// The client a code-graph tool should use, resolving the codebase if it
@@ -374,7 +323,7 @@ impl McpServer {
 
         // Authenticated: resolve against the server without registering on a
         // clean miss. Registration is reserved for the explicit index tool.
-        let id = match crate::codebase::resolve(&self.resolution_for(op, budget), &dir).await {
+        let id = match crate::codebase::resolve(&self.base_for(budget), &dir).await {
             Ok(Some(r)) => {
                 info!(codebase = %r.id, matched_by = r.how, dir = %dir.display(), "resolved codebase");
                 r.id
@@ -390,7 +339,7 @@ impl McpServer {
                         "this folder isn't indexed as a semctl codebase. Do not index it \
                          automatically: ask the user to opt in, then call `index_codebase` \
                          (path `{}`). You can also pass an already-indexed directory path or \
-                         codebase ID in any codebase-scoped tool's `codebase` argument",
+                         codebase ID in `code`'s `codebase` argument",
                         dir.display()
                     ),
                 ));
@@ -449,32 +398,7 @@ impl McpServer {
         Ok(client)
     }
 
-    /// [`Self::client_for`], answering about the copy `copy` names.
-    ///
-    /// `"canonical"` asks about what the project publishes; `"checkout"` and
-    /// nothing ask about the checkout this MCP is running in, which is the
-    /// tree the caller is looking at. Another value is an ignored argument.
-    async fn client_for_copy(
-        &self,
-        op: &'static str,
-        selector: Option<&str>,
-        copy: Option<&str>,
-        budget: &CallBudget,
-    ) -> Result<Client, ToolError> {
-        let canonical = budget.choice(&query::choices::COPY, copy) == Some("canonical");
-        let client = self.client_for(op, selector, budget).await?;
-        if !canonical {
-            return Ok(client);
-        }
-        // The published copy is not the checkout, so the checkout's freshness
-        // does not describe it.
-        let client = client.for_canonical();
-        budget.observe_subject(&client);
-        Ok(client)
-    }
-
-    /// Resolve a selector without waiting for first-index readiness. Only status
-    /// calls use this; retrieval calls must go through [`Self::client_for`].
+    /// Resolve a selector without waiting for first-index readiness.
     async fn client_for_unchecked(
         &self,
         op: &'static str,
@@ -493,7 +417,7 @@ impl McpServer {
         let raw = id.as_str();
 
         match self
-            .resolution_for(op, budget)
+            .base_for(budget)
             .get_opt::<client::api::CodebaseSummary>(&format!("/v1/codebases/{raw}"))
             .await
         {
@@ -510,7 +434,7 @@ impl McpServer {
                 FailureKind::InvalidArgument,
                 format!(
                     "codebase `{raw}` was not found or is not accessible. Pass an immutable \
-                     codebase ID or a local directory path; list_codebases shows the IDs you can use"
+                     codebase ID or a local directory path"
                 ),
             )),
             Err(e) => Err(ToolError::from_client(
@@ -530,7 +454,7 @@ impl McpServer {
         dir: &Path,
         budget: &CallBudget,
     ) -> Result<Client, ToolError> {
-        let selected = selector::resolve_directory(&self.resolution_for(op, budget), dir)
+        let selected = selector::resolve_directory(&self.base_for(budget), dir)
             .await
             .map_err(|e| selector_error(op, e))?;
         let client = self
@@ -555,12 +479,10 @@ impl McpServer {
         };
         match Selector::parse(&self.shared.context.cwd, raw).map_err(|e| selector_error(op, e))? {
             Selector::Id(_) => Ok(None),
-            Selector::Directory(dir) => {
-                selector::resolve_directory(&self.resolution_for(op, budget), &dir)
-                    .await
-                    .map(Some)
-                    .map_err(|e| selector_error(op, e))
-            }
+            Selector::Directory(dir) => selector::resolve_directory(&self.base_for(budget), &dir)
+                .await
+                .map(Some)
+                .map_err(|e| selector_error(op, e)),
         }
     }
 
@@ -582,8 +504,10 @@ impl McpServer {
     }
 
     /// Wait for the first index of the checkout at `dir`, when this session
-    /// holds one. Under a bounded `budget` the wait is short, and a first index
-    /// that is still running is an [`FailureKind::IndexPending`] error.
+    /// holds one or another session in the same engine owns an active first
+    /// index for the exact same checkout key. Under a bounded `budget` the
+    /// wait is short, and a first index that is still running is an
+    /// [`FailureKind::IndexPending`] error.
     async fn await_initial_path(
         &self,
         op: &'static str,
@@ -591,7 +515,16 @@ impl McpServer {
         budget: &CallBudget,
     ) -> Result<(), ToolError> {
         let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-        let gate = initial_gate_for_path(&self.shared.leases, &dir).await;
+        let gate = if let Some(gate) = initial_gate_for_path(&self.shared.leases, &dir).await {
+            Some(gate)
+        } else {
+            let key = CheckoutKey::for_client(&self.shared.base, dir).await;
+            if let Some(lease) = self.shared.engine.registry().lease_existing(&key) {
+                lease.coordinator().gate().await
+            } else {
+                None
+            }
+        };
         match gate {
             Some(gate) => wait_for_gate(&gate, budget)
                 .await
@@ -676,57 +609,33 @@ impl McpServer {
         Ok(gate)
     }
 
-    /// The coordinator this session leases for `client`, as a status snapshot.
+    /// The coordinator this session leases for `client`, if any.
     ///
     /// A client with a local root names its checkout exactly. A pinned client
     /// without one can only be answered by codebase: any leased coordinator
     /// bound to that id reports on the same index.
-    async fn checkout_status(&self, client: &Client) -> Option<CoordinatorStatus> {
+    async fn leased_coordinator(&self, client: &Client) -> Option<Arc<CheckoutCoordinator>> {
         let leases = self.shared.leases.read().await;
         if let Some(root) = client.local_root() {
             let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
             for lease in leases.values() {
                 if lease.coordinator().root() == root {
-                    return Some(lease.coordinator().status().await);
+                    return Some(lease.coordinator().clone());
                 }
             }
         }
         let codebase_id = client.codebase_raw()?;
         for lease in leases.values() {
             if lease.coordinator().codebase_id().await.as_deref() == Some(codebase_id) {
-                return Some(lease.coordinator().status().await);
+                return Some(lease.coordinator().clone());
             }
         }
         None
     }
 
-    /// Whether this session keeps a checkout of `client`'s codebase in sync.
-    /// An edit then lands in an index that is already being reconciled.
-    async fn watcher_active(&self, client: &Client) -> bool {
-        let Some(codebase_id) = client.codebase_raw() else {
-            return false;
-        };
-        let leases = self.shared.leases.read().await;
-        for lease in leases.values() {
-            if lease.coordinator().codebase_id().await.as_deref() == Some(codebase_id) {
-                return true;
-            }
-        }
-        false
-    }
-
-    /// Ask every checkout this session leases for `client`'s codebase to
-    /// reconcile now.
-    async fn trigger_sync(&self, client: &Client) {
-        let Some(codebase_id) = client.codebase_raw() else {
-            return;
-        };
-        let leases = self.shared.leases.read().await;
-        for lease in leases.values() {
-            if lease.coordinator().codebase_id().await.as_deref() == Some(codebase_id) {
-                lease.coordinator().trigger(Trigger::Explicit);
-            }
-        }
+    /// The coordinator this session leases for `client`, as a status snapshot.
+    async fn checkout_status(&self, client: &Client) -> Option<CoordinatorStatus> {
+        Some(self.leased_coordinator(client).await?.status().await)
     }
 }
 
@@ -739,7 +648,7 @@ fn canonical_directory(op: &'static str, cwd: &Path, path: &Path) -> Result<Path
 }
 
 /// The tool failure of a selector that names no usable codebase.
-fn selector_error(op: &'static str, error: SelectorError) -> ToolError {
+pub(crate) fn selector_error(op: &'static str, error: SelectorError) -> ToolError {
     match error {
         SelectorError::Lookup { dir, source } => ToolError::from_client(
             op,
@@ -775,15 +684,13 @@ fn selector_error(op: &'static str, error: SelectorError) -> ToolError {
 /// coordinator for that checkout (see [`crate::engine::coordinator`]).
 ///
 /// We do NOT abort the process when that binding fails. A failure (not logged
-/// in, server down) is reported honestly by the code tools and retried on a
-/// later call — meanwhile `list_domains` and code tools with an explicit codebase
-/// selector work the moment auth is healthy, so killing the server would throw
-/// those away too. Logs go to stderr (via the `tracing` subscriber); stdout is the
-/// JSON-RPC channel and must stay clean.
-pub async fn run(cli: &Cli, flags: profile::McpToolFlags) -> Result<()> {
+/// in, server down) is reported honestly by `code` and retried on a later call.
+/// Logs go to stderr (via the `tracing` subscriber); stdout is the JSON-RPC
+/// channel and must stay clean.
+pub async fn run(cli: &Cli) -> Result<()> {
     // The one place this process reads itself. Everything below takes the
     // session's values from `context`.
-    let context = SessionContext::from_process(cli)?.with_tool_flags(flags);
+    let context = SessionContext::from_process(cli)?;
     // One engine per process. In standalone mode it serves exactly one session;
     // the type and the ownership are the same either way.
     let engine = Engine::new(EngineSettings::from_environment())?;

@@ -329,50 +329,34 @@ async fn session_start_context(cli: &Cli, event: &Event, store: &state::Store) -
 async fn session_orientation_context(cli: &Cli, cwd: &str, steer: &Steer) -> Option<String> {
     match resolve_connection(cli, cwd).await? {
         HookConnection::Indexed(_, _) => Some(indexed_orientation(steer)),
-        HookConnection::Unindexed(dir) => Some(unindexed_notice(&dir, steer)),
+        HookConnection::Unindexed(dir) => Some(unindexed_notice(&dir)),
     }
 }
 
 /// The orientation of an indexed checkout: the routes of
-/// [`crate::mcp::steering::ROUTES`] that the session lists, by tool name.
+/// [`crate::mcp::steering::ROUTES`] by tool name.
 fn indexed_orientation(steer: &Steer) -> String {
     let routes: Vec<String> = crate::mcp::steering::ROUTES
         .iter()
-        .filter_map(|route| {
-            steer
-                .bare(&[route.tool])
-                .map(|name| format!("{} → {name}", route.need))
-        })
+        .map(|route| format!("{} → {}", route.need, steer.bare(route.tool)))
         .collect();
-    let routing = if routes.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "For repository evidence that the conversation does not hold, one call answers \
-             each question: {}. ",
-            routes.join("; ")
-        )
-    };
     format!(
         "This repository is indexed by semctl. Results name files relative to the repository \
-         root. {routing}Local Read and Grep show the current bytes of a known path. Omit \
+         root. For repository evidence that the conversation does not hold, one call answers \
+         each question: {}. Local Read and Grep show the current bytes of a known path. Omit \
          `codebase` for this checkout; for another, pass its immutable codebase ID or local \
          directory path. {} See the codebase-retrieval skill.",
+        routes.join("; "),
         steer.call_note()
     )
 }
 
-fn unindexed_notice(dir: &std::path::Path, steer: &Steer) -> String {
-    let opt_in = if steer.enables("index_codebase") {
-        "call the semctl `index_codebase` MCP tool"
-    } else {
-        "run `semctl index` in the repository"
-    };
+fn unindexed_notice(dir: &std::path::Path) -> String {
     format!(
         "This repository ({}) is not indexed by semctl. Do not index it automatically. Tell \
          the user it is unindexed and ask whether they want to opt in; only after they agree, \
-         {opt_in}. All codebase-scoped tools can instead target another existing index by \
-         passing its codebase id or indexed directory path in `codebase`.",
+         call the semctl `index_codebase` MCP tool. `code` can instead target another existing \
+         index by passing its codebase id or indexed directory path in `codebase`.",
         dir.display()
     )
 }
@@ -483,6 +467,18 @@ async fn resolve_connection(cli: &Cli, cwd: &str) -> Option<HookConnection> {
     } else {
         PathBuf::from(cwd)
     };
+    if let Some(pinned) = client.codebase_raw().map(str::to_owned) {
+        let verified = tokio::time::timeout(
+            Duration::from_secs(CONNECT_TIMEOUT_SECS),
+            client.get_opt::<api::CodebaseSummary>(&format!("/v1/codebases/{pinned}")),
+        )
+        .await;
+        return match verified {
+            Ok(Ok(Some(_))) => Some(HookConnection::Indexed(client, pinned)),
+            Ok(Ok(None)) => Some(HookConnection::Unindexed(dir)),
+            _ => None,
+        };
+    }
     let resolved = match tokio::time::timeout(
         Duration::from_secs(CONNECT_TIMEOUT_SECS),
         crate::codebase::resolve(&client, &dir),

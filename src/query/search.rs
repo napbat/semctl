@@ -5,8 +5,7 @@ use std::fmt::Write;
 use super::completeness::{BudgetedResult, budget_note, rerank_note};
 use super::render::{HitContext, markdown_code, render_hits_inner};
 use super::{
-    Evidence, FailureKind, FollowUp, QueryOutput, QueryPresentation, ToolError, display,
-    result_limit, source,
+    FailureKind, QueryOutput, QueryPresentation, ToolError, display, result_limit, source,
 };
 use crate::client::{Client, api};
 
@@ -116,27 +115,7 @@ pub async fn search(
         &sources,
         opts.expand,
     ));
-    let stale_paths = sources
-        .iter()
-        .zip(hits.iter())
-        .filter(|(source, _)| source.warning().is_some())
-        .filter_map(|(_, hit)| hit.path.as_deref())
-        .collect::<std::collections::BTreeSet<_>>()
-        .len();
-    let evidence = Evidence {
-        stale_paths: (!sources.is_empty()).then_some(stale_paths),
-        truncated: headers.truncation.is_some(),
-    };
-    // The first ranked code symbol is the likeliest subject of a next exact
-    // question; a document heading is not a graph symbol.
-    let follow_up = hits
-        .iter()
-        .filter(|hit| hit.domain_id == "code")
-        .find_map(|hit| hit.symbol.clone())
-        .map(FollowUp::Symbol);
-    Ok(QueryOutput::new(text, display)
-        .with_evidence(evidence)
-        .with_follow_up(follow_up))
+    Ok(QueryOutput::new(text, display))
 }
 
 #[cfg(test)]

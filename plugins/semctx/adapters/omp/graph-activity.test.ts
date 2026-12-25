@@ -265,4 +265,13 @@ describe("finite receipt lifecycle", () => {
 		expect(h.tracker.observeResult(completed("second"), overview(), true)).toBe(false);
 		expect(h.tracker.snapshot(cwd, overview()).requests).toEqual({ sent: 0, received: 0, failed: 0 });
 	});
+	test("tracks OMP native code tool traffic and active operations", () => {
+		const h = trackerHarness();
+		expect(h.tracker.observeCall({ type: "tool_call", toolName: "code", toolCallId: "native-1", input: { js: "find(\"main\")" } }, cwd)).toBe(true);
+		expect(h.tracker.snapshot(cwd, overview()).operations).toEqual(["code"]);
+		expect(h.tracker.snapshot(cwd, overview()).requests).toEqual({ sent: 1, received: 0, failed: 0 });
+		expect(h.tracker.observeResult({ type: "tool_result", toolName: "code", toolCallId: "native-1", isError: false, details: {} }, overview(), true)).toBe(true);
+		expect(h.tracker.snapshot(cwd, overview()).operations).toEqual([]);
+		expect(h.tracker.snapshot(cwd, overview()).requests).toEqual({ sent: 1, received: 1, failed: 0 });
+	});
 });

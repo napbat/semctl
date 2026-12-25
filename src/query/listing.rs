@@ -17,11 +17,11 @@ pub(super) const PAGE_MAX: u32 = 1000;
 pub(super) const GRAPH_LIST_CAP: usize = 20_000;
 
 /// The rows that a listing read.
-pub(super) struct Listing<T> {
-    pub(super) rows: Vec<T>,
+pub(crate) struct Listing<T> {
+    pub(crate) rows: Vec<T>,
     /// Whether these are all rows. False when [`GRAPH_LIST_CAP`] or a failure
     /// ended the listing.
-    pub(super) complete: bool,
+    pub(crate) complete: bool,
 }
 
 impl<T> Default for Listing<T> {
@@ -34,7 +34,7 @@ impl<T> Default for Listing<T> {
 }
 
 /// Read a listing that the server pages by number: the external links.
-pub(super) async fn read_pages<T: DeserializeOwned>(
+pub(crate) async fn read_pages<T: DeserializeOwned>(
     client: &Client,
     path: &str,
 ) -> anyhow::Result<Listing<T>> {
@@ -55,7 +55,7 @@ pub(super) async fn read_pages<T: DeserializeOwned>(
 
 /// Read a listing that the server pages by cursor: the import and symbol
 /// edges.
-pub(super) async fn read_edges<T: DeserializeOwned>(
+pub(crate) async fn read_edges<T: DeserializeOwned>(
     client: &Client,
     path: &str,
 ) -> anyhow::Result<Listing<T>> {

@@ -114,15 +114,6 @@ const fn choice(name: &'static str, wire: &'static str) -> Choice {
     }
 }
 
-/// Which copy of a checkout answers: the working tree or the published branch.
-pub(crate) const COPY: ChoiceSet = ChoiceSet {
-    argument: "copy",
-    choices: &[
-        choice("checkout", "checkout"),
-        choice("canonical", "canonical"),
-    ],
-};
-
 /// The ranking bias of a search.
 pub(crate) const PREFER: ChoiceSet = ChoiceSet {
     argument: "prefer",
@@ -161,63 +152,9 @@ pub(crate) const CHUNK_KIND: ChoiceSet = ChoiceSet {
     ],
 };
 
-/// The grammar namespace of a reference.
-pub(crate) const REFERENCE_NAMESPACE: ChoiceSet = ChoiceSet {
-    argument: "namespace",
-    choices: &[
-        choice("Type", "Type"),
-        choice("Value", "Value"),
-        choice("Macro", "Macro"),
-        choice("Module", "Module"),
-    ],
-};
-
-/// How a symbol search matches names.
-pub(crate) const SYMBOL_MODE: ChoiceSet = ChoiceSet {
-    argument: "mode",
-    choices: &[
-        choice("Exact", "Exact"),
-        choice("Prefix", "Prefix"),
-        choice("Substring", "Substring"),
-        choice("Glob", "Glob"),
-        choice("Fuzzy", "Fuzzy"),
-    ],
-};
-
-/// The direction of a type-hierarchy walk.
-pub(crate) const HIERARCHY_DIRECTION: ChoiceSet = ChoiceSet {
-    argument: "direction",
-    choices: &[
-        choice("Supertypes", "Supertypes"),
-        choice("Subtypes", "Subtypes"),
-        choice("Both", "Both"),
-    ],
-};
-
-/// The direction of a call-graph walk.
-pub(crate) const CALL_DIRECTION: ChoiceSet = ChoiceSet {
-    argument: "direction",
-    choices: &[
-        choice("Callers", "Callers"),
-        choice("Callees", "Callees"),
-        choice("Both", "Both"),
-    ],
-};
-
-/// The parts that `file_context` can add to its cards.
-pub(crate) const FILE_CONTEXT_PART: ChoiceSet = ChoiceSet {
-    argument: "include",
-    choices: &[
-        choice("outline", "outline"),
-        choice("callers", "callers"),
-        choice("imports", "imports"),
-        choice("external_links", "external_links"),
-    ],
-};
-
 #[cfg(test)]
 mod tests {
-    use super::{CHUNK_KIND, PREFER, SCOPE, SYMBOL_MODE};
+    use super::{CHUNK_KIND, PREFER, SCOPE};
 
     #[test]
     fn a_value_resolves_by_name_or_alias_in_any_case_to_its_server_spelling() {
@@ -227,7 +164,6 @@ mod tests {
             SCOPE.resolve("Organization").map(|c| c.wire),
             Some("Organization")
         );
-        assert_eq!(SYMBOL_MODE.resolve("fuzzy").map(|c| c.wire), Some("Fuzzy"));
         assert!(PREFER.resolve("nonsense").is_none());
         assert!(SCOPE.resolve("src/").is_none());
     }

@@ -1,1 +1,0 @@
-Show how a value travels from external boundary `from` to external boundary `to`. Returns the functions that carry the value, in order, or an empty result when no flow exists. Flow languages: Rust, C#, Go, TypeScript/JavaScript.

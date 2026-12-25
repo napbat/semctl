@@ -1,1 +1,0 @@
-Trace value flow backward into an external boundary `to` (a library call moniker such as `fs/write`, or a substring of one). Returns the external boundaries whose values reach it, or an empty result. Flow languages: Rust, C#, Go, TypeScript/JavaScript.

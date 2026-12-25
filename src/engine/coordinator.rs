@@ -44,6 +44,7 @@ use super::registry::CheckoutKey;
 use super::scheduler;
 use super::watch_hub::{WatchBatch, WatchRegistration};
 use crate::client::Client;
+use crate::mcp::freshness::ServerFreshness;
 use crate::mcp::readiness::InitialIndexGate;
 use crate::sync::{
     LastJob, ManifestPost, SyncCache, SyncLimits, SyncOutcome, SyncPause, SyncProgress, SyncTarget,
@@ -180,6 +181,9 @@ pub(crate) struct CheckoutCoordinator {
     codebase_id: Mutex<Option<String>>,
     cache: Arc<Mutex<SyncCache>>,
     last_job: Mutex<Option<LastJob>>,
+    /// Cached terminal server freshness of the last completed sync job, keyed
+    /// by job id so repeated calls across sessions make no extra status query.
+    freshness: Mutex<Option<(String, ServerFreshness)>>,
     gate: Mutex<Option<Arc<InitialIndexGate>>>,
     watch: StdMutex<Watch>,
     triggers: mpsc::Sender<Trigger>,
@@ -233,6 +237,7 @@ impl CheckoutCoordinator {
             client: setup.client,
             cache: Arc::new(Mutex::new(SyncCache::default())),
             last_job: Mutex::new(None),
+            freshness: Mutex::new(None),
             gate: Mutex::new(setup.gate),
             watch: StdMutex::new(watch),
             triggers,
@@ -280,6 +285,21 @@ impl CheckoutCoordinator {
     /// The codebase this checkout is filed under.
     pub(crate) async fn codebase_id(&self) -> Option<String> {
         self.codebase_id.lock().await.clone()
+    }
+
+    /// Cached server freshness for `job_id`, when this coordinator already
+    /// recorded a terminal state for that job.
+    pub(crate) async fn cached_freshness(&self, job_id: &str) -> Option<ServerFreshness> {
+        let guard = self.freshness.lock().await;
+        guard
+            .as_ref()
+            .filter(|(id, _)| id == job_id)
+            .map(|(_, freshness)| freshness.clone())
+    }
+
+    /// Record a terminal server freshness state for `job_id`.
+    pub(crate) async fn cache_freshness(&self, job_id: String, freshness: ServerFreshness) {
+        *self.freshness.lock().await = Some((job_id, freshness));
     }
 
     /// Record a job without running a reconcile, for tests that check how a

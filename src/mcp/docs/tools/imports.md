@@ -1,1 +1,0 @@
-List the file-to-file import edges of the codebase. Returns rows of importing file, imported file, and import path. C# has no file imports, and C++ includes are not resolved; use `symbol_edges` for those.

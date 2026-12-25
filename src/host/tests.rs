@@ -8,24 +8,20 @@ use serde_json::{Value, json};
 
 use super::{HOSTS, integrations, presentation_of};
 use crate::client::Client;
-use crate::config::McpToolConfig;
 use crate::engine::Engine;
 use crate::engine::coordinator::IdleReconciler;
 use crate::mcp::McpServer;
 use crate::mcp::registry::TOOLS;
 use crate::mcp::test_host::{Host, server_for};
-use crate::session::{SessionContext, ToolConfigSource};
-
-/// A session context without a tool configuration, so the host decides.
-fn context() -> SessionContext {
-    let mut context = SessionContext::for_test();
-    context.tool_config = ToolConfigSource::Fixed(McpToolConfig::default());
-    context
-}
+use crate::session::SessionContext;
 
 /// An MCP session of the client `name`, in a checkout that has an index.
 async fn session(name: &str) -> Host {
-    Host::connect_as(server_for(context(), Client::for_test("c", None)), name).await
+    Host::connect_as(
+        server_for(SessionContext::for_test(), Client::for_test("c", None)),
+        name,
+    )
+    .await
 }
 
 async fn tools(session: &mut Host) -> Vec<Value> {
@@ -47,6 +43,7 @@ fn clients_are_identified_by_their_initialize_names() {
         ("claude-code", "claude"),
         ("codex-mcp-client", "codex"),
         ("omp-coding-agent", "omp"),
+        ("antigravity-client", "agy"),
         ("cursor-vscode", "cursor"),
         ("Visual Studio Code", "vscode"),
         ("Visual Studio Code - Insiders", "vscode"),
@@ -67,13 +64,10 @@ fn ids_and_labels_are_unique() {
 }
 
 #[tokio::test]
-async fn a_host_that_defers_schemas_gets_instructions_and_preloaded_lookups() {
+async fn a_host_that_defers_schemas_gets_instructions_and_preloaded_code_tool() {
     let mut claude = session("claude-code").await;
     let instructions = claude.info["instructions"].as_str().expect("instructions");
-    assert!(
-        instructions.contains("`call_path` returns"),
-        "{instructions}"
-    );
+    assert!(instructions.contains("`code` returns"), "{instructions}");
     assert!(
         instructions.contains("through ToolSearch"),
         "{instructions}"
@@ -90,13 +84,14 @@ async fn a_host_that_defers_schemas_gets_instructions_and_preloaded_lookups() {
         .filter(|spec| spec.preload)
         .map(|spec| spec.name)
         .collect();
+    assert_eq!(expected, BTreeSet::from(["code"]));
     assert_eq!(preloaded, expected);
 }
 
 #[tokio::test]
 async fn an_unindexed_checkout_costs_a_session_no_context() {
     let server = McpServer::with_parts(
-        context(),
+        SessionContext::for_test(),
         Client::for_test_server("http://127.0.0.1:9"),
         PathBuf::from("semctl-test-unindexed-launch"),
         false,
@@ -109,6 +104,8 @@ async fn an_unindexed_checkout_costs_a_session_no_context() {
 }
 
 /// Without the mark, a command after `cd` answers for the wrong checkout.
+/// A host that registers a native `code` tool also omits `code` from MCP so
+/// the model sees no duplicate tool.
 #[tokio::test]
 async fn a_host_that_passes_its_shell_directory_gets_every_checkout_parameter_marked() {
     let mut omp = session("omp-coding-agent").await;
@@ -120,27 +117,21 @@ async fn a_host_that_passes_its_shell_directory_gets_every_checkout_parameter_ma
                 .filter(|tool| tool["inputSchema"]["properties"][parameter]["x-omp-path"] == "cwd"),
         )
     };
-    let scoped = names(
-        listed
-            .iter()
-            .filter(|tool| tool["inputSchema"]["properties"].get("codebase").is_some()),
-    );
-    assert!(scoped.contains("who_calls"), "{scoped:?}");
-    assert_eq!(marked("codebase"), scoped);
+    assert_eq!(names(&listed), BTreeSet::from(["index_codebase"]));
     assert_eq!(marked("path"), BTreeSet::from(["index_codebase"]));
 }
 
 /// A host can refuse a key that it does not know, so another host gets none.
 #[tokio::test]
 async fn a_host_gets_no_key_of_another_host() {
-    for name in ["codex-mcp-client", "some-new-host"] {
+    for name in ["codex-mcp-client", "antigravity-client", "some-new-host"] {
         let mut host = session(name).await;
         assert_eq!(host.info.get("instructions"), None, "{name}");
         let listed = tools(&mut host).await;
         let text = serde_json::to_string(&listed).expect("the tools serialize");
         assert!(!text.contains("x-omp-path"), "{name}");
         assert!(!text.contains("alwaysLoad"), "{name}");
-        assert!(!names(&listed).contains("call_path"), "{name}: core only");
+        assert_eq!(names(&listed), BTreeSet::from(["code", "index_codebase"]));
     }
 }
 
@@ -156,7 +147,7 @@ fn each_host_prints_its_own_server_entry() {
         parsed[key]["semctx"].clone()
     };
     let common = json!({"type": "stdio", "command": "semctl", "args": ["mcp"]});
-    for id in ["claude", "omp", "cursor"] {
+    for id in ["claude", "omp", "agy", "cursor"] {
         assert_eq!(entry(id, "mcpServers"), common, "{id}");
     }
     assert_eq!(entry("vscode", "servers"), common);

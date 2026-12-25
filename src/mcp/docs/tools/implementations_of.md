@@ -1,1 +1,0 @@
-Find the types that implement a trait or interface, by exact name. Returns each implementing type at its declaration. An empty result means the graph has no implements edge; confirm with `grep`. For C++ base and derived classes, use `type_hierarchy`.

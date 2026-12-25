@@ -115,6 +115,8 @@ impl Endpoint {
             .env_remove("SEMCTX_CODEBASE")
             .env_remove("SEMCTX_MCP_RESYNC_SECS")
             .env_remove("SEMCTX_MCP_DAEMON")
+            .env_remove("SEMCTX_CODE_FIXTURE")
+            .env_remove("SEMCTX_CODE_SIMULATE_RTT_MS")
             .kill_on_drop(true);
         command
     }
@@ -607,4 +609,115 @@ async fn a_daemon_exits_after_its_last_session_leaves() {
     assert!(exit.success(), "the client exited with {exit}");
 
     endpoint.await_no_daemon("the idle daemon to exit").await;
+}
+
+async fn run_code_fixture(ep: &Endpoint, repo: &Path, mode: &str) -> std::process::Output {
+    let mut child = ep
+        .command()
+        .current_dir(repo)
+        .env("SEMCTX_MCP_DAEMON", mode)
+        .env("SEMCTX_DAEMON_IDLE_SECS", LONG_IDLE)
+        .args(["code", "--fixture", "./snap.json", "--json", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn semctl code");
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    stdin
+        .write_all(b"find(\"greet\")")
+        .await
+        .expect("write js to stdin");
+    drop(stdin);
+    tokio::time::timeout(EXIT_TIMEOUT, child.wait_with_output())
+        .await
+        .expect("semctl code finishes in time")
+        .expect("read semctl code output")
+}
+
+/// `semctl code --json --fixture <relative> -` runs through the shared daemon,
+/// shares its endpoint with `semctl daemon status`, produces identical results
+/// with `SEMCTX_MCP_DAEMON=off`, and falls back in `auto` mode (failing in
+/// `require` mode) when the endpoint is unusable.
+#[tokio::test(flavor = "multi_thread")]
+async fn semctl_code_shares_the_daemon_and_falls_back_cleanly() {
+    let endpoint = Endpoint::new();
+    let repo = endpoint.path().join("repo");
+    std::fs::create_dir_all(&repo).expect("create repo");
+    std::fs::write(repo.join("lib.rs"), "pub fn greet() -> i32 { 7 }\n").expect("write lib.rs");
+    let snapshot = json!({
+        "paths": ["lib.rs"],
+        "symbols": [{
+            "name": "greet",
+            "owner": "",
+            "qual": "greet",
+            "kind": "fn",
+            "path": 0,
+            "line": 1,
+            "end": 1,
+            "sig": "pub fn greet() -> i32",
+            "is_test": false,
+            "parent": null
+        }],
+        "refs": [],
+        "meaning": {}
+    });
+    std::fs::write(
+        repo.join("snap.json"),
+        serde_json::to_vec(&snapshot).expect("serialize snapshot"),
+    )
+    .expect("write snapshot");
+
+    // Daemon-backed run starts the shared daemon and resolves the relative
+    // fixture path against the caller's cwd.
+    let daemon_out = run_code_fixture(&endpoint, &repo, "require").await;
+    assert!(
+        daemon_out.status.success(),
+        "daemon-backed code failed: {}",
+        String::from_utf8_lossy(&daemon_out.stderr)
+    );
+    let daemon_json: Value = serde_json::from_slice(&daemon_out.stdout).expect("parse daemon json");
+    assert!(
+        daemon_json["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("greet")),
+        "{daemon_json}"
+    );
+    assert_eq!(daemon_json["complete"], true, "{daemon_json}");
+
+    // Confirm the shared daemon is running on this endpoint.
+    let status = endpoint
+        .await_status("daemon started by semctl code", |s| s["pid"].is_u64())
+        .await;
+    assert!(status["pid"].is_u64(), "{status}");
+
+    // Standalone `SEMCTX_MCP_DAEMON=off` produces matching text and completeness.
+    let standalone_out = run_code_fixture(&endpoint, &repo, "off").await;
+    assert!(
+        standalone_out.status.success(),
+        "standalone code failed: {}",
+        String::from_utf8_lossy(&standalone_out.stderr)
+    );
+    let standalone_json: Value =
+        serde_json::from_slice(&standalone_out.stdout).expect("parse standalone json");
+    assert_eq!(standalone_json["text"], daemon_json["text"]);
+    assert_eq!(standalone_json["complete"], daemon_json["complete"]);
+
+    // Unusable endpoint: `auto` falls back to standalone and succeeds;
+    // `require` fails cleanly.
+    let broken = Endpoint::with_unusable_runtime_dir();
+    let auto_out = run_code_fixture(&broken, &repo, "auto").await;
+    assert!(
+        auto_out.status.success(),
+        "auto fallback failed: {}",
+        String::from_utf8_lossy(&auto_out.stderr)
+    );
+    let auto_json: Value = serde_json::from_slice(&auto_out.stdout).expect("parse auto json");
+    assert_eq!(auto_json["text"], daemon_json["text"]);
+
+    let req_out = run_code_fixture(&broken, &repo, "require").await;
+    assert!(
+        !req_out.status.success(),
+        "require must fail on unusable endpoint"
+    );
 }

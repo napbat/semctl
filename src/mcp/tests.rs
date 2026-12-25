@@ -12,13 +12,7 @@ use std::time::Duration;
 
 use super::freshness::{Freshness, IndexState, ServerFreshness};
 use super::readiness::wait_for_gates;
-use super::tool_types::{
-    AnalysisPageArgs, BatchArgs, CallGraphArgs, CallPathArgs, ExpandArgs, FlowBetweenArgs,
-    FlowFromArgs, FlowToArgs, GrepArgs, InsertSymbolArgs, ListFilesArgs, NoArgs, OutlineArgs,
-    ReadSourceArgs, ReferenceArgs, RenameSymbolArgs, ReplaceBodyArgs, SafeDeleteSymbolArgs,
-    SearchArgs, SymbolArgs, SymbolAtPositionArgs, SymbolSearchArgs, TraceArgs, TypeHierarchyArgs,
-    UndoEditArgs, render_edit_action_outcome,
-};
+use super::tool_types::CodeArgs;
 use super::{
     CallBudget, InitialIndexGate, McpServer, client, initial_gate_for_path, ready_for_codebases,
     registry,
@@ -205,7 +199,7 @@ async fn a_second_sessions_startup_bind_does_not_wait_for_another_first_index() 
     assert!(
         tokio::time::timeout(
             Duration::from_millis(50),
-            second.bound("find_definition", &CallBudget::unbounded()),
+            second.bound("code", &CallBudget::unbounded()),
         )
         .await
         .is_err(),
@@ -227,14 +221,13 @@ async fn a_failed_first_index_reports_how_to_retry() {
     gate.finish(Err("embedding job 7 failed".into())).await;
 
     let message = server
-        .await_initial_path("search_codebase", &root, &CallBudget::unbounded())
+        .await_initial_path("code", &root, &CallBudget::unbounded())
         .await
         .unwrap_err()
         .to_string();
 
     assert!(
-        message
-            .starts_with("search_codebase failed: initial index failed — embedding job 7 failed\n"),
+        message.starts_with("code failed: initial index failed — embedding job 7 failed\n"),
         "{message}"
     );
     assert!(
@@ -434,13 +427,15 @@ async fn canonical_search_omits_cached_checkout_freshness() {
     let server = server(base.clone(), "launch", true);
     let coordinator = attach(&server, &base, Path::new("checkout")).await;
     coordinator.set_last_job("job").await;
-    *server.shared.freshness.lock().await = Some((
-        "job".into(),
-        ServerFreshness {
-            state: IndexState::SyncFailed,
-            ..current_server_state()
-        },
-    ));
+    coordinator
+        .cache_freshness(
+            "job".into(),
+            ServerFreshness {
+                state: IndexState::SyncFailed,
+                ..current_server_state()
+            },
+        )
+        .await;
 
     assert_eq!(
         server.freshness(&base, &CallBudget::unbounded()).await,
@@ -487,7 +482,9 @@ async fn a_local_sync_failure_overrides_cached_successful_job_freshness() {
     );
     let coordinator = attach(&server, &base, Path::new("checkout")).await;
     coordinator.set_last_job("old-job").await;
-    *server.shared.freshness.lock().await = Some(("old-job".into(), current_server_state()));
+    coordinator
+        .cache_freshness("old-job".into(), current_server_state())
+        .await;
     tokio::time::timeout(Duration::from_secs(2), async {
         while coordinator.status().await.last_error.is_none() {
             tokio::task::yield_now().await;
@@ -503,7 +500,6 @@ async fn a_local_sync_failure_overrides_cached_successful_job_freshness() {
     assert_eq!(freshness.state, IndexState::LocalSyncFailed);
     let footer = freshness.state.footer().expect("a failure has a footer");
     assert!(footer.contains("last local sync FAILED"));
-    assert!(footer.contains("run sync_status"));
     assert_eq!(
         server
             .freshness(&base.for_canonical(), &CallBudget::unbounded())
@@ -533,7 +529,7 @@ async fn checkout_readiness_does_not_use_another_checkouts_codebase_gate() {
     assert!(
         tokio::time::timeout(
             Duration::from_millis(5),
-            server.await_initial_client("find_definition", &first, &CallBudget::unbounded())
+            server.await_initial_client("code", &first, &CallBudget::unbounded())
         )
         .await
         .is_err(),
@@ -542,18 +538,18 @@ async fn checkout_readiness_does_not_use_another_checkouts_codebase_gate() {
     first_gate.finish(Ok(())).await;
     assert!(
         server
-            .await_initial_client("find_definition", &first, &CallBudget::unbounded())
+            .await_initial_client("code", &first, &CallBudget::unbounded())
             .await
             .is_ok()
     );
 
     let rootless = client::Client::for_test("shared-codebase", None);
     let message = server
-        .await_initial_client("find_definition", &rootless, &CallBudget::unbounded())
+        .await_initial_client("code", &rootless, &CallBudget::unbounded())
         .await
         .unwrap_err()
         .to_string();
-    assert!(message.starts_with("find_definition failed: "), "{message}");
+    assert!(message.starts_with("code failed: "), "{message}");
     assert!(message.contains("another checkout failed"), "{message}");
 }
 
@@ -584,66 +580,12 @@ async fn first_index_gate_propagates_failure() {
 }
 
 #[test]
-fn action_result_exposes_an_edit_id_without_transporting_the_plan() {
-    let outcome = crate::editing::ApplyOutcome {
-        plan_id: "a".repeat(64),
-        operation: "rename_symbol".into(),
-        changed_files: vec![crate::editing::AppliedFile {
-            path: "src/lib.rs".into(),
-            content_hash: "b".repeat(64),
-        }],
-        already_applied: false,
-        already_undone: false,
-        watcher_active: true,
-        sync_state: "watcher will enqueue sync".into(),
-    };
-
-    let rendered = render_edit_action_outcome(&outcome).expect("render action result");
-    let value: serde_json::Value = serde_json::from_str(&rendered).expect("valid JSON");
-    assert_eq!(value["editId"], outcome.plan_id);
-    assert!(value.get("planId").is_none());
-    assert!(value.get("plan").is_none());
-}
-
-#[test]
 fn every_codebase_scoped_argument_schema_has_the_selector() {
-    macro_rules! assert_selector {
-        ($($ty:ty),+ $(,)?) => {$(
-            let schema = schemars::schema_for!($ty);
-            let json = serde_json::to_value(schema).expect("schema serializes");
-            assert!(
-                json.pointer("/properties/codebase").is_some(),
-                "{} is missing the optional codebase selector",
-                stringify!($ty)
-            );
-        )+};
-    }
-    assert_selector!(
-        SearchArgs,
-        SymbolArgs,
-        ReferenceArgs,
-        CallPathArgs,
-        FlowFromArgs,
-        FlowToArgs,
-        FlowBetweenArgs,
-        TraceArgs,
-        GrepArgs,
-        OutlineArgs,
-        ExpandArgs,
-        SymbolAtPositionArgs,
-        BatchArgs,
-        NoArgs,
-        ListFilesArgs,
-        ReadSourceArgs,
-        SymbolSearchArgs,
-        TypeHierarchyArgs,
-        CallGraphArgs,
-        AnalysisPageArgs,
-        RenameSymbolArgs,
-        SafeDeleteSymbolArgs,
-        ReplaceBodyArgs,
-        InsertSymbolArgs,
-        UndoEditArgs,
+    let schema = rmcp::schemars::schema_for!(CodeArgs);
+    let json = serde_json::to_value(schema).expect("schema serializes");
+    assert!(
+        json.pointer("/properties/codebase").is_some(),
+        "CodeArgs is missing the optional codebase selector"
     );
 }
 
@@ -694,48 +636,7 @@ fn phantom_tools(text: &str, tools: &[String]) -> Vec<String> {
     // Parameters, arg values, and job states the steering prose legitimately
     // backticks. Extend this list when adding prose, not when adding tools.
     const ALLOWED_NON_TOOLS: &[&str] = &[
-        "top_k",
-        "prefer",
-        "kinds",
-        "expand",
-        "domains",
-        "scope",
-        "codebase_ids",
-        "depth",
-        "regex",
-        "ignore_case",
-        "pattern",
-        "path",
-        "max",
-        "page_size",
-        "after",
-        "symbols",
-        "references",
-        "from",
-        "to",
-        "line",
-        "column",
-        "line_start",
-        "line_end",
-        "symbol",
-        "query",
-        "lang",
-        "kind",
-        "function",
-        "container",
-        "block",
-        "code",
-        "docs",
-        "queued",
-        "running",
-        "done",
-        "failed",
-        "semctl",
-        "search",
-        "stale",
-        "literal",
-        "complete",
-        "include",
+        "codebase", "path", "js", "budget", "default", "complete", "semctl", "symbol",
     ];
     let is_registered_tool = |t: &str| -> bool {
         tools.iter().any(|n| n == t) || crate::commands::hook::event::names_semctx_tool(t)
@@ -756,41 +657,6 @@ fn missing_from(text: &str, tools: &[String]) -> Vec<String> {
         .filter(|n| !text.contains(*n))
         .cloned()
         .collect()
-}
-
-/// Session history showed agents that sent `\(` in a JSON `pattern`, which is
-/// invalid JSON, and agents that sent a path or `code` as `scope`. The tool
-/// description and the argument schema both state the rule.
-#[test]
-fn argument_docs_state_json_escaping_and_the_meaning_of_scope() {
-    let tools = super::tools::router().list_all();
-    let property = |tool: &str, field: &str| -> String {
-        let tool = tools
-            .iter()
-            .find(|candidate| candidate.name == tool)
-            .unwrap_or_else(|| panic!("{tool} is registered"));
-        tool.input_schema["properties"][field]["description"]
-            .as_str()
-            .unwrap_or_else(|| panic!("{field} of {} has a description", tool.name))
-            .to_owned()
-    };
-    let doc = |name: &str| registry::spec(name).expect("registered").doc;
-    let grep = doc("grep");
-    let search = doc("search_codebase");
-
-    for text in [grep, &property("grep", "pattern")] {
-        assert!(
-            text.contains("backslash twice") && text.contains(r#""fn \\w+\\(""#),
-            "{text}"
-        );
-    }
-    for text in [search, &property("search_codebase", "scope")] {
-        assert!(
-            text.contains("Not a path") || text.contains("not a path"),
-            "{text}"
-        );
-        assert!(text.contains("`prefer`"), "{text}");
-    }
 }
 
 #[test]
@@ -828,48 +694,10 @@ fn every_tool_has_explicit_safety_annotations() {
                 assert_eq!(annotations.destructive_hint, Some(false));
                 assert_eq!(annotations.idempotent_hint, Some(true));
             }
-            registry::ToolEffect::Edit { idempotent } => {
-                assert_eq!(annotations.read_only_hint, Some(false));
-                assert_eq!(annotations.destructive_hint, Some(true));
-                assert_eq!(annotations.idempotent_hint, Some(idempotent));
-            }
             registry::ToolEffect::ReadOnly => {
                 assert_eq!(annotations.read_only_hint, Some(true));
             }
         }
-    }
-}
-
-#[test]
-fn symbolic_edits_are_direct_actions_not_plan_transport() {
-    let tools = registered_tools();
-    let edits: Vec<&str> = registry::TOOLS
-        .iter()
-        .filter(|spec| matches!(spec.effect, registry::ToolEffect::Edit { .. }))
-        .map(|spec| spec.name)
-        .collect();
-    assert_eq!(
-        edits,
-        [
-            "rename_symbol",
-            "safe_delete_symbol",
-            "replace_symbol_body",
-            "insert_before_symbol",
-            "insert_after_symbol",
-            "undo_edit"
-        ]
-    );
-    for name in edits {
-        assert!(
-            tools.iter().any(|tool| tool == name),
-            "missing direct edit tool {name}"
-        );
-    }
-    for removed in ["apply_edit_plan", "undo_edit_plan"] {
-        assert!(
-            !tools.iter().any(|tool| tool == removed),
-            "raw plan transport tool {removed} must not be exposed over MCP"
-        );
     }
 }
 
@@ -913,8 +741,8 @@ fn first_index_gate_is_explained_in_agent_guidance() {
         ("retrieval skill", skill_md()),
     ] {
         assert!(
-            text.contains("first-ever") && text.contains("sync_status"),
-            "{name} must explain the first-index readiness gate and progress path"
+            text.contains("first-ever") && text.contains("5 seconds"),
+            "{name} must explain the first-index readiness gate"
         );
     }
 }
@@ -939,7 +767,7 @@ fn steering_docs_name_no_phantom_tools() {
 #[test]
 fn phantom_detection_actually_fires() {
     let tools = registered_tools();
-    let phantoms = phantom_tools("call `made_up_tool` first, then `grep`.", &tools);
+    let phantoms = phantom_tools("call `made_up_tool` first, then `code`.", &tools);
     assert_eq!(
         phantoms,
         vec!["made_up_tool".to_string()],
@@ -952,10 +780,10 @@ fn phantom_guard_understands_host_mcp_prefixes() {
     let tools = registered_tools();
     // Fully-qualified names map to their bare registered tool.
     for name in [
-        "mcp__semctx__grep",
-        "mcp__plugin_semctx_semctx__grep",
-        "mcp__semctx_semctx_grep",
-        "mcp__semctx_grep",
+        "mcp__semctx__code",
+        "mcp__plugin_semctx_semctx__code",
+        "mcp__semctx_semctx_code",
+        "mcp__semctx_code",
     ] {
         assert_eq!(
             phantom_tools(&format!("use `{name}`"), &tools),
@@ -983,46 +811,10 @@ fn nudge_copy_names_no_phantom_tools() {
         message::tier2(&steer, SearchKind::Content, 5, Some("foo|bar")),
         message::tier2(&steer, SearchKind::Filename, 5, None),
     ]
-    .into_iter()
-    .map(|message| message.expect("a full session lists every tool"))
-    .collect::<Vec<_>>()
     .join(" ");
     let phantoms = phantom_tools(&copy, &registered_tools());
     assert!(
         phantoms.is_empty(),
         "PreToolUse nudge copy names unknown tool(s) {phantoms:?}"
-    );
-}
-
-/// A plan that cannot be applied is a tool failure, not a success whose text
-/// says "refused".
-#[tokio::test]
-async fn an_edit_plan_that_cannot_be_applied_is_a_refused_tool_error() {
-    let server = server(client::Client::for_test("codebase", None), "launch", false);
-    let bound = client::Client::for_test("codebase", None);
-    let plan: client::api::WorkspaceEditPlan = serde_json::from_value(serde_json::json!({
-        "schemaVersion": 0, "planId": "a".repeat(64), "operation": "rename_symbol",
-        "codebaseId": "codebase", "graphGeneration": 1, "sourceIdentity": "source",
-        "graphComplete": true, "providerGenerationsCurrent": true, "dependentCodebases": [],
-        "applicable": false, "confidence": "High", "files": [], "warnings": [],
-        "refusalReasons": ["name collision"], "unresolvedSites": [], "uncertainSites": [],
-        "formatter": null, "renderedDiff": ""
-    }))
-    .expect("plan fixture");
-
-    let message = server
-        .apply_server_plan(&bound, plan, false, "rename_symbol")
-        .await
-        .unwrap_err()
-        .to_string();
-
-    assert!(
-        message.starts_with("rename_symbol failed: unsupported workspace edit plan schema 0\n"),
-        "{message}"
-    );
-    assert!(
-        message
-            .ends_with("next: read the reason above, and do not repeat the same call unchanged."),
-        "{message}"
     );
 }

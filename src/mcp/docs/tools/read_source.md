@@ -1,1 +1,0 @@
-Read a line or byte range of an indexed file from the server, optionally pinned to a content `revision`. Returns the text and its content hash. A stale revision fails. When the local file has the same hash, the text comes from disk. Use host Read for current bytes of a local file.

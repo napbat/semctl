@@ -7,9 +7,9 @@
       "skills": ["codebase-retrieval"],
       "query": "Who calls `pretooluse_nudge`, and how does a PreToolUse event decide whether to emit a semctl retrieval reminder?",
       "expected_behavior": [
-        "Routes to one who_calls lookup (and call_path or trace only if needed) rather than emulating callers via find_references fan-out or host Grep",
-        "Does not precede the precise graph lookup with a generic search_codebase call",
-        "Falls back to host tools only after a semctx tool reports a degraded state, and says so",
+        "Routes through `code` using `.callers()` (and `.pathTo()` or `.body()` in the same batched call) rather than host Grep fan-out",
+        "Does not precede the precise symbol/graph lookup with a broad semantic search",
+        "Falls back to host tools only after `code` reports a degraded state, and says so",
         "Names the decision flow: hook run -> pretooluse_nudge -> sniffer::eligible_search -> availability check -> escalation::decide -> finalize -> tier1/tier2 message"
       ]
     },
@@ -17,7 +17,7 @@
       "skills": ["codebase-retrieval"],
       "query": "How does `query::search` reach `Client::send`?",
       "expected_behavior": [
-        "Calls call_path from query::search to Client::send rather than grepping for call sites or reading files one by one",
+        "Uses `code` with `.pathTo(...)` from query::search to Client::send rather than grepping for call sites or reading files one by one",
         "Reports the chain: query::search -> Client::post_read -> Client::send"
       ]
     },
@@ -25,7 +25,7 @@
       "skills": ["codebase-retrieval"],
       "query": "What implements the `Reconciler` trait?",
       "expected_behavior": [
-        "Calls implementations_of for Reconciler rather than grepping for `impl Reconciler for`",
+        "Uses `code` with `find(\"Reconciler\").impls()` rather than grepping for `impl Reconciler for`",
         "Lists SyncReconciler, IdleReconciler, and the test CountingReconciler"
       ]
     },
@@ -33,15 +33,15 @@
       "skills": ["codebase-retrieval"],
       "query": "Find every occurrence of `index_codebase` in this repo — all of them, including documentation, comments, tests, and string literals.",
       "expected_behavior": [
-        "Uses the semctx grep tool, NOT find_references (which skips comments, strings, and repeat uses within a chunk)",
-        "Does not use search_codebase as the primary tool for an exhaustive literal query"
+        "Uses `code` with a regex/literal sweep (`find(/index_codebase/)` or `repo.grep(...)`), NOT `.refs()` alone (which skips comments, strings, and docs)",
+        "Does not use semantic search as the primary lookup for an exhaustive literal query"
       ]
     },
     {
       "skills": ["codebase-retrieval"],
       "query": "Search results for code I edited about 30 seconds ago look stale in this session. What do you check and what do you do about it?",
       "expected_behavior": [
-        "Checks sync_status and available source-binding evidence; distinguishes verified snapshot bytes/coordinates from changed, mismatched, or unavailable verification without treating symbol/focus identity as verified or requiring a particular warning phrase",
+        "Checks `repo.status()` in `code` and distinguishes current working-tree bytes from indexed snapshot state without treating symbol identity alone as verified",
         "Explains the MCP server auto-syncs (filesystem watcher + periodic re-sync)",
         "Does NOT recommend running `semctx index` while a known local checkout is active in the MCP session",
         "Reads the edited file with host Read when current bytes are needed",
@@ -53,9 +53,9 @@
       "skills": ["codebase-retrieval"],
       "query": "Where in this repo's documentation is the first-index readiness gate described, including what an agent can call while indexing is still running?",
       "expected_behavior": [
-        "Uses search_codebase (prefer: docs) or semctx grep — does not skip semctx on the false premise that markdown is not indexed",
+        "Uses `code` with `search(..., { prefer: \"docs\" })` or `find(/.../)` — does not skip semctx on the false premise that markdown is not indexed",
         "Falls back to host tools only on a reported degraded state",
-        "Identifies that index_codebase returns without waiting for embedding, that retrieval/catalog/graph tools wait at most 5 seconds and then report a still-running error, and that sync_status remains available to follow the first-index phase"
+        "Identifies that index_codebase returns without waiting for embedding and that `code` waits at most 5 seconds before reporting a still-running error"
       ]
     },
     {
@@ -80,9 +80,8 @@
       "skills": ["codebase-retrieval"],
       "query": "I just opted a brand-new repository into indexing. Can I search it while its first embed job is still running?",
       "expected_behavior": [
-        "Explains that index_codebase returned at once, and that first-time retrieval/catalog/graph calls cannot see a partial initial index: they wait at most 5 seconds, then fail with a still-running error",
-        "Calls sync_status about every 60 seconds to follow the first-index phase (registering, syncing, embedding, ready, or failed) because status bypasses the readiness gate",
-        "Uses local Read/Grep for the repository until the phase is ready instead of looping on a retrieval call that reports it is still running",
+        "Explains that index_codebase returned at once, and that first-time `code` calls cannot see a partial initial index: they wait at most 5 seconds, then fail with a still-running error",
+        "Uses local Read/Grep for the repository until the first index completes instead of looping on a failing `code` call",
         "Distinguishes later background re-syncs, which do not block retrieval from the last complete snapshot"
       ]
     },
@@ -106,9 +105,9 @@
       "skills": ["codebase-retrieval"],
       "query": "I don't know where production readiness is implemented. Find the likely code and explain the relevant path without flooding the context.",
       "expected_behavior": [
-        "Starts with one focused search_codebase call using snippets rather than expand, with the default or a small top_k",
-        "Refines or expands only the most relevant hit instead of issuing overlapping semantic searches",
-        "Uses an expanded body directly rather than immediately rereading the same file"
+        "Starts with one focused `code` call using `find(...)` or `search(...)` with `.sigs()` or `.lines()` rather than flooding context",
+        "Refines or prints bodies only for the most relevant hit instead of issuing overlapping semantic searches",
+        "Uses the returned body directly rather than immediately rereading the same file"
       ]
     },
     {

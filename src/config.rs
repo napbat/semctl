@@ -15,12 +15,10 @@ use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 
 mod codebase_cache;
-mod mcp;
 mod persistence;
 mod state;
 pub use codebase_cache::{cache_codebase, uncache_codebase_id};
 pub(crate) use codebase_cache::{cache_worktree, uncache_checkout};
-pub(crate) use mcp::{McpToolConfig, ToolFilter};
 use persistence::publish_new_private;
 pub(crate) use persistence::{atomic_write_private, create_private_new, lock_file, open_lock};
 pub(crate) use state::StateStore;
@@ -103,10 +101,6 @@ pub struct Config {
     /// OIDC client id used for `semctl auth login`. Override when identity
     /// registers the CLI under a different client than the built-in default.
     pub client_id: Option<String>,
-
-    /// The tools that `semctl mcp` serves. See [`McpToolConfig`].
-    #[serde(default, skip_serializing_if = "McpToolConfig::is_empty")]
-    pub(crate) mcp: McpToolConfig,
 }
 
 impl Config {
@@ -232,8 +226,8 @@ pub(crate) fn config_dir() -> Result<PathBuf> {
 }
 
 /// Private local history for verified workspace edit plans. It stores
-/// preimages needed by MCP `undo_edit` and CLI `edit undo`; nothing here is sent to
-/// the server.
+/// preimages needed by CLI `semctl edit undo`; nothing here is sent to the
+/// server.
 pub(crate) fn edit_history_dir() -> Result<PathBuf> {
     Ok(config_dir()?.join("edit-history"))
 }

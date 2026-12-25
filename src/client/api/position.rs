@@ -3,7 +3,6 @@
 
 use std::fmt;
 
-use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -14,7 +13,7 @@ use super::{
 /// from 1. `column` counts Unicode scalar values (characters). `column_utf16`
 /// counts UTF-16 code units, so an LSP character is `column_utf16 - 1`. `byte`
 /// is the UTF-8 byte offset in the file, from 0.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SourcePosition {
     pub line: u32,
@@ -25,7 +24,7 @@ pub struct SourcePosition {
 
 /// An exact source extent. `end` is exclusive: a range that ends with a
 /// newline ends at column 1 of the next line.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceRange {
     pub start: SourcePosition,
     pub end: SourcePosition,
@@ -45,7 +44,7 @@ impl SourceRange {
 /// The lines and bytes of an indexed chunk. A chunk is not a symbol, and the
 /// server reports no columns for it. Lines are inclusive and count from 1;
 /// bytes count from 0 and `byte_end` is exclusive.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChunkSpan {
     pub line_start: u32,

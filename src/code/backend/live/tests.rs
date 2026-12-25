@@ -1,0 +1,403 @@
+//! Unit tests for [`super::LiveRestBackend`].
+
+use std::collections::BTreeSet;
+
+use super::{LiveRestBackend, extract_sig_and_kind};
+use crate::client::Client;
+use crate::client::stub::{Reply, Stub};
+use crate::code::backend::CodeBackend;
+use crate::code::model::{BatchQuery, LookupKey, SymbolSearchSpec};
+
+#[test]
+fn extract_sig_skips_doc_comments_and_refines_block_kind() {
+    let snippet = "/// Runs the job.\n#[inline]\npub(crate) async fn run_job() -> Result<()> {";
+    let (sig, kind) = extract_sig_and_kind(snippet, "block");
+    assert_eq!(sig, "pub(crate) async fn run_job() -> Result<()> {");
+    assert_eq!(kind, "fn");
+
+    for (raw_snippet, raw_kind, expected_kind) in [
+        (
+            "internal static class NativeSemanticSearch",
+            "container",
+            "class",
+        ),
+        (
+            "public async Task<IReadOnlyList<GrepMatchDto>> GrepAsync(CodebaseGrepRequest request)",
+            "block",
+            "fn",
+        ),
+        (
+            "private IReadOnlyList<SearchResultDto> Report(SearchOutcome outcome)",
+            "block",
+            "fn",
+        ),
+        ("static MBA: CorePass = CorePass {", "block", "static"),
+        (
+            "public const string ContentBudget = \"content-budget\";",
+            "block",
+            "const",
+        ),
+    ] {
+        let (_, inferred) = extract_sig_and_kind(raw_snippet, raw_kind);
+        assert_eq!(inferred, expected_kind, "{raw_snippet}");
+    }
+}
+
+#[tokio::test]
+async fn live_backend_batches_names_resolves_callers_imports_and_outline_nesting() {
+    let batch_json = r#"[
+        {"symbol":"alpha","hits":[{"domainId":"code","id":"1","score":1.0,"path":"src/a.rs","snippetLineStart":1,"snippetLineEnd":3,"symbol":"alpha","qualifiedSymbol":"crate::alpha","kind":"block","snippet":"fn alpha() {}"}]},
+        {"symbol":"beta","hits":[{"domainId":"code","id":"2","score":1.0,"path":"src/b.rs","snippetLineStart":1,"snippetLineEnd":3,"symbol":"beta","qualifiedSymbol":"crate::beta","kind":"block","snippet":"fn beta() {}"}]}
+    ]"#;
+    let who_calls_json = r#"[{
+        "domainId":"code","id":"3","score":1.0,"path":"src/main.rs",
+        "snippetLineStart":10,"snippetLineEnd":15,"symbol":"main",
+        "qualifiedSymbol":"crate::main","kind":"block","snippet":"fn main() {}"
+    }]"#;
+    let imports_rows = r#"[{"from":"src/main.rs","to":"src/a.rs","importPath":"crate::a"}]"#;
+    let outline_json = r#"{
+        "path":"src/a.rs",
+        "entries":[
+            {"chunkId":"c1","nameRange":{"start":{"line":1,"column":1,"columnUtf16":1,"byte":0},"end":{"line":1,"column":5,"columnUtf16":5,"byte":4}},"range":{"start":{"line":1,"column":1,"columnUtf16":1,"byte":0},"end":{"line":10,"column":1,"columnUtf16":1,"byte":90}},"kind":"container","symbol":"Foo","qualifiedSymbol":"crate::Foo","symbolKind":"struct","depth":0},
+            {"chunkId":"c2","nameRange":{"start":{"line":2,"column":5,"columnUtf16":5,"byte":14},"end":{"line":2,"column":8,"columnUtf16":8,"byte":17}},"range":{"start":{"line":2,"column":5,"columnUtf16":5,"byte":14},"end":{"line":2,"column":12,"columnUtf16":12,"byte":21}},"kind":"field","symbol":"bar","qualifiedSymbol":"crate::Foo::bar","symbolKind":"field","depth":1}
+        ]
+    }"#;
+    let stub = Stub::routes(vec![
+        ("POST /v1/codebases/c/graph/batch", Reply::ok(batch_json)),
+        (
+            "GET /v1/codebases/c/graph/who-calls",
+            Reply::ok(who_calls_json),
+        ),
+        (
+            "GET /v1/codebases/c/graph/imports",
+            Reply::cursor_page(imports_rows, Some(1), None),
+        ),
+        ("GET /v1/codebases/c/graph/outline", Reply::ok(outline_json)),
+    ])
+    .await;
+    let client = Client::for_test_server(&stub.url).with_codebase("c".into());
+    let backend = LiveRestBackend::new(client, "c".into());
+
+    let resp = backend
+        .fetch_batch(BatchQuery {
+            lookups: BTreeSet::from([
+                LookupKey::ByName("alpha".into()),
+                LookupKey::ByName("beta".into()),
+                LookupKey::Callers("crate::alpha".into()),
+                LookupKey::FileImports("src/main.rs".into()),
+                LookupKey::ByFile("src/a.rs".into()),
+            ]),
+            dirty_files: Vec::new(),
+            snapshot_pin: None,
+        })
+        .await
+        .expect("batch succeeds");
+
+    assert_eq!(resp.by_name.get("alpha").unwrap().syms.len(), 1);
+    assert_eq!(resp.by_name.get("beta").unwrap().syms.len(), 1);
+    let callers = resp.callers.get("crate::alpha").unwrap();
+    assert!(callers.supported);
+    assert_eq!(callers.callers.len(), 1);
+    assert_eq!(callers.callers[0].caller.qual, "crate::main");
+    let imports = resp.file_imports.get("src/main.rs").unwrap();
+    assert!(imports.supported);
+    assert_eq!(imports.edges.len(), 1);
+    assert_eq!(imports.edges[0].to, "src/a.rs");
+    let outline = resp.by_file.get("src/a.rs").unwrap();
+    assert_eq!(outline.len(), 2);
+    assert_eq!(outline[0].children_ids, vec!["crate::Foo::bar".to_owned()]);
+    assert_eq!(outline[1].parent_id.as_deref(), Some("crate::Foo"));
+}
+
+#[tokio::test]
+async fn live_backend_fetches_callees_and_call_path_and_tracks_wire_bytes() {
+    let trace_json = r#"{
+        "definition": [],
+        "callers": [],
+        "callees": [{
+            "domainId": "code",
+            "id": "1",
+            "score": 1.0,
+            "path": "src/worker.rs",
+            "snippetLineStart": 10,
+            "snippetLineEnd": 20,
+            "symbol": "step",
+            "qualifiedSymbol": "crate::worker::step",
+            "kind": "block",
+            "snippet": "/// One step.\nfn step() {}"
+        }]
+    }"#;
+    let call_path_json = r#"[{
+        "domainId": "code",
+        "id": "2",
+        "score": 1.0,
+        "path": "src/main.rs",
+        "snippetLineStart": 1,
+        "snippetLineEnd": 5,
+        "symbol": "main",
+        "qualifiedSymbol": "crate::main",
+        "kind": "block",
+        "snippet": "fn main() {}"
+    }]"#;
+    let stub = Stub::routes(vec![
+        ("GET /v1/codebases/c/graph/trace", Reply::ok(trace_json)),
+        (
+            "GET /v1/codebases/c/graph/call-path",
+            Reply::ok(call_path_json),
+        ),
+    ])
+    .await;
+    let client = Client::for_test_server(&stub.url).with_codebase("c".into());
+    let backend = LiveRestBackend::new(client, "c".into());
+
+    let resp = backend
+        .fetch_batch(BatchQuery {
+            lookups: BTreeSet::from([
+                LookupKey::RefsFrom("crate::main".into()),
+                LookupKey::CallPath {
+                    from: "crate::main".into(),
+                    to: "crate::worker::step".into(),
+                },
+            ]),
+            dirty_files: Vec::new(),
+            snapshot_pin: None,
+        })
+        .await
+        .expect("batch succeeds");
+
+    assert!(resp.wire_bytes > 0);
+    let refs = resp.refs_from.get("crate::main").expect("refs_from entry");
+    assert_eq!(refs.len(), 1);
+    assert_eq!(refs[0].sym_id, "crate::worker::step");
+    let callee = resp
+        .symbols
+        .get("crate::worker::step")
+        .expect("side-loaded callee symbol");
+    assert_eq!(callee.kind, "fn");
+    assert_eq!(callee.sig, "fn step() {}");
+    let chain = resp
+        .call_paths
+        .get(&("crate::main".into(), "crate::worker::step".into()))
+        .and_then(Option::as_ref)
+        .expect("call path resolved");
+    assert_eq!(chain.len(), 1);
+    assert_eq!(chain[0].kind, "fn");
+}
+
+#[tokio::test]
+async fn live_backend_filters_nested_locals_on_type_members_and_expands_fn_kind() {
+    let members_json = r#"[
+        {"codebaseId":"c","path":"src/tools.cs","nameRange":{"start":{"line":10,"column":1,"columnUtf16":1,"byte":0},"end":{"line":10,"column":5,"columnUtf16":5,"byte":4}},"range":{"start":{"line":10,"column":1,"columnUtf16":1,"byte":0},"end":{"line":20,"column":1,"columnUtf16":1,"byte":40}},"name":"SearchAsync","qualifiedName":"App.McpTools::SearchAsync","kind":"method","project":"app","language":"csharp","score":100},
+        {"codebaseId":"c","path":"src/tools.cs","nameRange":{"start":{"line":10,"column":15,"columnUtf16":15,"byte":14},"end":{"line":10,"column":19,"columnUtf16":19,"byte":18}},"range":{"start":{"line":10,"column":15,"columnUtf16":15,"byte":14},"end":{"line":10,"column":19,"columnUtf16":19,"byte":18}},"name":"args","qualifiedName":"App.McpTools::SearchAsync::args","kind":"param","project":"app","language":"csharp","score":90}
+    ]"#;
+    let stub = Stub::routes(vec![(
+        "GET /v1/codebases/c/graph/symbols",
+        Reply::ok(members_json),
+    )])
+    .await;
+    let client = Client::for_test_server(&stub.url).with_codebase("c".into());
+    let backend = LiveRestBackend::new(client, "c".into());
+
+    let resp = backend
+        .fetch_batch(BatchQuery {
+            lookups: BTreeSet::from([
+                LookupKey::TypeMembers("App.McpTools".into()),
+                LookupKey::SymbolSearch(SymbolSearchSpec {
+                    query: "Search".into(),
+                    mode: "Substring".into(),
+                    kinds: vec!["fn".into()],
+                    path_prefix: None,
+                    project: None,
+                    language: None,
+                    limit: 10,
+                }),
+            ]),
+            dirty_files: Vec::new(),
+            snapshot_pin: None,
+        })
+        .await
+        .expect("batch succeeds");
+
+    let members = resp.type_members.get("App.McpTools").expect("type members");
+    assert_eq!(members.len(), 1);
+    assert_eq!(members[0].name, "SearchAsync");
+
+    let requests = stub.request_lines();
+    assert!(
+        requests
+            .iter()
+            .any(|r| r.contains("kinds=function&kinds=method")),
+        "expected fn kind alias expansion in {requests:?}"
+    );
+}
+
+#[tokio::test]
+async fn live_backend_coalesces_symbol_and_refs_to_lookups_into_graph_batch() {
+    let batch_json = r#"[
+        {"symbol":"crate::a","hits":[{"domainId":"code","id":"1","score":1.0,"path":"src/a.rs","snippetLineStart":1,"snippetLineEnd":3,"symbol":"a","qualifiedSymbol":"crate::a","kind":"block","snippet":"fn a() {}"}]},
+        {"symbol":"crate::b","hits":[{"domainId":"code","id":"2","score":1.0,"path":"src/b.rs","snippetLineStart":5,"snippetLineEnd":5,"symbol":"b","qualifiedSymbol":"crate::b","kind":"block","snippet":"a();","enclosingSymbol":"crate::caller"}]}
+    ]"#;
+    let stub = Stub::routes(vec![(
+        "POST /v1/codebases/c/graph/batch",
+        Reply::ok(batch_json),
+    )])
+    .await;
+    let client = Client::for_test_server(&stub.url).with_codebase("c".into());
+    let backend = LiveRestBackend::new(client, "c".into());
+
+    let resp = backend
+        .fetch_batch(BatchQuery {
+            lookups: BTreeSet::from([
+                LookupKey::Symbol("crate::a".into()),
+                LookupKey::Symbol("crate::missing".into()),
+                LookupKey::RefsTo("crate::a".into()),
+                LookupKey::RefsTo("crate::b".into()),
+            ]),
+            dirty_files: Vec::new(),
+            snapshot_pin: None,
+        })
+        .await
+        .expect("coalesced batch succeeds");
+
+    assert!(resp.symbols.contains_key("crate::a"));
+    assert!(!resp.symbols.contains_key("crate::missing"));
+    assert_eq!(resp.refs_to.get("crate::b").unwrap().refs.len(), 1);
+    assert_eq!(
+        resp.refs_to.get("crate::b").unwrap().refs[0]
+            .from_id
+            .as_deref(),
+        Some("crate::caller")
+    );
+    let requests = stub.request_lines();
+    assert_eq!(
+        requests.len(),
+        2,
+        "expected exactly 2 POST /graph/batch requests (symbols + refs): {requests:?}"
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|line| line.starts_with("POST /v1/codebases/c/graph/batch")),
+        "{requests:?}"
+    );
+}
+
+#[tokio::test]
+async fn live_backend_similar_names_ranks_non_test_symbols_ahead_of_tests() {
+    let span = r#""nameRange":{"start":{"line":10,"column":1,"columnUtf16":1,"byte":0},"end":{"line":10,"column":5,"columnUtf16":5,"byte":4}},"range":{"start":{"line":10,"column":1,"columnUtf16":1,"byte":0},"end":{"line":20,"column":1,"columnUtf16":1,"byte":40}}"#;
+    let similar_json = format!(
+        r#"[
+            {{"codebaseId":"c","path":"crates/reify-mcp/src/jobs.rs",{span},"name":"job_id","qualifiedName":"reify_mcp::jobs::wait_for_job::job_id","kind":"param","project":"reify","language":"rust","score":99}},
+            {{"codebaseId":"c","path":"crates/reify-mcp/tests/jobs.rs",{span},"name":"a_job_wait_ends_at_the_cancel_of_the_job_in_a_workspace","qualifiedName":"reify_mcp::jobs::a_job_wait_ends_at_the_cancel_of_the_job_in_a_workspace","kind":"function","project":"reify","language":"rust","score":95}},
+            {{"codebaseId":"c","path":"crates/reify-daemon/src/snippets.rs",{span},"name":"the_inputs_of_an_action_are_checked_and_a_failed_request_raises","qualifiedName":"reify_daemon::snippets::the_inputs_of_an_action_are_checked_and_a_failed_request_raises","kind":"function","project":"reify","language":"rust","score":90}},
+            {{"codebaseId":"c","path":"crates/reify-mcp/src/jobs.rs",{span},"name":"wait_for_job","qualifiedName":"reify_mcp::jobs::wait_for_job","kind":"function","project":"reify","language":"rust","score":85}},
+            {{"codebaseId":"c","path":"crates/reify-mcp/src/jobs.rs",{span},"name":"JobWaiter","qualifiedName":"reify_mcp::jobs::JobWaiter","kind":"struct","project":"reify","language":"rust","score":80}}
+        ]"#
+    );
+    let stub = Stub::routes(vec![
+        ("GET /v1/codebases/c/graph/definitions", Reply::ok("[]")),
+        (
+            "GET /v1/codebases/c/graph/symbols",
+            Reply::ok(&similar_json),
+        ),
+    ])
+    .await;
+    let client = Client::for_test_server(&stub.url).with_codebase("c".into());
+    let backend = LiveRestBackend::new(client, "c".into());
+
+    let resp = backend
+        .fetch_batch(BatchQuery {
+            lookups: BTreeSet::from([LookupKey::ByName("job_wait".into())]),
+            dirty_files: Vec::new(),
+            snapshot_pin: None,
+        })
+        .await
+        .expect("similar lookup succeeds");
+
+    let names: Vec<&str> = resp
+        .by_name
+        .get("job_wait")
+        .expect("entry present")
+        .similar
+        .iter()
+        .map(|s| s.name.as_str())
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "wait_for_job",
+            "JobWaiter",
+            "the_inputs_of_an_action_are_checked_and_a_failed_request_raises",
+            "a_job_wait_ends_at_the_cancel_of_the_job_in_a_workspace",
+        ],
+    );
+}
+
+#[tokio::test]
+async fn live_backend_reads_v07_catalog_stats_cursor_files_and_external_links() {
+    let summary_json = r#"{"id":"c","slug":"c","displayName":"C","remoteUrl":null,"sourceKind":"Local","visibility":"Personal","revision":"rev-7","graphGeneration":3,"graphMaterializedGeneration":3,"graphFresh":true}"#;
+    let stats_json = r#"{"embeddedFiles":40,"skippedFiles":2,"failedFiles":1,"pendingFiles":3,"indexedBytes":8192}"#;
+    let files_page_0 = r#"[{"path":"src/a.rs","size":10,"status":"Embedded"}]"#;
+    let files_page_1 =
+        r#"[{"path":"src/b.rs","size":20,"status":"Skipped","skipReason":"BuildOutput"}]"#;
+    let links_rows = r#"[{"fromFile":"src/a.rs","importPath":"serde","ecosystem":"cargo","targetPackage":"serde","descriptor":"serde#","targetCodebaseId":"cb-serde","targetFile":"src/lib.rs","targetName":"Serialize","confidence":100}]"#;
+    let stub = Stub::routes(vec![
+        ("GET /v1/codebases/c/stats", Reply::ok(stats_json)),
+        ("GET /v1/codebases/c/versions", Reply::ok("[]")),
+        (
+            "GET /v1/codebases/c/files?pageSize=1&path=src%2F&cursor=src%2Fa.rs",
+            Reply::cursor_page(files_page_1, Some(2), None),
+        ),
+        (
+            "GET /v1/codebases/c/files?pageSize=1&path=src%2F",
+            Reply::cursor_page(files_page_0, Some(2), Some("src/a.rs")),
+        ),
+        (
+            "GET /v1/codebases/c/graph/external-links",
+            Reply::page(links_rows, 1),
+        ),
+        ("GET /v1/codebases/c", Reply::ok(summary_json)),
+    ])
+    .await;
+    let client = Client::for_test_server(&stub.url).with_codebase("c".into());
+    let backend = LiveRestBackend::new(client, "c".into());
+
+    let resp = backend
+        .fetch_batch(BatchQuery {
+            lookups: BTreeSet::from([
+                LookupKey::Status,
+                LookupKey::ServerFiles {
+                    filter: Some("src/".into()),
+                    page: 1,
+                    page_size: 1,
+                },
+                LookupKey::ExternalLinks(None),
+            ]),
+            dirty_files: Vec::new(),
+            snapshot_pin: None,
+        })
+        .await
+        .expect("v0.7 endpoints succeed");
+
+    let status = resp.status.expect("status");
+    assert_eq!(
+        (
+            status.embedded_files,
+            status.skipped_files,
+            status.failed_files,
+            status.pending_files,
+        ),
+        (40, 2, 1, 3)
+    );
+    let page = resp
+        .server_files
+        .get(&(Some("src/".into()), 1, 1))
+        .expect("cursor page 1");
+    assert_eq!(page.total, 2);
+    assert_eq!(page.files.len(), 1);
+    assert_eq!(page.files[0].path, "src/b.rs");
+    assert_eq!(page.files[0].status, "skipped");
+    let links = resp.external_links.get(&None).expect("external links");
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].import_path, "serde");
+}

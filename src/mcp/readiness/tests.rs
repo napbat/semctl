@@ -32,7 +32,7 @@ async fn a_pending_first_index_is_reported_pending_after_the_short_wait() {
     let started = Instant::now();
 
     let error = server
-        .await_initial_path("search_codebase", root, &bounded(25))
+        .await_initial_path("code", root, &bounded(25))
         .await
         .expect_err("the first index is still running");
 
@@ -43,15 +43,13 @@ async fn a_pending_first_index_is_reported_pending_after_the_short_wait() {
     );
     let text = error.to_string();
     assert!(
-        text.starts_with(
-            "search_codebase failed: the first index of this codebase is still running\n"
-        ),
+        text.starts_with("code failed: the first index of this codebase is still running\n"),
         "{text}"
     );
     assert!(
         text.ends_with(
-            "next: call sync_status to follow the first index, and use local Read/Grep until it \
-             completes."
+            "next: use local Read/Grep until the first index completes, or check progress with \
+             repo.status() in code."
         ),
         "{text}"
     );
@@ -65,7 +63,7 @@ async fn the_short_wait_ends_before_a_deadline_that_is_nearer() {
     let started = Instant::now();
 
     let error = server
-        .await_initial_path("search_codebase", root, &bounded(3))
+        .await_initial_path("code", root, &bounded(3))
         .await
         .expect_err("the first index is still running");
 
@@ -92,7 +90,7 @@ async fn a_finished_first_index_is_ready_without_waiting() {
     let started = Instant::now();
 
     server
-        .await_initial_path("search_codebase", root, &bounded(25))
+        .await_initial_path("code", root, &bounded(25))
         .await
         .expect("a finished first index is ready");
 
@@ -108,7 +106,7 @@ async fn a_failed_first_index_is_reported_as_failed_and_not_as_pending() {
     let started = Instant::now();
 
     let error = server
-        .await_initial_path("search_codebase", root, &bounded(25))
+        .await_initial_path("code", root, &bounded(25))
         .await
         .expect_err("the first index failed");
 
@@ -116,7 +114,7 @@ async fn a_failed_first_index_is_reported_as_failed_and_not_as_pending() {
     assert!(
         error
             .to_string()
-            .starts_with("search_codebase failed: initial index failed — embedding job 7 failed\n"),
+            .starts_with("code failed: initial index failed — embedding job 7 failed\n"),
         "{error}"
     );
 }
@@ -130,7 +128,7 @@ async fn an_unbounded_call_waits_for_the_first_index_however_long_it_takes() {
         let server = server.clone();
         async move {
             server
-                .await_initial_path("rename_symbol", root, &CallBudget::unbounded())
+                .await_initial_path("code", root, &CallBudget::unbounded())
                 .await
         }
     });

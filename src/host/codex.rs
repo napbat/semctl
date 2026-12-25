@@ -6,6 +6,7 @@ use anyhow::Result;
 use super::mcp_config::{ConfigShape, Syntax};
 use super::plugin_cli::{CliStdio, HostCli};
 use super::{HookEnvironment, Host, HostStatus, Integration, MARKETPLACE_SLUG, PLUGIN};
+use crate::commands::hook::event::HookProtocol;
 use crate::mcp::presentation::Presentation;
 use crate::term::print_hint;
 
@@ -21,6 +22,7 @@ pub(super) static HOST: Host = Host {
         set: "PLUGIN_ROOT",
         unset: None,
     }),
+    hook_protocol: HookProtocol::HookSpecificOutput,
     integration: || Box::new(Codex),
 };
 

@@ -337,16 +337,19 @@ async fn a_tool_call_indexes_a_linked_worktree_on_first_use_and_never_a_clone() 
 
     let call = |id: u32, checkout: &str| {
         json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {
-            "name": "sync_status",
-            "arguments": {"codebase": repository.path(checkout)},
+            "name": "code",
+            "arguments": {
+                "js": format!("find(\"{ONLY_LINKED}\")"),
+                "codebase": repository.path(checkout)
+            },
         }})
     };
     send(call(2, "clone")).await;
-    let (refusal, _) = mcp::response(&mut stdout, SYNC_DEADLINE, "status of the clone").await;
+    let (refusal, _) = mcp::response(&mut stdout, SYNC_DEADLINE, "query of the clone").await;
     assert!(refusal.contains("isn't indexed"), "{refusal}");
 
     send(call(3, "linked")).await;
-    let (status, _) = mcp::response(&mut stdout, SYNC_DEADLINE, "status of the worktree").await;
+    let (status, _) = mcp::response(&mut stdout, SYNC_DEADLINE, "query of the worktree").await;
     assert!(!status.contains("isn't indexed"), "{status}");
     server.wait_for_manifest_with(ONLY_LINKED).await;
 

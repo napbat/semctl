@@ -1,1 +1,0 @@
-Find the resolved uses of a symbol: calls, imports, type mentions, reads, and writes that bind to its definition in this codebase. Returns use sites with namespace, kind, and read/write flags. Filter with `namespace` (Type, Value, Macro, Module). Skips strings, comments, and symbols defined outside the codebase; use `grep` for every literal occurrence.

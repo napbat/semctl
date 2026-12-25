@@ -1,1 +1,0 @@
-List the codebases visible in the active tenant. Returns id, slug, source kind, access scope, indexed revision, graph state, and local checkout binding of each. Use an id as the `codebase` argument of another tool.

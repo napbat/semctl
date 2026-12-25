@@ -148,14 +148,14 @@ fn render_with(facts: &ContextFacts, projects: usize, entry_points: usize) -> Ve
                 lines.push(format!("Entry points: {}.", named.join(", ")));
             }
             Section::ToolSteer => lines.push(
-                "Use the semctx MCP tools before broad file reads: `search_codebase` for \
-                 concepts, `find_definition`, `find_references`, and `who_calls` for \
-                 symbols, `file_context` before you edit a file, and `grep` for exact text."
+                "Use the semctx `code` tool before broad file reads: query declarations, \
+                 callers, callees, references, implementations, file outlines, and concepts \
+                 in one JavaScript call."
                     .into(),
             ),
             Section::Freshness => lines.push(
-                "semctl syncs the index while an agent session runs, and each tool result \
-                 reports its index freshness. Call `sync_status` when a result looks stale."
+                "semctl syncs the index while an agent session runs, and each `code` result \
+                 reports its index freshness and completeness."
                     .into(),
             ),
             Section::Projects | Section::EntryPoints => {}
@@ -263,8 +263,8 @@ mod tests {
             text.contains("Entry points: `crates/eeee0/src/main.rs`."),
             "{text}"
         );
-        assert!(text.contains("`file_context`"), "{text}");
-        assert!(text.contains("`sync_status`"), "{text}");
+        assert!(text.contains("`code`"), "{text}");
+        assert!(text.contains("index freshness"), "{text}");
         let empty = render(&facts(0, 0, 1)).join("\n");
         assert!(
             !empty.contains("Projects:") && !empty.contains("Entry points:"),

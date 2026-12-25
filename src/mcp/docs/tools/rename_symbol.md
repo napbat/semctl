@@ -1,1 +1,0 @@
-Rename one symbol and its exact semantic references in the local checkout. The target is a qualified identity or a path, line, and character column, as `path:line:column` in the outputs. Comments, strings, unresolved text, uncertain sites, and the formatter are opt-in. Returns the changed files and an `edit_id` for `undo_edit`. Changes files.

@@ -1,1 +1,0 @@
-List the indexed files of the codebase with their sizes. Pass `path` to keep files whose path contains that text (searches the whole catalog). Returns one page in path order (`page_size` up to 1000); when more files follow, the footer names the `after` of the next page. An empty catalog means indexing is still running.

@@ -7,8 +7,19 @@ use std::borrow::Cow;
 
 use super::message::Steer;
 use crate::mcp::presentation::Presentation;
-use crate::mcp::profile::{McpToolFlags, ToolSelection};
 use crate::mcp::registry::TOOLS;
+
+/// The stdout JSON envelope that a host accepts from a lifecycle hook.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum HookProtocol {
+    /// `{"hookSpecificOutput": {"hookEventName": ..., "additionalContext": ...}}`.
+    #[default]
+    HookSpecificOutput,
+    /// Strict protojson step injection: `{"injectSteps": [{"systemMessage":
+    /// {"systemMessage": ...}}]}` on session start and prompt events, and no
+    /// stdout output on tool events.
+    ProtoJsonSteps,
+}
 
 /// One event, and the session that it comes from.
 #[derive(Debug, Clone)]
@@ -28,6 +39,8 @@ pub(crate) struct Event {
     pub(crate) tool: String,
     /// The facts of the MCP session of the same host.
     pub(crate) presentation: Presentation,
+    /// The stdout JSON envelope that this host accepts.
+    pub(crate) hook_protocol: HookProtocol,
     /// How the agent calls a semctx tool. `None` when the session has none.
     pub(crate) calls: Option<ToolCalls>,
 }
@@ -165,21 +178,9 @@ impl ToolCalls {
 
 impl Event {
     /// How guidance names the tools for this session, which calls them with
-    /// `calls`. It names only tools that the MCP session lists.
-    ///
-    /// The packaged configuration starts `semctl mcp` without `--profile` and
-    /// `--tools`, so the configuration file and the default of the host decide,
-    /// as in the server.
+    /// `calls`.
     pub(super) fn steer(&self, calls: &ToolCalls) -> Steer {
-        // An unreadable configuration file leaves the default of the host, as in
-        // the server (see `crate::mcp::handler`).
-        let config = crate::config::load().map_or_else(
-            |_| crate::config::McpToolConfig::default(),
-            |config| config.mcp,
-        );
-        let selection =
-            ToolSelection::resolve(&config, &McpToolFlags::default(), &self.presentation);
-        Steer::new(calls.clone(), selection, &self.presentation)
+        Steer::new(calls.clone(), &self.presentation)
     }
 
     /// An event of a host that semctl does not know, in a session with tools.
@@ -194,6 +195,7 @@ impl Event {
             host: "",
             tool: String::new(),
             presentation: Presentation::UNKNOWN,
+            hook_protocol: HookProtocol::HookSpecificOutput,
             calls: Some(ToolCalls::new("")),
         }
     }
