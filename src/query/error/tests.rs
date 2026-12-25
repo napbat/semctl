@@ -180,6 +180,10 @@ fn other_failures_render_a_failure_line_and_one_next_step() {
             FailureKind::IndexFailed,
             "call index_codebase for this path to retry the first index.",
         ),
+        (
+            FailureKind::Refused,
+            "read the reason above, and do not repeat the same call unchanged.",
+        ),
     ];
     for (kind, step) in cases {
         let error = ToolError::new("find_definition", kind, "the reason");

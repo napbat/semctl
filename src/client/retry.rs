@@ -5,7 +5,8 @@
 //!
 //! - The server is restoring a projection and answers `409` with `Retry-After`.
 //! - The persisted tenant is stale and one repair can fix it.
-//! - A gateway or the connection failed, and the request is safe to repeat.
+//! - A gateway or the connection failed, or the server is busy, and the
+//!   request is safe to repeat.
 //!
 //! A client that carries a deadline keeps every wait and every attempt inside
 //! it. The deadline ends [`DEADLINE_MARGIN`] early, so the typed error reaches
@@ -35,7 +36,8 @@ const LOADING_RETRY_BUDGET: Duration = Duration::from_secs(5);
 /// client can report a typed failure before the caller cuts the call off.
 pub(crate) const DEADLINE_MARGIN: Duration = Duration::from_millis(500);
 
-/// The wait before the one retry of a gateway or connection failure.
+/// The wait before the one retry of a gateway or connection failure. It is
+/// also the shortest wait after a `503` that names its own delay.
 const GATEWAY_RETRY_DELAY: Duration = Duration::from_secs(1);
 
 /// The text that names a call deadline as the cause of a failed request.
@@ -70,6 +72,13 @@ fn allows_wait(usable: Option<Duration>, delay: Duration) -> bool {
 /// The statuses of a gateway that did not get an answer from the server.
 fn is_gateway_status(status: StatusCode) -> bool {
     matches!(status.as_u16(), 502 | 503 | 504 | 530)
+}
+
+/// The delay that a busy server asks for with a `503`.
+fn busy_delay(resp: &Response) -> Option<Duration> {
+    (resp.status() == StatusCode::SERVICE_UNAVAILABLE)
+        .then(|| retry_after(resp.headers()))
+        .flatten()
 }
 
 fn deadline_passed() -> anyhow::Error {
@@ -184,11 +193,12 @@ impl Client {
                 Ok(resp) => resp,
                 Err(error) => {
                     if error.is_connect()
-                        && self.take_gateway_retry(idempotency, &mut gateway_retried)
+                        && let Some(delay) =
+                            self.take_gateway_retry(idempotency, None, &mut gateway_retried)
                     {
                         debug!(%error, "connection failed; retrying once");
                         drop(permit);
-                        tokio::time::sleep(GATEWAY_RETRY_DELAY).await;
+                        tokio::time::sleep(delay).await;
                         continue;
                     }
                     let cut_off = self.cut_off_by_deadline(&error);
@@ -210,21 +220,19 @@ impl Client {
                     .read_conflict(resp, &method, &url, &mut loading)
                     .await?;
                 let delay = loading.retry_after(self, error)?;
-                debug!(
-                    %status,
-                    retry_after_ms = delay.as_millis(),
-                    "server projection is restoring; retrying request"
-                );
+                debug!(%status, ?delay, "server projection is restoring; retrying request");
                 tokio::time::sleep(delay).await;
                 continue;
             }
 
+            let asked = busy_delay(&resp);
             if is_gateway_status(status)
-                && self.take_gateway_retry(idempotency, &mut gateway_retried)
+                && let Some(delay) =
+                    self.take_gateway_retry(idempotency, asked, &mut gateway_retried)
             {
-                debug!(%status, "gateway failed; retrying once");
+                debug!(%status, ?delay, "gateway failed or server busy; retrying");
                 drop(permit);
-                tokio::time::sleep(GATEWAY_RETRY_DELAY).await;
+                tokio::time::sleep(delay).await;
                 continue;
             }
 
@@ -339,17 +347,33 @@ impl Client {
         self.credentials.env_token(crate::auth::now_unix())
     }
 
-    /// Claim the one gateway retry of a request, when the request is safe to
-    /// repeat and the deadline leaves time for it.
-    fn take_gateway_retry(&self, idempotency: Idempotency, used: &mut bool) -> bool {
+    /// The wait before a retry of a gateway failure, when the request is safe
+    /// to repeat and the deadline leaves time for it. A request has one such
+    /// retry.
+    ///
+    /// `asked` is the delay that a `503` named. That server is busy and not
+    /// broken, so a call with a deadline asks again until the deadline. A call
+    /// without one still asks one time, and it does not wait longer than
+    /// [`LOADING_RETRY_BUDGET`].
+    fn take_gateway_retry(
+        &self,
+        idempotency: Idempotency,
+        asked: Option<Duration>,
+        used: &mut bool,
+    ) -> Option<Duration> {
+        let longest = match self.deadline {
+            Some(_) => Duration::MAX,
+            None => LOADING_RETRY_BUDGET,
+        };
+        let delay = asked.map_or(GATEWAY_RETRY_DELAY, |asked| {
+            asked.clamp(GATEWAY_RETRY_DELAY, longest)
+        });
+        let repeats = asked.is_some() && self.deadline.is_some();
         let allowed = idempotency == Idempotency::Idempotent
-            && !*used
-            && allows_wait(
-                usable_until(self.deadline, Instant::now()),
-                GATEWAY_RETRY_DELAY,
-            );
+            && (repeats || !*used)
+            && allows_wait(usable_until(self.deadline, Instant::now()), delay);
         *used |= allowed;
-        allowed
+        allowed.then_some(delay)
     }
 
     fn cut_off_by_deadline(&self, error: &reqwest::Error) -> bool {

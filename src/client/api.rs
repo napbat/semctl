@@ -11,6 +11,7 @@
 
 use serde::{Deserialize, Serialize};
 
+mod edit;
 mod position;
 pub(crate) use position::located;
 pub use position::{ChunkSpan, SourcePosition, SourceRange};
@@ -659,6 +660,23 @@ pub struct WorkspaceEditPlan {
     pub uncertain_sites: Vec<EditSite>,
     pub formatter: Option<FormatterStep>,
     pub rendered_diff: String,
+    /// What the planner read. `None` from a server that does not report it.
+    pub native_plan: Option<NativePlan>,
+}
+
+/// The part of the planner's own plan that a client checks.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NativePlan {
+    /// Every text source of the workspace, also the ones without an edit.
+    pub sources: Vec<SourceGuard>,
+}
+
+/// One source file and the BLAKE3 hash of the bytes that the planner read.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceGuard {
+    pub path: String,
+    pub source_hash: String,
 }
 
 /// One row of `GET /v1/codebases/{id}/versions` — an indexed copy of a
@@ -677,6 +695,10 @@ pub struct CodebaseVersionSummary {
     pub revision: Option<String>,
     #[serde(default)]
     pub files: i64,
+    /// Whether the copy has a snapshot that a read can answer from. `None`
+    /// from a server that does not report it.
+    #[serde(default)]
+    pub published: Option<bool>,
 }
 
 /// `POST /v1/codebases` body. `sourceKind` and `visibility` are omitted on

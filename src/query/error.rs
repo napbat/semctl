@@ -27,6 +27,8 @@ pub enum FailureKind {
     IndexPending,
     /// The first index of the codebase failed.
     IndexFailed,
+    /// A change of the checkout is not safe. No file changed.
+    Refused,
 }
 
 /// Serializable wire projection of [`FailureKind`] for daemon IPC responses.
@@ -45,6 +47,8 @@ pub(crate) enum FailureKindWire {
     IndexPending,
     /// The first index failed.
     IndexFailed,
+    /// A change of the checkout was refused.
+    Refused,
 }
 
 impl From<FailureKind> for FailureKindWire {
@@ -60,6 +64,7 @@ impl From<FailureKind> for FailureKindWire {
             FailureKind::InvalidArgument => Self::InvalidArgument,
             FailureKind::IndexPending => Self::IndexPending,
             FailureKind::IndexFailed => Self::IndexFailed,
+            FailureKind::Refused => Self::Refused,
         }
     }
 }
@@ -77,6 +82,7 @@ impl From<FailureKindWire> for FailureKind {
             FailureKindWire::InvalidArgument => Self::InvalidArgument,
             FailureKindWire::IndexPending => Self::IndexPending,
             FailureKindWire::IndexFailed => Self::IndexFailed,
+            FailureKindWire::Refused => Self::Refused,
         }
     }
 }
@@ -254,6 +260,8 @@ impl fmt::Display for ToolError {
             FailureKind::IndexFailed => {
                 formatter.write_str("call index_codebase for this path to retry the first index.")
             }
+            FailureKind::Refused => formatter
+                .write_str("read the reason above, and do not repeat the same call unchanged."),
         }
     }
 }

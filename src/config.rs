@@ -226,8 +226,7 @@ pub(crate) fn config_dir() -> Result<PathBuf> {
 }
 
 /// Private local history for verified workspace edit plans. It stores
-/// preimages needed by CLI `semctl edit undo`; nothing here is sent to the
-/// server.
+/// preimages that an undo needs; nothing here is sent to the server.
 pub(crate) fn edit_history_dir() -> Result<PathBuf> {
     Ok(config_dir()?.join("edit-history"))
 }

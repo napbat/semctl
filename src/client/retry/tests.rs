@@ -718,15 +718,57 @@ fn only_a_request_that_reads_gets_the_one_gateway_retry() {
     let client = Client::for_test_server("http://127.0.0.1:1");
 
     let mut write_used = false;
-    assert!(!client.take_gateway_retry(Idempotency::NotIdempotent, &mut write_used));
+    assert_eq!(
+        client.take_gateway_retry(Idempotency::NotIdempotent, None, &mut write_used),
+        None
+    );
     assert!(!write_used, "a refused write claims no retry");
 
     let mut read_used = false;
-    assert!(client.take_gateway_retry(Idempotency::Idempotent, &mut read_used));
+    assert_eq!(
+        client.take_gateway_retry(Idempotency::Idempotent, None, &mut read_used),
+        Some(GATEWAY_RETRY_DELAY)
+    );
     assert!(read_used);
-    assert!(
-        !client.take_gateway_retry(Idempotency::Idempotent, &mut read_used),
+    assert_eq!(
+        client.take_gateway_retry(Idempotency::Idempotent, None, &mut read_used),
+        None,
         "a read gets one retry, not two"
+    );
+}
+
+/// A busy server refused before it did anything and named a delay. A call with
+/// a deadline asks again until the deadline; a call without one asks one time
+/// and waits a bounded time.
+#[test]
+fn a_busy_server_is_asked_again_until_the_deadline() {
+    let busy = Some(Duration::from_secs(5));
+    let bounded = within(Client::for_test_server("http://127.0.0.1:1"), 25.0);
+    let mut used = false;
+    for attempt in 1..=2 {
+        assert_eq!(
+            bounded.take_gateway_retry(Idempotency::Idempotent, busy, &mut used),
+            busy,
+            "attempt {attempt}"
+        );
+    }
+    let short = within(Client::for_test_server("http://127.0.0.1:1"), 5.0);
+    assert_eq!(
+        short.take_gateway_retry(Idempotency::Idempotent, busy, &mut false),
+        None,
+        "the wait does not fit"
+    );
+
+    let unbounded = Client::for_test_server("http://127.0.0.1:1");
+    let mut used = false;
+    let hour = Some(Duration::from_secs(3600));
+    assert_eq!(
+        unbounded.take_gateway_retry(Idempotency::Idempotent, hour, &mut used),
+        Some(LOADING_RETRY_BUDGET)
+    );
+    assert_eq!(
+        unbounded.take_gateway_retry(Idempotency::Idempotent, hour, &mut used),
+        None
     );
 }
 

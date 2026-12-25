@@ -116,6 +116,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # `rust-alloc`) so `set_memory_limit` is enforced.
 rquickjs = { git = "https://github.com/kyle-elliott/dquickts", branch = "feat/windows-msvc" }
 regex = "1"
+# The hunks of an edit plan's diff.
+similar = { version = "3", default-features = false, features = ["text"] }
 
 [target.'cfg(unix)'.dependencies]
 # `statfs`, to tell a local file system from a network one. `cap-std` already

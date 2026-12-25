@@ -3,6 +3,7 @@
 use std::fmt::Write as _;
 
 use anyhow::{Context as _, Result};
+use serde::Serialize;
 
 use crate::client::{Client, api};
 
@@ -453,25 +454,21 @@ pub async fn plan_rename(
     client: &Client,
     request: &api::RenameSymbolRequest,
 ) -> Result<api::WorkspaceEditPlan> {
-    client.post(&edit_url(client, "rename")?, request).await
+    request_plan(client, "rename", request).await
 }
 
 pub async fn plan_safe_delete(
     client: &Client,
     request: &api::SafeDeleteSymbolRequest,
 ) -> Result<api::WorkspaceEditPlan> {
-    client
-        .post(&edit_url(client, "safe-delete")?, request)
-        .await
+    request_plan(client, "safe-delete", request).await
 }
 
 pub async fn plan_replace_body(
     client: &Client,
     request: &api::ReplaceSymbolBodyRequest,
 ) -> Result<api::WorkspaceEditPlan> {
-    client
-        .post(&edit_url(client, "replace-body")?, request)
-        .await
+    request_plan(client, "replace-body", request).await
 }
 
 pub async fn plan_insert(
@@ -479,19 +476,25 @@ pub async fn plan_insert(
     request: &api::InsertSymbolRequest,
     before: bool,
 ) -> Result<api::WorkspaceEditPlan> {
-    client
-        .post(
-            &edit_url(
-                client,
-                if before {
-                    "insert-before"
-                } else {
-                    "insert-after"
-                },
-            )?,
-            request,
-        )
-        .await
+    let operation = if before {
+        "insert-before"
+    } else {
+        "insert-after"
+    };
+    request_plan(client, operation, request).await
+}
+
+/// Ask the server for one plan. The server only plans, so the request is safe
+/// to repeat.
+async fn request_plan(
+    client: &Client,
+    operation: &str,
+    request: &impl Serialize,
+) -> Result<api::WorkspaceEditPlan> {
+    let url = format!("/v1/codebases/{}/edits/{operation}", client.codebase()?);
+    let mut plan: api::WorkspaceEditPlan = client.post_read(&url, request).await?;
+    plan.rendered_diff = super::plan_diff::compact(plan.rendered_diff);
+    Ok(plan)
 }
 
 pub fn render_edit_plan(plan: &api::WorkspaceEditPlan) -> Result<String> {
@@ -574,13 +577,6 @@ async fn graph_clusters(
         }
         Err(error) => Err(ToolError::from_client(endpoint, &error)),
     }
-}
-
-fn edit_url(client: &Client, operation: &str) -> Result<String> {
-    Ok(format!(
-        "/v1/codebases/{}/edits/{operation}",
-        client.codebase()?
-    ))
 }
 
 #[cfg(test)]
