@@ -8,7 +8,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write;
 
 use super::kinds::{is_callable_kind, is_doc_or_attr_line, is_type_kind};
-use super::local::LocalTree;
+use super::local::{LocalTree, is_test_symbol};
 use super::model::{
     CodeRequest, GraphCache, LookupKey, PrintedItem, PrintedPlace, PrintedSet, PrintedValue,
     RenderLevel, Site, Symbol, enclosing_symbol,
@@ -51,6 +51,10 @@ const MAX_SIG_EDGE_SUMMARIES: usize = 12;
 /// one-line-per-file list to avoid N outline RPCs and truncated output.
 const MAX_AUTO_OUTLINE_FILES: usize = 3;
 
+/// Maximum distinct files for which line-mode rendering fetches file outlines
+/// solely to annotate visible lines with their enclosing symbol (`‹owner›`).
+const MAX_ENCLOSING_OUTLINE_FILES: usize = 6;
+
 /// Render all printed statements within `budget_tokens`.
 ///
 /// Any graph lookup needed for summaries (such as caller counts or inline
@@ -68,6 +72,7 @@ pub(crate) fn render_output(
         cache,
         local,
         missing,
+        enclosing_outline_files: HashSet::new(),
     };
     let mut out = Vec::new();
     let mut left = CodeRequest::budget_chars(budget_tokens);
@@ -116,6 +121,7 @@ struct RenderCtx<'a> {
     cache: &'a GraphCache,
     local: &'a mut LocalTree,
     missing: &'a mut BTreeSet<LookupKey>,
+    enclosing_outline_files: HashSet<String>,
 }
 
 impl RenderCtx<'_> {
@@ -176,9 +182,9 @@ impl RenderCtx<'_> {
                     .max(MIN_BODY_SHARE_CHARS);
                 let chunk = match level {
                     RenderLevel::Around => self.render_around(item, set.pad),
-                    RenderLevel::Sig => self.render_sig(item, count),
+                    RenderLevel::Sig => self.render_sig(item, count, set.exact),
                     RenderLevel::Body | RenderLevel::Auto | RenderLevel::Line => {
-                        self.render_body(item, count, set.level, share)
+                        self.render_body(item, count, set.level, share, set.exact)
                     }
                 };
                 if buf.len() + chunk.len() > room && shown > 0 {
@@ -323,7 +329,7 @@ impl RenderCtx<'_> {
         out
     }
 
-    fn render_sig(&mut self, item: &PrintedPlace, set_len: usize) -> String {
+    fn render_sig(&mut self, item: &PrintedPlace, set_len: usize, fetch_edges: bool) -> String {
         let title = self.place_title(item);
         if item.kind == "file" && set_len <= MAX_AUTO_OUTLINE_FILES && item.sites.is_empty() {
             let outline = self.file_outline(&item.path);
@@ -352,7 +358,7 @@ impl RenderCtx<'_> {
             {
                 String::new()
             } else {
-                let summary = self.edges_summary(sym_id);
+                let summary = self.edges_summary(sym_id, fetch_edges);
                 if summary.is_empty() {
                     String::new()
                 } else {
@@ -376,6 +382,7 @@ impl RenderCtx<'_> {
         set_len: usize,
         requested_level: RenderLevel,
         max_chars: usize,
+        fetch_edges: bool,
     ) -> String {
         let title = self.place_title(item);
         if item.kind == "file" && requested_level == RenderLevel::Auto {
@@ -384,7 +391,7 @@ impl RenderCtx<'_> {
         }
         let body = self.place_snippet(item, max_chars);
         let edge_tag = item.sym_id.as_deref().map_or(String::new(), |id| {
-            let summary = self.edges_summary(id);
+            let summary = self.edges_summary(id, fetch_edges);
             if summary.is_empty() {
                 String::new()
             } else {
@@ -392,11 +399,11 @@ impl RenderCtx<'_> {
             }
         });
         let mut out = format!("{title}{edge_tag}\n{body}");
-        if let Some(sym_id) = item.sym_id.as_deref() {
-            if set_len <= 6 {
-                out.push_str(&self.inline_consts(sym_id, &item.path, item.line, item.end));
-            }
-            if is_type_kind(&item.kind) {
+        if let Some(sym_id) = item.sym_id.as_deref()
+            && set_len <= 6
+        {
+            out.push_str(&self.inline_consts(sym_id, &item.path, item.line, item.end));
+            if fetch_edges && is_type_kind(&item.kind) {
                 out.push_str(&self.attached_methods(sym_id, &item.path));
             }
         }
@@ -542,24 +549,32 @@ impl RenderCtx<'_> {
 
     fn enclosing_qual(&mut self, path: &str, line: usize) -> String {
         let Some(syms) = self.cache.by_file.get(path) else {
-            self.missing.insert(LookupKey::ByFile(path.to_owned()));
+            if self.enclosing_outline_files.len() < MAX_ENCLOSING_OUTLINE_FILES
+                || self.enclosing_outline_files.contains(path)
+            {
+                self.enclosing_outline_files.insert(path.to_owned());
+                self.missing.insert(LookupKey::ByFile(path.to_owned()));
+            }
             return String::new();
         };
         enclosing_symbol(syms, line).map_or_else(String::new, |sym| sym.qual.clone())
     }
 
-    fn edges_summary(&mut self, sym_id: &str) -> String {
+    fn edges_summary(&mut self, sym_id: &str, fetch_missing: bool) -> String {
         let Some(sym) = self.sym(sym_id).cloned() else {
             return String::new();
         };
+        if matches!(sym.kind.as_str(), "section" | "doc") {
+            return String::new();
+        }
         if is_callable_kind(&sym.kind) {
-            self.callable_edges_summary(&sym)
+            self.callable_edges_summary(&sym, fetch_missing)
         } else {
-            self.type_edges_summary(&sym)
+            self.type_edges_summary(&sym, fetch_missing)
         }
     }
 
-    fn callable_edges_summary(&mut self, sym: &Symbol) -> String {
+    fn callable_edges_summary(&mut self, sym: &Symbol, fetch_missing: bool) -> String {
         let mut targets = vec![sym.id.clone()];
         for impl_id in &sym.impl_ids {
             if let Some(trait_sym) = self.sym(impl_id)
@@ -592,7 +607,9 @@ impl RenderCtx<'_> {
                 continue;
             }
             let Some(inc) = self.cache.refs_to.get(&target_id) else {
-                self.missing.insert(LookupKey::RefsTo(target_id));
+                if fetch_missing {
+                    self.missing.insert(LookupKey::RefsTo(target_id));
+                }
                 continue;
             };
             saw_cached = true;
@@ -608,14 +625,18 @@ impl RenderCtx<'_> {
                 let Some(from_id) = reference.from_id.as_deref() else {
                     continue;
                 };
-                if let Some(caller) = self.outer_symbol(from_id)
-                    && caller.id != sym.id
-                    && caller.kind != "mod"
-                {
-                    if caller.is_test {
-                        test_callers.insert(caller.id.clone());
+                if let Some(caller) = self.cached_outer_symbol(from_id) {
+                    if caller.id != sym.id && caller.kind != "mod" {
+                        if caller.is_test {
+                            test_callers.insert(caller.id.clone());
+                        }
+                        callers.insert(caller.id.clone());
                     }
-                    callers.insert(caller.id.clone());
+                } else if from_id != sym.id {
+                    if is_test_symbol(&reference.path, from_id) {
+                        test_callers.insert(from_id.to_owned());
+                    }
+                    callers.insert(from_id.to_owned());
                 }
             }
         }
@@ -644,19 +665,23 @@ impl RenderCtx<'_> {
         format!("{total} {noun}{test_suffix}{unresolved_suffix}")
     }
 
-    fn type_edges_summary(&mut self, sym: &Symbol) -> String {
+    fn type_edges_summary(&mut self, sym: &Symbol, fetch_missing: bool) -> String {
         let impl_count = if sym.kind == "trait" || sym.kind == "interface" {
             if let Some(imps) = self.cache.implementors.get(&sym.id) {
                 imps.len()
             } else {
-                self.missing.insert(LookupKey::Implementors(sym.id.clone()));
+                if fetch_missing {
+                    self.missing.insert(LookupKey::Implementors(sym.id.clone()));
+                }
                 0
             }
         } else {
             0
         };
         let Some(inc) = self.cache.refs_to.get(&sym.id) else {
-            self.missing.insert(LookupKey::RefsTo(sym.id.clone()));
+            if fetch_missing {
+                self.missing.insert(LookupKey::RefsTo(sym.id.clone()));
+            }
             return String::new();
         };
         let non_import: Vec<_> = inc.refs.iter().filter(|r| !r.is_import).collect();
@@ -666,11 +691,15 @@ impl RenderCtx<'_> {
             let from = reference
                 .from_id
                 .as_deref()
-                .and_then(|id| self.outer_symbol(id));
-            let in_test = from.as_ref().is_some_and(|s| s.is_test);
-            let same_sym = from
-                .as_ref()
-                .is_some_and(|s| s.id == sym.id || s.owner == sym.name);
+                .and_then(|id| self.cached_outer_symbol(id));
+            let in_test = from.map_or_else(
+                || {
+                    let from_id = reference.from_id.as_deref().unwrap_or("");
+                    is_test_symbol(&reference.path, from_id)
+                },
+                |s| s.is_test,
+            );
+            let same_sym = from.is_some_and(|s| s.id == sym.id || s.owner == sym.name);
             if !in_test && !same_sym {
                 live_count += 1;
             }
@@ -688,16 +717,18 @@ impl RenderCtx<'_> {
         format!("{impl_prefix}{all_count} refs{test_only}")
     }
 
-    fn outer_symbol(&mut self, id: &str) -> Option<Symbol> {
-        let mut cur = self.sym(id)?.clone();
+    /// Walk `parent_id` across already-cached symbols without requesting new
+    /// server lookups during badge rendering.
+    fn cached_outer_symbol(&self, id: &str) -> Option<&Symbol> {
+        let mut cur = self.cache.symbols.get(id)?;
         for _ in 0..16 {
             if !matches!(cur.kind.as_str(), "field" | "term") {
                 break;
             }
-            let Some(parent_id) = cur.parent_id.clone() else {
+            let Some(parent_id) = cur.parent_id.as_deref() else {
                 break;
             };
-            let Some(parent) = self.sym(&parent_id).cloned() else {
+            let Some(parent) = self.cache.symbols.get(parent_id) else {
                 break;
             };
             cur = parent;
@@ -707,7 +738,6 @@ impl RenderCtx<'_> {
 
     fn inline_consts(&mut self, sym_id: &str, path: &str, start: usize, end: usize) -> String {
         let Some(refs) = self.cache.refs_from.get(sym_id).cloned() else {
-            self.missing.insert(LookupKey::RefsFrom(sym_id.to_owned()));
             return String::new();
         };
         let mut seen = HashSet::new();

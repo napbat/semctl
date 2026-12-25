@@ -391,6 +391,20 @@ pub(crate) fn is_test_path(path: &str) -> bool {
     false
 }
 
+/// Return `true` when `path` is a test file or when `qualified` contains an
+/// inline `test` or `tests` module segment before the leaf symbol name (such as
+/// a Rust `#[cfg(test)] mod tests` block inside a production source file).
+pub(crate) fn is_test_symbol(path: &str, qualified: &str) -> bool {
+    if is_test_path(path) {
+        return true;
+    }
+    let Some((head, _leaf)) = qualified.rsplit_once([':', '.', '/']) else {
+        return false;
+    };
+    head.split([':', '.', '/'])
+        .any(|segment| matches!(segment, "tests" | "test"))
+}
+
 /// Filter `view` in Rust using JS `.in(...)` / `.not(...)` path matchers,
 /// returning a zero-copy index view over the same base `Arc`.
 pub(crate) fn filter_scan(
@@ -743,6 +757,29 @@ diff --git a/src/a.rs b/src/a.rs
             ("src/lib.rs", false),
         ] {
             assert_eq!(is_test_path(path), expected, "{path}");
+        }
+    }
+
+    #[test]
+    fn is_test_symbol_detects_inline_test_modules_and_test_paths() {
+        for (path, qualified, expected) in [
+            (
+                "src/commands/install.rs",
+                "semctl::commands::install::tests::FakeHost",
+                true,
+            ),
+            ("src/lib.rs", "crate::test::helper", true),
+            ("src/lib.rs", "crate::tests::nested::fixture", true),
+            ("src/lib.rs", "crate::my_tests::real_fn", false),
+            ("src/lib.rs", "crate::test", false),
+            ("src/lib.rs", "crate::real_fn", false),
+            ("tests/integration.rs", "integration::run", true),
+        ] {
+            assert_eq!(
+                super::is_test_symbol(path, qualified),
+                expected,
+                "{path} / {qualified}"
+            );
         }
     }
 

@@ -52,8 +52,14 @@ pub(super) async fn fetch_by_meaning(
         .into_iter()
         .filter_map(|hit| {
             let (line, end) = hit_line_span(&hit);
+            let sym = symbol_from_hit(&hit);
             let path = hit.path?;
-            Some(MeaningHit { path, line, end })
+            Some(MeaningHit {
+                path,
+                line,
+                end,
+                sym,
+            })
         })
         .collect())
 }

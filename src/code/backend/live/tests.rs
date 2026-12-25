@@ -401,3 +401,144 @@ async fn live_backend_reads_v07_catalog_stats_cursor_files_and_external_links() 
     assert_eq!(links.len(), 1);
     assert_eq!(links[0].import_path, "serde");
 }
+
+#[tokio::test]
+async fn meaning_search_reuses_hit_symbols_without_outline_fanout_and_marks_inline_tests() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(temp.path().join("src/ipc")).expect("mkdir");
+    std::fs::write(
+        temp.path().join("src/ipc/unix.rs"),
+        "pub fn connect() {}\n#[cfg(test)] mod tests { fn check_handshake() {} }\n",
+    )
+    .expect("write unix.rs");
+    std::fs::write(
+        temp.path().join("docs.md"),
+        "# Access Policy\nWorking copies stay isolated.\n",
+    )
+    .expect("write docs.md");
+
+    let search_json = r##"[
+        {"domainId":"code","id":"1","score":0.95,"path":"src/ipc/unix.rs","snippetLineStart":1,"snippetLineEnd":1,"symbol":"connect","qualifiedSymbol":"crate::ipc::unix::connect","kind":"block","snippet":"pub fn connect() {}"},
+        {"domainId":"code","id":"2","score":0.90,"path":"src/ipc/unix.rs","snippetLineStart":2,"snippetLineEnd":2,"symbol":"check_handshake","qualifiedSymbol":"crate::ipc::unix::tests::check_handshake","kind":"block","snippet":"fn check_handshake() {}"},
+        {"domainId":"docs","id":"3","score":0.85,"path":"docs.md","snippetLineStart":1,"snippetLineEnd":2,"symbol":"Access Policy","qualifiedSymbol":"docs::Access Policy","kind":"section","snippet":"# Access Policy"}
+    ]"##;
+    // Deliberately omit `/graph/outline`, `/graph/references`, and
+    // `/graph/who-calls`: semantic search hits must render in one round without
+    // outline, badge, or Markdown-section caller fan-out.
+    let stub = Stub::routes(vec![("POST /v1/search", Reply::ok(search_json))]).await;
+    let client = Client::for_test_server(&stub.url).with_codebase("c".into());
+    let backend = LiveRestBackend::new(client, "c".into());
+
+    let out = crate::code::run_code(
+        temp.path().to_path_buf(),
+        &backend,
+        crate::code::model::CodeRequest::new(
+            r#"find("daemon socket handshake").not("tests"); find("daemon socket handshake").filter(p => p.kind === "section").callers()"#.to_owned(),
+            None,
+        ),
+        Vec::new(),
+    )
+    .await
+    .expect("run_code succeeds without outline or doc-section caller fan-out");
+
+    assert!(
+        out.text.contains("crate::ipc::unix::connect"),
+        "{}",
+        out.text
+    );
+    assert!(
+        !out.text.contains("check_handshake"),
+        "inline mod tests symbol must be excluded by .not(\"tests\"): {}",
+        out.text
+    );
+    assert!(out.text.contains("none"), "{}", out.text);
+}
+
+#[tokio::test]
+async fn impls_refs_callees_and_large_type_lists_avoid_redundant_graph_fanout() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(temp.path().join("src")).expect("mkdir");
+    std::fs::write(
+        temp.path().join("src/lib.rs"),
+        "pub trait Handler {}\npub struct Alpha;\nimpl Handler for Alpha {}\npub fn caller() { work(); }\npub fn work() {}\n",
+    )
+    .expect("write lib.rs");
+    for i in 0..8 {
+        std::fs::write(
+            temp.path().join(format!("src/h{i}.rs")),
+            format!("pub struct Impl{i};\nimpl Handler for Impl{i} {{}}\n"),
+        )
+        .expect("write impl file");
+    }
+
+    let handler_def = r#"[{"domainId":"code","id":"h","score":1.0,"path":"src/lib.rs","snippetLineStart":1,"snippetLineEnd":1,"symbol":"Handler","qualifiedSymbol":"crate::Handler","kind":"container","snippet":"pub trait Handler {}"}]"#;
+    let caller_def = r#"[{"domainId":"code","id":"c","score":1.0,"path":"src/lib.rs","snippetLineStart":4,"snippetLineEnd":4,"symbol":"caller","qualifiedSymbol":"crate::caller","kind":"block","snippet":"pub fn caller() { work(); }"}]"#;
+    let mut impl_entries = vec![
+        r#"{"domainId":"code","id":"fake","score":1.0,"path":"src/lib.rs","snippetLineStart":2,"snippetLineEnd":2,"symbol":"FakeHost","qualifiedSymbol":"crate::tests::FakeHost","kind":"container","snippet":"struct FakeHost;"}"#.to_owned(),
+    ];
+    let mut ref_entries = Vec::new();
+    for i in 0..8 {
+        impl_entries.push(format!(
+            r#"{{"domainId":"code","id":"i{i}","score":1.0,"path":"src/h{i}.rs","snippetLineStart":1,"snippetLineEnd":1,"symbol":"Impl{i}","qualifiedSymbol":"crate::h{i}::Impl{i}","kind":"container","snippet":"pub struct Impl{i};"}}"#
+        ));
+        ref_entries.push(format!(
+            r#"{{"domainId":"code","id":"r{i}","score":1.0,"path":"src/h{i}.rs","snippetLineStart":2,"snippetLineEnd":2,"symbol":"Impl{i}","qualifiedSymbol":"crate::h{i}::Impl{i}","enclosingSymbol":"crate::h{i}::Impl{i}","kind":"block","snippet":"impl Handler for Impl{i} {{}}"}}"#
+        ));
+    }
+    let impls_json = format!("[{}]", impl_entries.join(","));
+    let refs_json = format!("[{}]", ref_entries.join(","));
+    let mut batch_entries = vec![
+        format!(r#"{{"symbol":"Handler","hits":{handler_def}}}"#),
+        format!(r#"{{"symbol":"caller","hits":{caller_def}}}"#),
+    ];
+    for i in 0..8 {
+        batch_entries.push(format!(r#"{{"symbol":"crate::h{i}::Impl{i}","hits":[]}}"#));
+    }
+    let batch_json = format!("[{}]", batch_entries.join(","));
+    let trace_json = r#"{"definition":[],"callers":[],"callees":[{"domainId":"code","id":"w","score":1.0,"path":"src/lib.rs","snippetLineStart":5,"snippetLineEnd":5,"symbol":"work","qualifiedSymbol":"crate::work","kind":"block","snippet":"pub fn work() {}"}]}"#;
+
+    // Deliberately omit `/graph/outline`, `/graph/symbols` (TypeMembers), and
+    // per-type `/graph/definitions?symbol=Impl*` routes: none may be requested.
+    let stub = Stub::routes(vec![
+        (
+            "GET /v1/codebases/c/graph/implementations?symbol=crate%3A%3AHandler",
+            Reply::ok(&impls_json),
+        ),
+        (
+            "GET /v1/codebases/c/graph/references?symbol=crate%3A%3AHandler",
+            Reply::ok(&refs_json),
+        ),
+        (
+            "GET /v1/codebases/c/graph/references?symbol=crate%3A%3Awork",
+            Reply::ok("[]"),
+        ),
+        ("POST /v1/codebases/c/graph/batch", Reply::ok(&batch_json)),
+        (
+            "GET /v1/codebases/c/graph/trace?symbol=crate%3A%3Acaller",
+            Reply::ok(trace_json),
+        ),
+    ])
+    .await;
+    let client = Client::for_test_server(&stub.url).with_codebase("c".into());
+    let backend = LiveRestBackend::new(client, "c".into());
+
+    let out = crate::code::run_code(
+        temp.path().to_path_buf(),
+        &backend,
+        crate::code::model::CodeRequest::new(
+            r#"find("Handler").impls().not("tests"); find("Handler").refs(); find("caller").callees()"#.to_owned(),
+            None,
+        ),
+        Vec::new(),
+    )
+    .await
+    .expect("run_code succeeds with zero ByName/outline/TypeMembers/concrete-impls fan-out");
+
+    assert!(out.text.contains("crate::h0::Impl0"), "{}", out.text);
+    assert!(
+        !out.text.contains("FakeHost"),
+        "inline test module implementor must be filtered out: {}",
+        out.text
+    );
+    assert!(out.text.contains("crate::work"), "{}", out.text);
+}

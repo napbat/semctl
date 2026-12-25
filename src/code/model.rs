@@ -104,6 +104,9 @@ pub(crate) struct MeaningHit {
     pub(crate) line: usize,
     /// Optional end 1-based line of the hit.
     pub(crate) end: Option<usize>,
+    /// Symbol metadata already returned by the search endpoint, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) sym: Option<Symbol>,
 }
 
 /// Incoming references to one symbol, together with unresolved same-name count.
@@ -519,6 +522,13 @@ impl GraphCache {
     }
 
     fn merge_extended_queries(&mut self, response: BatchResponse) {
+        for hits in response.by_meaning.values() {
+            for hit in hits {
+                if let Some(sym) = &hit.sym {
+                    self.symbols.insert(sym.id.clone(), sym.clone());
+                }
+            }
+        }
         self.by_meaning.extend(response.by_meaning);
         self.searches.extend(response.searches);
         for (spec, syms) in response.symbol_searches {
