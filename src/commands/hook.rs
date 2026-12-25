@@ -351,10 +351,9 @@ fn indexed_orientation(steer: &Steer, sync_status: Option<&str>) -> String {
     let shell = steer.shell_note();
     format!(
         "This repository is indexed by semctl. Index status: {status}. Results use \
-         repository-relative paths; prefer {code} for compiler graph lookups and batched \
-         multi-symbol reads, and local read/grep for known paths or narrow checks. Omit \
-         `codebase` for this checkout; for another, pass its immutable codebase ID or local \
-         directory path.{shell}"
+         repository-relative paths; start repository discovery with one batched {code} call \
+         (compiler graph, symbols, concepts, and JS filtering). Omit `codebase` for this \
+         checkout; for another, pass its immutable codebase ID or local directory path.{shell}"
     )
 }
 

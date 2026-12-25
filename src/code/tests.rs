@@ -946,3 +946,44 @@ async fn replay_benchmark_matches_reference_programs() {
         );
     }
 }
+
+#[tokio::test]
+async fn impls_skip_derive_lines_and_repo_files_renders_compactly() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let src = temp.path().join("src");
+    std::fs::create_dir_all(&src).expect("mkdir src");
+    std::fs::write(
+        src.join("lib.rs"),
+        "pub trait Pass {}\n#[derive(Debug)]\npub struct Alpha;\nimpl Pass for Alpha {}\n#[derive(Debug)]\npub struct Beta;\n",
+    )
+    .expect("write lib.rs");
+    let fixture = temp.path().join("impls.json");
+    let json = r#"{
+        "paths": ["src/lib.rs"],
+        "symbols": [
+            {"name":"Pass","owner":"","qual":"Pass","kind":"trait","path":0,"line":1,"end":1,"sig":"pub trait Pass","is_test":false,"parent":null},
+            {"name":"Alpha","owner":"","qual":"Alpha","kind":"struct","path":0,"line":2,"end":3,"sig":"pub struct Alpha","is_test":false,"parent":null,"impls":[0]},
+            {"name":"Beta","owner":"","qual":"Beta","kind":"struct","path":0,"line":5,"end":6,"sig":"pub struct Beta","is_test":false,"parent":null,"impls":[0]}
+        ],
+        "refs": [[0, 0, 4, null, false]],
+        "meaning": {}
+    }"#;
+    std::fs::write(&fixture, json).expect("write fixture");
+    let backend = FixtureBackend::load(&fixture, Duration::ZERO).expect("load fixture");
+
+    let js = "find(\"Pass\").impls().sigs(); repo.files()";
+    let out = run_code(
+        PathBuf::from(temp.path()),
+        &backend,
+        CodeRequest::new(js.to_owned(), None),
+        Vec::new(),
+    )
+    .await
+    .expect("run_code succeeds");
+
+    assert!(out.text.contains("impl Pass for Alpha"), "{}", out.text);
+    assert!(out.text.contains("pub struct Beta"), "{}", out.text);
+    assert!(!out.text.contains("#[derive(Debug)]"), "{}", out.text);
+    assert!(out.text.contains("// 0 files (total 0)"), "{}", out.text);
+    assert!(!out.text.contains("content_hash"), "{}", out.text);
+}

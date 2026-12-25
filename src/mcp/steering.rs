@@ -24,8 +24,7 @@ pub(crate) fn instructions(preload: Option<Preload>) -> String {
     let mut out = String::from(
         "semctx indexes this repository (repository-relative paths). `code` returns \
          compiler-resolved declarations, callers, impls, references, call paths, outlines, \
-         and semantic search from one batched TypeScript/JavaScript program; use local \
-         read/grep for known paths, current bytes, or narrow checks.",
+         and semantic search from one batched TypeScript/JavaScript program.",
     );
     let preloaded: Vec<String> = TOOLS
         .iter()

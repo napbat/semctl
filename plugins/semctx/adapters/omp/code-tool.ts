@@ -1,7 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 
 /** The self-contained TypeScript/JavaScript DSL manual for the native `code` tool. */
-export const CODE_TOOL_DESCRIPTION = `Query this indexed codebase with a short TS/JS REPL program (batch 3-6 queries). Use \`code\` for compiler graph, concepts, or batched reads; local read/grep fits known paths or narrow checks.
+export const CODE_TOOL_DESCRIPTION = `Query this indexed codebase with a short TS/JS REPL program instead of chained text searches and file reads. Batch 3-6 queries or JS filters/aggregations into one call.
 
 // API (call help() for full .d.ts declarations)
 find(...q: (string | RegExp | Places)[]): Places
@@ -21,11 +21,11 @@ repo.{unused,cycles,duplicates,imports,externalLinks,symbolEdges,projects,domain
 .callers(d?) .callees(d?) .refs(ns?) .impls() .members() .parent() .importers() .imports() .tests(d?) .supertypes(d?) .subtypes(d?) .hierarchy(dir?, d?) .callGraph(dir?, d?) .pathTo(target)
 .in(...) .not("tests") .kind("fn") .filter(p => ...) .and(x) .minus(x) .or(x) .first(n) .lines() .sigs() .body() .around(n)
 
-// Batch examples:
+// Batch & JS aggregation examples:
 find("Client::send"); find("Client::send").callers().not("tests")
-symbols("Budget", { mode: "fuzzy" }).sigs(); find(/Result-Truncated/).in("src/")
+find("Handler").impls().not("tests").filter(p => p.text.includes("retry")).sigs()
 
-Results come from the compiler. "complete" means all of them; "none" means none.`;
+Names and relations come from the compiler. "complete" means all of them — no text re-check needed; "none" means none.`;
 
 export interface CodeToolParams {
 	js: string;
