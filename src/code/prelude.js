@@ -175,6 +175,7 @@ const unusedCache = new Map();
 const serverFilesCache = new Map();
 const serverReadCache = new Map();
 const serverGrepCache = new Map();
+const planCache = new Map();
 let cachedCycles = null;
 let cachedDuplicates = null;
 let cachedProjects = null;
@@ -1664,6 +1665,61 @@ const repo = __freeze({
   },
 });
 
+const PLAN_RESULT = Symbol("planResult");
+
+function planResult(data, label) {
+  const sites = data.uncertain.map((site) => {
+    const p = linePlace(site.path, site.line, site.end);
+    p.note = site.note;
+    return p;
+  });
+  const out = { ...data, uncertain: makeSet(sites, `uncertain sites of ${label}`) };
+  __defineProperty(out, PLAN_RESULT, { value: true });
+  return out;
+}
+
+// An option in camelCase is the snake_case field of the change. The host
+// refuses a field that the change does not have.
+function planChange(op, target, fields, opts) {
+  let name = target;
+  let label = target;
+  if (typeof target !== "string") {
+    const places = toPlaces(target);
+    const names = new Set([...places].flatMap(symsOf).map((s) => s.qual));
+    label = places.how || "the target";
+    if (names.size !== 1) {
+      const reason = `${label} is ${names.size} declarations; a plan needs one.`;
+      const refusals = [{ code: "not_one_target", reason }];
+      return planResult({ applicable: false, refusals, uncertain: [], files: [], diff: "" }, label);
+    }
+    [name] = names;
+  }
+  const change = { op, target: name, ...fields };
+  for (const [key, value] of Object.entries(opts || {})) {
+    if (value !== undefined) change[key.replace(/[A-Z]/g, (c) => `_${c.toLowerCase()}`)] = value;
+  }
+  return memo(planCache, __jsonStringify(change), (raw) => planResult(__host.plan(raw), `${op} ${label}`));
+}
+
+const plan = __freeze({
+  rename(target, newName, opts) {
+    return planChange("rename", target, { to: newName }, opts);
+  },
+  delete(target, opts) {
+    return planChange("delete", target, {}, opts);
+  },
+});
+
+function formatPlan(p) {
+  return [
+    `applicable: ${p.applicable}`,
+    ...p.refusals.map((r) => `refused: ${r.code}: ${r.reason}`),
+    ...[...p.uncertain].map((s) => `uncertain: ${s.path}:${s.line}  ${s.note}`),
+    ...p.files.map((f) => `file: ${f}`),
+    p.diff,
+  ].filter(Boolean).join("\n");
+}
+
 const TREE_PRUNED = Symbol("treePruned");
 const TREE_RESULT = Symbol("treeResult");
 
@@ -1780,6 +1836,35 @@ function help() {
     "  size: number | null; status: string | null; skip_note: string | null; children: TreeNode[];",
     "}",
     "",
+    "interface Plan {  // a preview: nothing is written",
+    "  applicable: boolean; refusals: Array<{ code: string; reason: string }>;",
+    "  uncertain: Places; files: string[]; diff: string;",
+    "}",
+    "interface DeleteOpts { allowUncertain?: boolean; allowPublicWithoutKnownConsumers?: boolean; reflectionPatterns?: string[]; }",
+    "interface RenameOpts { allowUncertain?: boolean; includeComments?: boolean; includeStrings?: boolean; includeUnresolvedText?: boolean; }",
+    "",
+    "interface RepoStatus {  // revision, graph and file counts of `copy`: this checkout, else the canonical copy",
+    "  codebase: string; server: string; copy: string | null; revision: string | null; graph_fresh: boolean;",
+    "  graph_generation: number | null; graph_materialized_generation: number | null;  // canonical copy only",
+    "  embedded_files: number; skipped_files: number; failed_files: number; pending_files: number;",
+    "  sync?: {  // absent when semctl does not sync this checkout",
+    "    phase: 'idle' | 'queued' | 'registering' | 'syncing' | 'embedding' | 'failed' | 'refused' | 'paused';",
+    "    progress?: string; last_error?: string;",
+    "    refusal?: { reason: string; next: string }; paused?: { reason: string; next: string };",
+    "  };",
+    "  copies: Array<{ id: string; source_id: string; is_canonical: boolean; revision: string | null; files: number }>;",
+    "}",
+    "interface FilePage { page: number; total: number; files: Array<{ path: string; size: number; status: string; skip_note: string | null }>; }",
+    "interface ProjectGraph {",
+    "  projects: Array<{ kind: string; name: string; root: string; config_file: string | null; file_count: number }>;",
+    "  groups: Array<{ kind: string; name: string; root: string; children: string[] }>;",
+    "}",
+    "interface Domain { id: string; display_name: string; tags: Array<{ name: string; data_type: string; description: string }>; }",
+    "interface Codebase {",
+    "  id: string; slug: string; display_name: string; source_kind: string; visibility: string; revision: string | null;",
+    "  graph_generation: number; graph_materialized_generation: number; graph_fresh: boolean;",
+    "}",
+    "",
     "interface SearchOpts { topK?: number; domains?: string[]; scope?: string; codebases?: string[]; kinds?: string[]; prefer?: 'code' | 'docs'; filters?: Array<Record<string, unknown>> | Record<string, unknown>; }",
     "interface SymbolOpts { mode?: 'exact' | 'prefix' | 'substring' | 'fuzzy'; kinds?: string[]; in?: string; project?: string; language?: string; limit?: number; }",
     "",
@@ -1791,6 +1876,10 @@ function help() {
     "declare function reaches(from: string): string[];",
     "declare function flowsInto(to: string): string[];",
     "declare function flowsBetween(from: string, to: string): Places;",
+    "declare const plan: {  // target: a qualified name, 'path:line:col', or one Place",
+    "  rename(target: string | Place | Places, newName: string, opts?: RenameOpts): Plan;",
+    "  delete(target: string | Place | Places, opts?: DeleteOpts): Plan;",
+    "};",
     "declare const repo: {",
     "  unused(page?: number, pageSize?: number): { page: number; total: number; items: Places };",
     "  cycles(): Places[];",
@@ -1798,8 +1887,8 @@ function help() {
     "  imports(path?: string): Array<{ from: string; to: string; import_path: string | null }>;",
     "  externalLinks(path?: string): ExternalLink[];",
     "  symbolEdges(path?: string): SymbolEdge[];",
-    "  projects(): unknown; domains(): unknown; codebases(): unknown; status(): unknown;",
-    "  files(filter?: string, page?: number, pageSize?: number): unknown;",
+    "  projects(): ProjectGraph; domains(): Domain[]; codebases(): Codebase[]; status(): RepoStatus;",
+    "  files(filter?: string, page?: number, pageSize?: number): FilePage;",
     "  tree(prefix?: string | number | { path?: string; prefix?: string; maxDepth?: number; depth?: number }, maxDepth?: number): TreeNode[];",
     "  read(path: string, opts?: { rev?: string; lines?: [number, number]; bytes?: [number, number] }): unknown;",
     "  grep(pattern: string | RegExp, opts?: { regex?: boolean; ignoreCase?: boolean; in?: string; max?: number }): Places;",
@@ -1915,6 +2004,7 @@ function formatServerFiles(page) {
 function formatPlain(v) {
   if (typeof v === "string") return v || '""';
   if (Array.isArray(v) && v.length === 0) return "[] (empty)";
+  if (v && v[PLAN_RESULT]) return formatPlan(v);
   if (Array.isArray(v) && v.every((x) => typeof x === "string" || typeof x === "number")) {
     return v.join("\n");
   }
@@ -2016,6 +2106,7 @@ globalThis.reaches = reaches;
 globalThis.flowsInto = flowsInto;
 globalThis.flowsBetween = flowsBetween;
 globalThis.repo = repo;
+globalThis.plan = plan;
 globalThis.help = help;
 globalThis.print = print;
 globalThis.console = console;

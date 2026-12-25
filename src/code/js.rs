@@ -8,6 +8,7 @@
 //! deterministically on drop.
 
 mod bridge;
+mod plan;
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashSet};
@@ -261,6 +262,7 @@ fn build_host<'js>(ctx: &Ctx<'js>, state: &Rc<RefCell<RunState>>) -> rquickjs::R
     install_scan_bridge(ctx, &host, state)?;
     install_graph_bridge(ctx, &host, state)?;
     bridge::install_extended_bridge(ctx, &host, state)?;
+    plan::install_plan_bridge(ctx, &host, state)?;
     install_output_bridge(ctx, &host, state)?;
     Ok(host)
 }

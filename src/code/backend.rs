@@ -13,7 +13,7 @@
 
 mod live;
 
-pub(crate) use live::LiveRestBackend;
+pub(crate) use live::{LiveRestBackend, Readiness};
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -27,9 +27,10 @@ use serde::Deserialize;
 
 use super::model::{
     BatchQuery, BatchResponse, CallGraphData, CallersAnswer, CatalogFilesPageData,
-    FileImportsAnswer, IncomingRefs, LookupKey, MeaningHit, NameLookup, ProjectGraphData,
+    FileImportsAnswer, IncomingRefs, LookupKey, MeaningHit, NameLookup, PlanData, ProjectGraphData,
     Reference, RepoStatusData, SearchResultHit, Symbol, TypeHierarchyData, UnusedPageData,
 };
+use crate::editing::Refusal;
 use crate::query::ToolError;
 
 /// Maximum number of near-name suggestions returned on an exact-name miss.
@@ -501,6 +502,11 @@ impl FixtureBackend {
             }
             LookupKey::ServerGrep(spec) => {
                 resp.server_greps.insert(spec.clone(), Vec::new());
+            }
+            LookupKey::Plan(change) => {
+                let refusal = Refusal::new("offline", "a fixture cannot plan a change");
+                resp.plans
+                    .insert(change.clone(), PlanData::refused(refusal));
             }
             _ => {}
         }

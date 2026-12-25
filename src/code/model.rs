@@ -1,8 +1,11 @@
 //! Domain types for the single `code` tool, its replay cache, and its batch
 //! backend contract.
 
+mod plan;
 mod queries;
+mod sync_state;
 
+pub(crate) use plan::PlanData;
 pub(crate) use queries::{
     CallGraphData, CallGraphEdgeData, CallerHit, CallersAnswer, CatalogFileData,
     CatalogFilesPageData, ClusterData, CodebaseInfoData, CopyInfoData, DomainInfoData,
@@ -11,11 +14,14 @@ pub(crate) use queries::{
     ServerGrepHit, ServerGrepSpec, ServerReadSpec, SymbolEdgeData, SymbolSearchSpec, TreeNodeData,
     TypeEdgeData, TypeHierarchyData, TypeNodeData, UnusedItemData, UnusedPageData,
 };
+pub(crate) use sync_state::SyncStateData;
 
 use std::collections::{BTreeSet, HashMap};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+
+use crate::query::SymbolChange;
 
 /// Per-call memory budget enforced across `QuickJS`'s C heap, `ScanView`
 /// buffers, and `LocalTree` read/regex caches (64 MiB).
@@ -249,6 +255,8 @@ pub(crate) enum LookupKey {
     ServerRead(ServerReadSpec),
     /// Server-side indexed content grep (for canonical copies).
     ServerGrep(ServerGrepSpec),
+    /// Preview of a symbolic change.
+    Plan(SymbolChange),
 }
 
 /// Local digest of a file edited since the last synced snapshot.
@@ -351,6 +359,8 @@ pub(crate) struct BatchResponse {
     pub(crate) server_reads: HashMap<ServerReadSpec, Option<ServerFileData>>,
     /// Server-side grep results keyed by request spec.
     pub(crate) server_greps: HashMap<ServerGrepSpec, Vec<ServerGrepHit>>,
+    /// Previews keyed by change.
+    pub(crate) plans: HashMap<SymbolChange, PlanData>,
     /// Approximate wire payload size in bytes, for diagnostics.
     pub(crate) wire_bytes: usize,
 }
@@ -426,6 +436,8 @@ pub(crate) struct GraphCache {
     pub(crate) server_reads: HashMap<ServerReadSpec, Option<ServerFileData>>,
     /// Cached `ServerGrep` answers.
     pub(crate) server_greps: HashMap<ServerGrepSpec, Vec<ServerGrepHit>>,
+    /// Cached `Plan` answers.
+    pub(crate) plans: HashMap<SymbolChange, PlanData>,
 }
 
 impl GraphCache {
@@ -607,6 +619,7 @@ impl GraphCache {
         }
         self.server_reads.extend(response.server_reads);
         self.server_greps.extend(response.server_greps);
+        self.plans.extend(response.plans);
     }
 
     fn side_load_type_node(&mut self, node: &TypeNodeData) {
